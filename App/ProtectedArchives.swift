@@ -12,7 +12,7 @@ enum ProtectedArchives {
         let streams = try ItemOutStreamArray()
         var seen = Set<String>()
         var required: UInt64 = 0
-        let free = try output.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        let free = ArchiveTools.availableBytes(at: output.deletingLastPathComponent())
         try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
         for index in 0..<(try decoder.count()) {
             let item = try decoder.item(at: index)
@@ -33,16 +33,23 @@ enum ProtectedArchives {
     }
 
     static func zip(_ input: URL, to output: URL, password: String) throws {
+        ArchiveTools.ensureUTF8Locale()
         guard let archive = archive_read_new() else { throw ExplorerError("Couldn’t initialize ZIP extraction.") }
-        defer { archive_read_free(archive) }
+        defer { _ = archive_read_free(archive) }
         func check(_ code: Int32) throws {
-            guard code == ARCHIVE_OK else {
+            guard code == ARCHIVE_OK || code == ARCHIVE_WARN else {
                 throw ExplorerError(archive_error_string(archive).map { String(cString: $0) } ?? "ZIP extraction failed.")
             }
         }
         try check(archive_read_support_format_zip(archive))
         try check(archive_read_add_passphrase(archive, password))
-        try check(archive_read_open_filename(archive, input.path, 65536))
+        try input.withUnsafeFileSystemRepresentation { representation in
+            guard let representation else { throw ExplorerError("Couldn’t open the ZIP archive.") }
+            try check(archive_read_open_filename(archive, representation, 65536))
+        }
+        defer { _ = archive_read_close(archive) }
+        let free = ArchiveTools.availableBytes(at: output.deletingLastPathComponent())
+        var required: Int64 = 0
         try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
         var entry: OpaquePointer?
         var seen = Set<String>()
@@ -50,20 +57,24 @@ enum ProtectedArchives {
         while true {
             let result = archive_read_next_header(archive, &entry)
             if result == ARCHIVE_EOF { break }
+            if result == ARCHIVE_RETRY { continue }
             try check(result)
-            guard let entry, let raw = archive_entry_pathname(entry),
-                  let path = ArchiveTools.normalized(String(cString: raw)),
+            guard let entry, let raw = ArchiveTools.entryPath(entry) else {
+                throw ExplorerError("The ZIP archive contains an unreadable entry path.")
+            }
+            let type = archive_entry_filetype(entry) & mode_t(0o170000)
+            if type == mode_t(0o040000) && (raw == "." || raw.replacingOccurrences(of: "./", with: "").isEmpty) { continue }
+            guard let path = ArchiveTools.normalized(raw),
                   seen.insert(path.precomposedStringWithCanonicalMapping.lowercased()).inserted,
-                  archive_entry_symlink(entry) == nil, archive_entry_hardlink(entry) == nil else {
+                  !ArchiveTools.hasLink(entry) else {
                 throw ExplorerError("The ZIP contains a link or a conflicting or unsafe path.")
             }
-            let type = archive_entry_filetype(entry)
             let url = output.appendingPathComponent(path)
-            if type == 0o040000 {
+            if type == mode_t(0o040000) {
                 try Files.fm.createDirectory(at: url, withIntermediateDirectories: true)
                 continue
             }
-            guard type == 0o100000 else { throw ExplorerError("Unsupported ZIP entry type.") }
+            guard type == mode_t(0o100000) else { throw ExplorerError("Unsupported ZIP entry type.") }
             try Files.fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: url, options: .withoutOverwriting)
             let handle = try FileHandle(forWritingTo: url)
@@ -72,6 +83,11 @@ enum ProtectedArchives {
                 let count = buffer.withUnsafeMutableBytes { archive_read_data(archive, $0.baseAddress, $0.count) }
                 guard count >= 0 else { throw ExplorerError("Couldn’t decrypt or verify this ZIP entry. Check the password.") }
                 if count == 0 { break }
+                let next = required.addingReportingOverflow(Int64(count))
+                guard !next.overflow, free.map({ next.partialValue < $0 }) ?? true else {
+                    throw ExplorerError("Insufficient space for this archive.")
+                }
+                required = next.partialValue
                 try handle.write(contentsOf: Data(buffer.prefix(count)))
             }
         }

@@ -1,4 +1,5 @@
 import Citadel
+import Darwin
 import XCTest
 @testable import Newexplorer
 
@@ -36,14 +37,60 @@ final class FileManagementTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        for (name, fixture) in [("sample.7z", "N3q8ryccAARTzkldoAAAAAAAAAAvAAAAAAAAAMzm9TsEqWh5jO+EpvjJvdSqLusuJVytChwyispabVfvHVznVWEWWH8beUyq3hCUKZeQYiwJTSyKBqW4BtF0L/9za9UsIRNE7mncfWDiAU0DIU6C9Ky9XzMbq1iz3oBOInvzpWxlf9b/LiYSao5kNy6PsEnG4z8DKUzE9J/taRC4F2BEAzLVj11OMwqu7/MmCkndXaiK4jyRPQUYNfg2+t37wg7UFwYgAQmAgAAHCwEAASQG8QcBElMPooBbtfv3GvAGik/oDmdS2AxyCgFvkI9XAAA="), ("sample.zip", "UEsDBAoACQAAAFtofV1NiZv6KAAAABwAAAAKABwAc2FtcGxlLnR4dFVUCQADbRQMa20UDGt1eAsAAQToAwAABOgDAACgEmYG0TF/ETwg3+jg6z68l8CCK+gprzhbn18QSv9W97X8CutvU8K8UEsHCE2Jm/ooAAAAHAAAAFBLAQIeAwoACQAAAFtofV1NiZv6KAAAABwAAAAKABgAAAAAAAEAAACkgQAAAABzYW1wbGUudHh0VVQFAANtFAxrdXgLAAEE6AMAAAToAwAAUEsFBgAAAAABAAEAUAAAAHwAAAAAAA==")] {
+        let cases = [
+            ("sample.7z", "sample.txt", "N3q8ryccAARTzkldoAAAAAAAAAAvAAAAAAAAAMzm9TsEqWh5jO+EpvjJvdSqLusuJVytChwyispabVfvHVznVWEWWH8beUyq3hCUKZeQYiwJTSyKBqW4BtF0L/9za9UsIRNE7mncfWDiAU0DIU6C9Ky9XzMbq1iz3oBOInvzpWxlf9b/LiYSao5kNy6PsEnG4z8DKUzE9J/taRC4F2BEAzLVj11OMwqu7/MmCkndXaiK4jyRPQUYNfg2+t37wg7UFwYgAQmAgAAHCwEAASQG8QcBElMPooBbtfv3GvAGik/oDmdS2AxyCgFvkI9XAAA="),
+            ("sample.zip", "sample.txt", "UEsDBAoACQAAAFtofV1NiZv6KAAAABwAAAAKABwAc2FtcGxlLnR4dFVUCQADbRQMa20UDGt1eAsAAQToAwAABOgDAACgEmYG0TF/ETwg3+jg6z68l8CCK+gprzhbn18QSv9W97X8CutvU8K8UEsHCE2Jm/ooAAAAHAAAAFBLAQIeAwoACQAAAFtofV1NiZv6KAAAABwAAAAKABgAAAAAAAEAAACkgQAAAABzYW1wbGUudHh0VVQFAANtFAxrdXgLAAEE6AMAAAToAwAAUEsFBgAAAAABAAEAUAAAAHwAAAAAAA=="),
+            ("unicode.zip", "café™.txt", "UEsDBAoACQgAADKYfV1NiZv6KAAAABwAAAAMABwAY2Fmw6nihKIudHh0VVQJAAOQdgxrkHYMa3V4CwABBOkDAAAE6QMAAKbdgyzYC7485km2Hq2UdtOwWKIVqL8CASBvcdRAsNCYXo43fI8/TZpQSwcITYmb+igAAAAcAAAAUEsBAh4DCgAJCAAAMph9XU2Jm/ooAAAAHAAAAAwAGAAAAAAAAQAAAKSBAAAAAGNhZsOp4oSiLnR4dFVUBQADkHYMa3V4CwABBOkDAAAE6QMAAFBLBQYAAAAAAQABAFIAAAB+AAAAAAA=")
+        ]
+        for (name, inner, fixture) in cases {
             let input = directory.appendingPathComponent(name)
             try XCTUnwrap(Data(base64Encoded: fixture)).write(to: input)
+            _ = setlocale(LC_CTYPE, "C")
             XCTAssertThrowsError(try ArchiveTools.extract(input, password: "wrong"))
             XCTAssertFalse(FileManager.default.fileExists(atPath: input.path + " - extracted"))
+            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasPrefix(".NX-") })
+            _ = setlocale(LC_CTYPE, "C")
             let output = try ArchiveTools.extract(input, password: "fox")
-            XCTAssertEqual(try String(contentsOf: output.appendingPathComponent("sample.txt"), encoding: .utf8), "NewExplorer archive fixture\n")
+            XCTAssertEqual(try String(contentsOf: output.appendingPathComponent(inner), encoding: .utf8), "NewExplorer archive fixture\n")
         }
+    }
+
+    func testRARWithUnicodePathsBrowsesUnpacksAndExtractsInCLocale() async throws {
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        let fixture = "UmFyIRoHAQDFGjMyAwEAAFhXpJlRAgIQBBAgRqrvzgAARFN1cGVyIE1hcmlvIE1ha2Vy4oSiIDIvU3VwZXIgTWFyaW8gTWFrZXLihKIgMiBbMDEwMDlCOTAwMDZEQzAwMF0ubnNwTlNQLVJPTS1GSVhUVVJFCnuvpwk5AgINBA0g8RrTqQAALFN1cGVyIE1hcmlvIE1ha2Vy4oSiIDIvUmVhZG1lIOKAlCBSb21zaW0udHh0Um9tc2ltIG5vdGVzChmyOjUDBQAA"
+        let rar = base.appendingPathComponent("SuperMarioMaker2-BASE-NSP-Romsim.com.rar")
+        try XCTUnwrap(Data(base64Encoded: fixture)).write(to: rar)
+
+        // Simulate iOS SpringBoard's default ASCII "C" locale when tapping a RAR archive to browse it.
+        _ = setlocale(LC_CTYPE, "C")
+        let ref = ArchiveRef(url: rar, parent: .local(base))
+        let top = try await Directory.list(.archive(ref, ""))
+        XCTAssertEqual(top.map(\.name), ["Super Mario Maker™ 2"])
+        XCTAssertEqual(top.first?.isFolder, true)
+
+        let innerFolder = "Super Mario Maker™ 2"
+        let nspName = "Super Mario Maker™ 2 [01009B90006DC000].nsp"
+        let readmeName = "Readme — Romsim.txt"
+        let inside = try await Directory.list(.archive(ref, innerFolder))
+        XCTAssertEqual(Set(inside.map(\.name)), [nspName, readmeName])
+
+        // Selective Copy -> Paste unpacks the chosen non-ASCII entry in a single pass.
+        _ = setlocale(LC_CTYPE, "C")
+        let unpackedDir = base.appendingPathComponent("Unpacked")
+        try Files.fm.createDirectory(at: unpackedDir, withIntermediateDirectories: false)
+        let nspEntry = try XCTUnwrap(inside.first { $0.name == nspName })
+        try await Transfer.copy(nspEntry, from: .archive(ref, innerFolder), to: .local(unpackedDir))
+        XCTAssertEqual(try Data(contentsOf: unpackedDir.appendingPathComponent(nspName)), Data("NSP-ROM-FIXTURE\n".utf8))
+
+        // Extract here streams the full RAR archive and leaves no staging folder behind.
+        _ = setlocale(LC_CTYPE, "C")
+        let extracted = try ArchiveTools.extract(rar)
+        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent(innerFolder).appendingPathComponent(nspName)),
+                       Data("NSP-ROM-FIXTURE\n".utf8))
+        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent(innerFolder).appendingPathComponent(readmeName)),
+                       Data("Romsim notes\n".utf8))
+        XCTAssertFalse(try Files.fm.contentsOfDirectory(atPath: base.path).contains { $0.hasPrefix(".NX-") })
     }
 
     @MainActor func testFavoritesPersistAcrossPanesAndCanBeRemoved() throws {

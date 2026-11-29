@@ -12,13 +12,28 @@
 
 v0.14.0 starts from build 18 at `ff3966a` on `dev/v0.14.0`. Amine reported that v0.13.0 works on his iPhone. Individual feature results were not supplied. The scope is the five file-management items in the roadmap above.
 
-Build 19 adds persistent favorites and extra tabs, a session transfer queue, plain and encrypted 7z extraction, encrypted ZIP extraction, and an SFTP browser with pinned host key verification. New regression coverage includes incorrect passwords, extracted file content, queue order and cancellation of a waiting job. Test live SFTP uploads and downloads against the owner’s server and verify KravaSigner installation on iPhone.
+Build 19 added persistent favorites and extra tabs, a session transfer queue, plain and encrypted 7z extraction, encrypted ZIP extraction, and an SFTP browser with pinned host key verification. The loopback test found that Citadel 0.12.1 appended a flags field to an SFTP v3 rename request; `Scripts/prepare_citadel.sh` applies `Scripts/citadel-sftp-v3.patch` to the pinned upstream revision before Xcode resolves packages.
 
-The loopback test found that Citadel 0.12.1 appended a flags field to an SFTP v3 rename request. Scripts/prepare_citadel.sh applies the protocol correction to the pinned upstream revision before Xcode resolves packages.
+### Build 20 — RAR / non-ASCII archive fix
 
-### Build 19 verification
+- **Device issue reported on build 19**: Opening `SuperMarioMaker2-BASE-NSP-Romsim.com.rar` on iPhone failed in `Directory.list(.archive(...))` with `Couldn’t open SuperMarioMaker2-BASE-NSP-Romsim.com.rar. The operation couldn’t be completed. (LibArchive.ArchiveError error 11.)`.
+- **Root cause**: `LibArchive.ArchiveError` case tag `11` is `.invalidEntryPath` (Swift multi-payload enum layout places the 9 payload cases at `0...8` and the 3 empty cases at `9...11`), thrown when `archive_entry_pathname(entry)` returns `NULL`. On iOS, GUI apps start with `LC_CTYPE = "C"` (US-ASCII) and `CArchive.xcframework` (libarchive 3.8.7) is compiled with `-DENABLE_ICONV=OFF`. When RAR5 sets a non-ASCII UTF-8 entry name (such as `™` or `—` via `archive_entry_update_pathname_utf8`), `best_effort_strncat_in_locale` fails without setting `errno = EILSEQ`, causing `archive_entry_pathname` to return `NULL` while `archive_entry_pathname_utf8` holds the valid UTF-8 path. In `"C"` locale, ZIP/RAR4/TAR Unicode headers also return `ARCHIVE_WARN` (`-20`), which `LibArchive.ArchiveReader` and `ProtectedArchives.zip` previously rejected.
+- **Native Linux reproduction**: Built libarchive 3.8.7 natively with the exact `CArchive.xcframework` CMake flags (`-DENABLE_ICONV=OFF`) under `setlocale(LC_CTYPE, "C")`. Confirmed `archive_entry_pathname` returns `NULL` (`errno = 0`) on `"Super Mario Maker™ 2 [01009B90006DC000][v0].nsp"` in RAR5 and `hdr = -20` (`ARCHIVE_WARN`) in ZIP, whereas `LC_CTYPE` set to UTF-8 plus `archive_entry_pathname_utf8` succeeds with `hdr = 0` and exact UTF-8 paths.
+- **Changes in build 20 (`App/ArchiveTools.swift`, `App/ProtectedArchives.swift`, `Tests/FileManagementTests.swift`)**:
+  - Replaced `LibArchive.ArchiveReader` wrapper calls with direct `CArchive` readers in `ArchiveTools` (`items`, `unpack`, `extract`) and updated `ProtectedArchives.zip`.
+  - Added thread-safe `ArchiveTools.ensureUTF8Locale()` (`LC_CTYPE` only; `LC_NUMERIC` stays untouched) and `ArchiveTools.entryPath(_:)` reading `archive_entry_pathname_utf8` before falling back to `archive_entry_pathname`, tolerating `ARCHIVE_WARN` and surfacing `archive_error_string` via `ExplorerError`.
+  - Made `ArchiveTools.extract` and `ArchiveTools.unpack` single-pass streaming operations into `.NX-` staging (avoiding double decompression on solid RAR archives) and switched free-space checks to `volumeAvailableCapacityForImportantUsageKey` (with fallback to `volumeAvailableCapacityKey`) so multi-GB RAR/7z/ZIP archives are not rejected when APFS holds purgeable cache space.
+  - Added `FileManagementTests.testRARWithUnicodePathsBrowsesUnpacksAndExtractsInCLocale` and extended `testEncryptedArchivesVerifyPasswordBeforePublishing` with a non-ASCII encrypted ZIP (`café™.txt`), resetting `setlocale(LC_CTYPE, "C")` before each production call and verifying wrong-password rejection, clean staging and exact extracted bytes.
 
-Candidate source `d813b9f`, PR #20. [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293159491) passed all 67 tests. The [device packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293154089) recorded 66 passes and one expected failure when the simulator kept the Files picker open. Both runs verified the encrypted archive fixtures and loopback SFTP round trip. The unsigned arm64 IPA has version 0.14.0, build 19, and SHA-256 `8643d957c684d218387eba2b3b6bb92d06b03cf8057d757569696555b0406c1a`. Physical-device installation, Files provider behavior and SFTP on Amine’s network await confirmation.
+### Build 20 verification
+
+Pending CI simulator test run and arm64 IPA packaging on `dev/v0.14.0` (will be recorded once the Actions run finishes). Next physical-device checks for Amine (and any follow-up agent — Claude or GPT):
+1. Install unsigned build 20 IPA with KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and open, copy from and extract `SuperMarioMaker2-BASE-NSP-Romsim.com.rar` (note: encrypted RAR and multi-volume `.part01.rar` remain unsupported by libarchive and now surface a readable `ExplorerError` if encountered).
+2. Verify live SFTP uploads/downloads against Amine’s server, Favorites, extra tabs, transfer queue and 7z/encrypted ZIP extraction on device before merging PRs #18 → #19 → #20 or scoping v0.15.0.
+
+### Build 19 verification (superseded by build 20)
+
+Candidate source `d813b9f`, PR #20. [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293159491) passed all 67 tests. The [device packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293154089) recorded 66 passes and one expected failure when the simulator kept the Files picker open. The unsigned arm64 IPA had version 0.14.0, build 19, and SHA-256 `8643d957c684d218387eba2b3b6bb92d06b03cf8057d757569696555b0406c1a`. Physical-device check on iPhone exposed the RAR `LibArchive.ArchiveError error 11` bug fixed in build 20.
 
 ## Prior milestone
 

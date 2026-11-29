@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP and IGES models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.14.0 (build 19)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.14.0 (build 20)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -310,8 +310,9 @@ Notes:
 
 ## Version history
 
-### 0.14.0 (build 19)
+### 0.14.0 (build 20)
 
+- Fixed: opening, copying from or extracting RAR and other browsable archives containing non-ASCII UTF-8 entry names (such as `™` or `—`) failed on iPhone with `LibArchive.ArchiveError error 11`. Archive browsing, selective unpacking and extraction now read UTF-8 headers directly through `CArchive` in a single pass and check purgeable-aware APFS capacity for large archives.
 - Use the pane location menu to add or open a favorite. In tab mode the Tabs menu opens additional independent folders and restores them on launch.
 - Paste or Send while another transfer runs to queue work in order. Tap Queued to remove a waiting transfer. The active transfer has its own Cancel button. Waiting jobs are kept for this app session.
 - Long-press a local 7z file and choose Extract here. Use Extract with password for encrypted 7z and ZIP files. Extraction publishes a new folder after the complete archive succeeds.
