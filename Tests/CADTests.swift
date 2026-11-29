@@ -51,7 +51,7 @@ final class CADTests: XCTestCase {
         let spare = try XCTUnwrap(inspector.node(for: names.firstIndex(of: "Spare")))
         func top(_ node: SCNNode, x: Float) throws -> SCNHitTestResult {
             try XCTUnwrap(node.hitTestWithSegment(from: SCNVector3(x, 30, 12), to: SCNVector3(x, 30, -12),
-                                                  options: [.backFaceCulling: false]).first)
+                                                  options: [SCNHitTestOption.backFaceCulling.rawValue: false]).first)
         }
         inspector.handle(try top(red, x: 0))
         inspector.isolateSelected()
