@@ -87,8 +87,7 @@ final class Pane: ObservableObject {
             do {
                 let results = try await DeepSearch.run(text, in: place, hidden: hidden)
                 guard !Task.isCancelled, generation == ticket, query == text else { return }
-                homes = Dictionary(results.map { ($0.entry.id, $0.home) }, uniquingKeysWith: { first, _ in first })
-                found = sortOrder.sorted(results.map(\.entry))
+                setSearchResults(results)
             } catch {
                 guard !Task.isCancelled else { return }
                 info = "The search stopped. \(error.localizedDescription)"
@@ -96,6 +95,21 @@ final class Pane: ObservableObject {
             }
             searching = false
         }
+    }
+    func setSearchResults(_ results: [Found]) {
+        homes = Dictionary(results.map { ($0.entry.id, $0.home) }, uniquingKeysWith: { first, _ in first })
+        found = sortOrder.sorted(results.map(\.entry))
+    }
+    // Deep-search results swipe only through files in the exact same folder, not unrelated folders with the same label.
+    func viewerSiblings(for row: Entry) -> (items: [Entry], start: Int, source: Location)? {
+        guard found != nil, let folder = homes[row.id] else { return nil }
+        let files = listed.filter { !$0.isFolder && (homes[$0.id]?.sameContainer(as: folder) == true) }
+        return (files, files.firstIndex { $0.id == row.id } ?? 0, folder)
+    }
+    // A row's own Delete menu item targets only that row without altering marked items; Delete selected uses the selection.
+    func deleteTargets(forContextRow row: Entry?) -> [Entry] {
+        if let row { return [row] }
+        return rows.filter { marked.contains($0.id) }
     }
     // iOS gives no sizes for photos, so the Photos list offers the other keys.
     var sortKeys: [SortKey] { isPhotos ? [.name, .date, .kind] : SortKey.allCases }
@@ -426,10 +440,13 @@ struct ExplorerView: View {
     @State private var shelf: Shelf?
     @State private var transferStatus: String?
     @State private var notice: String?
-    @State private var report: ScanReport?
-    @State private var showingReport = false
+    @State private var reportSession: ReportSession?
+    @State private var reportOtherPane: Pane?
     @State private var working = false
     @State private var receiving: Receiving?
+    @State private var incomingPreview: IncomingPreview?
+    @State private var incomingPreviewDiscard: [URL]?
+    @State private var editingFile: TextEditorRequest?
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
@@ -538,14 +555,38 @@ struct ExplorerView: View {
             else if receiving?.urls.contains(url) == false { receiving?.urls.append(url) }
         }
         .sheet(item: $receiving) { item in
+            let previewable = Incoming.previewableURLs(item.urls)
+            let archiveURL = Incoming.browsableArchive(item.urls)
             SaveToView(urls: item.urls, choices: saveChoices(for: item.urls), transfers: transfers,
+                       preview: previewable.isEmpty ? nil : { previewIncoming(item.urls, previewable: previewable) },
+                       browseArchive: archiveURL.map { url in { browseIncomingArchive(url) } },
                        save: { saveIncoming(item.urls, to: $0) },
                        cancel: { Incoming.discard(item.urls); receiving = nil })
+        }
+        .fullScreenCover(item: $incomingPreview, onDismiss: {
+            if let discarded = incomingPreviewDiscard {
+                Incoming.discard(discarded)
+                incomingPreviewDiscard = nil
+            }
+        }) { preview in
+            ViewerView(request: preview.request, other: currentActivePane)
         }
         .alert("Newexplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
-        .sheet(isPresented: $showingReport) { if let report { ReportView(report: report) } }
+        .sheet(item: $reportSession) { session in
+            ReportView(session: session, otherPane: reportOtherPane ?? second) {
+                await reloadPanes(showing: [.folder(session.grant, session.root)])
+            }
+        }
+        .sheet(item: $editingFile) { TextEditorSheet(request: $0) }
+    }
+
+    private var currentActivePane: Pane {
+        guard tabMode else { return first }
+        if activeTab == 1 { return second }
+        if let tab = tabs.entries.first(where: { $0.index == activeTab }) { return tab.pane }
+        return first
     }
 
     private func pane(_ model: Pane, label: String) -> some View {
@@ -558,11 +599,47 @@ struct ExplorerView: View {
                             transferStatus = nil
                         },
                         paste: { transfer(into: model) },
-                        scan: { scan(model) },
+                        scan: { scan(model, other: other) },
                         send: { items in send(items, from: model, to: other) },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
+                        createFile: { createAndEditTextFile($0, pane: model) },
+                        editText: { openTextEditor($0, at: $1) },
                         action: { edit($0, pane: model) })
+    }
+
+    private func previewIncoming(_ allURLs: [URL], previewable: [URL]) {
+        receiving = nil
+        let grants = previewable.map(FolderGrant.init)
+        let entries = previewable.map(Incoming.entry(for:))
+        incomingPreviewDiscard = allURLs
+        let preview = IncomingPreview(request: ViewerRequest(items: entries, start: 0, source: .selectedFiles(grants), outcome: ViewerOutcome()),
+                                      inboxURLs: allURLs)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            incomingPreview = preview
+        }
+    }
+
+    private func browseIncomingArchive(_ url: URL) {
+        receiving = nil
+        let target = currentActivePane
+        Task {
+            do {
+                if Incoming.isInbox(url) {
+                    let tempFolder = try Files.workspace()
+                    let moved = tempFolder.appendingPathComponent(try safeName(url.lastPathComponent))
+                    try Files.fm.moveItem(at: url, to: moved)
+                    await target.open(.archive(ArchiveRef(url: moved, parent: target.location), ""))
+                } else {
+                    let grant = FolderGrant(url)
+                    await target.open(.archive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])), ""))
+                }
+            } catch {
+                Incoming.discard([url])
+                notice = error.localizedDescription
+            }
+        }
     }
 
     // Where a received file can go: App files, and each pane's location that accepts it.
@@ -651,17 +728,44 @@ struct ExplorerView: View {
             await reloadPanes(showing: [location])
         }
     }
-    private func scan(_ pane: Pane) {
+    private func createAndEditTextFile(_ name: String, pane: Pane) {
+        guard !working else { return }
+        working = true
+        transferStatus = nil
+        let location = pane.location
+        Task {
+            defer { working = false }
+            do {
+                let created = try await FileActions.createTextFile(named: name, at: location)
+                await reloadPanes(showing: [location])
+                editingFile = TextEditorRequest(url: created.url, keep: created.keep) {
+                    Task { await reloadPanes(showing: [location]) }
+                }
+            } catch { notice = error.localizedDescription }
+        }
+    }
+    private func openTextEditor(_ row: Entry, at location: Location) {
+        Task {
+            guard let spot = await container(of: row, in: location) else { return }
+            let (folder, keep) = spot
+            let url = folder.appendingPathComponent(row.name)
+            editingFile = TextEditorRequest(url: url, keep: keep) {
+                Task { await reloadPanes(showing: [location]) }
+            }
+        }
+    }
+    private func scan(_ pane: Pane, other: Pane) {
         guard case let .folder(grant, url) = pane.location, !working else { return }
         working = true
         transferStatus = "Checking \(pane.location.title)…"
         Task {
             defer { working = false; transferStatus = nil }
             do {
-                report = try await Task.detached {
+                let scanned = try await Task.detached {
                     try withExtendedLifetime(grant) { try Files.read(url) { try ScanReport.scan($0) } }
                 }.value
-                showingReport = true
+                reportOtherPane = other
+                reportSession = ReportSession(grant: grant, root: url, initial: scanned)
             } catch { notice = error.localizedDescription }
         }
     }
@@ -737,6 +841,8 @@ struct PaneView: View {
     let send: ([Entry]) -> Void
     let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
+    let createFile: (String) -> Void
+    let editText: (Entry, Location) -> Void
     let action: (FileAction) -> Void
     @ObservedObject var favorites = FavoriteLocations.shared
     @State private var connecting = false
@@ -753,7 +859,9 @@ struct PaneView: View {
     @State private var newName = ""
     @State private var renaming: Entry?
     @State private var naming = false
-    @State private var deleting = false
+    @State private var creatingFile = false
+    @State private var newFileName = ""
+    @State private var deleteTargets: [Entry] = []
     @State private var listNaming: Entry?
     @State private var listName = ""
     @State private var downloading: String?
@@ -793,7 +901,21 @@ struct PaneView: View {
     }
     private func canSend(_ row: Entry) -> Bool {
         guard selectable(row), row.placeRole != .unavailable, other.message == nil, !other.busy else { return false }
-        return SendRule.allows(other.location, sourceFolder: sourceFolder(row))
+        return SendRule.allows(other.location, sourceFolder: sourceFolder(row), origin: base(row))
+    }
+    private var canCreateTextFile: Bool {
+        if local { return true }
+        if let place = currentPlace { return places.hasRoot(place) }
+        return false
+    }
+    private func canEditText(_ row: Entry) -> Bool {
+        guard !row.isFolder, !row.inCloud, PlainTextFile.canEdit(row.name),
+              (row.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return false }
+        switch base(row) {
+        case .folder: return true
+        case .place: return row.placeRole == .rootItem
+        default: return false
+        }
     }
     // Extract and Create ZIP write next to the item, so they need a folder on disk.
     private func writesNext(to row: Entry) -> Bool {
@@ -961,9 +1083,16 @@ struct PaneView: View {
                             newName = ""
                             naming = true
                         }
+                        if canCreateTextFile {
+                            Button("New text file", systemImage: "doc.badge.plus") {
+                                newFileName = ""
+                                creatingFile = true
+                            }
+                        }
                     }
-                    Button("Delete selected…", systemImage: "trash", role: .destructive) { deleting = true }
-                        .disabled(pane.marked.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
+                    Button("Delete selected…", systemImage: "trash", role: .destructive) {
+                        deleteTargets = pane.deleteTargets(forContextRow: nil)
+                    }.disabled(pane.marked.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
                     if local { Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() } }
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
             }.padding(10)
@@ -1046,6 +1175,9 @@ struct PaneView: View {
                             if row.placeRole != .unavailable {
                                 Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
                             }
+                            if canEditText(row) {
+                                Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
+                            }
                             if let folder = home(row) {
                                 Button("Show in folder", systemImage: "folder") { open(folder) }
                             } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
@@ -1067,8 +1199,7 @@ struct PaneView: View {
                             }
                             if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
                                 Button("Delete…", systemImage: "trash", role: .destructive) {
-                                    pane.marked = [row.id]
-                                    deleting = true
+                                    deleteTargets = pane.deleteTargets(forContextRow: row)
                                 }
                             }
                             if writesNext(to: row) {
@@ -1125,7 +1256,7 @@ struct PaneView: View {
             Task { await pane.refresh() }
         }
         .fullScreenCover(item: $viewing, onDismiss: {
-            if viewerOutcome?.downloaded == true { Task { await pane.reload() } }
+            if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true { Task { await pane.reload() } }
             viewerOutcome = nil
         }) { request in
             ViewerView(request: request, other: other)
@@ -1149,6 +1280,16 @@ struct PaneView: View {
                 else { action(.createFolder(newName)) }
             }.disabled(newName.isEmpty)
         }
+        .alert("New text file", isPresented: $creatingFile) {
+            TextField("File name (e.g. notes.txt or printer.cfg)", text: $newFileName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Cancel", role: .cancel) { }
+            Button("Create") { createFile(newFileName) }
+                .disabled(newFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Adds .txt when no file extension is entered.")
+        }
         .alert("Name in list", isPresented: Binding(get: { listNaming != nil }, set: { if !$0 { listNaming = nil } })) {
             TextField("Name", text: $listName)
             Button("Cancel", role: .cancel) { }
@@ -1159,11 +1300,17 @@ struct PaneView: View {
         .onChange(of: places.revision) { _, _ in
             if currentPlace != nil { Task { await pane.reload() } }
         }
-        .onChange(of: deleting) { _, shown in
-            if !shown && !pane.selecting { pane.marked.removeAll() }
-        }
-        .confirmationDialog("Delete \(pane.marked.count) selected items?", isPresented: $deleting, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { action(.delete(pane.rows.filter { pane.marked.contains($0.id) })) }
+        .confirmationDialog(
+            deleteTargets.count == 1 ? "Delete “\(deleteTargets[0].name)”?" : "Delete \(deleteTargets.count) selected items?",
+            isPresented: Binding(get: { !deleteTargets.isEmpty }, set: { if !$0 { deleteTargets = [] } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                let targets = deleteTargets
+                deleteTargets = []
+                action(.delete(targets))
+            }
+            Button("Cancel", role: .cancel) { deleteTargets = [] }
         } message: {
             Text(photoLocation ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
         }
@@ -1181,12 +1328,11 @@ struct PaneView: View {
         if let folder = home(row) {
             if row.isFolder { open(folder.subdirectory(row.name)) }
             else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { openArchive(row, at: url, from: folder) }
-            else {
-                // The viewer swipes through the results found in the same folder.
-                let files = pane.listed.filter { !$0.isFolder && $0.note == row.note }
+            else if let siblings = pane.viewerSiblings(for: row) {
+                // The viewer swipes through the results found in the exact same folder.
                 let outcome = ViewerOutcome()
                 viewerOutcome = outcome
-                viewing = ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: folder, outcome: outcome)
+                viewing = ViewerRequest(items: siblings.items, start: siblings.start, source: siblings.source, outcome: outcome)
             }
             return
         }

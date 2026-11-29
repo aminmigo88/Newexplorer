@@ -4,9 +4,10 @@ import AVKit
 import Photos
 import UniformTypeIdentifiers
 
-// Set while the viewer is open; the pane refreshes afterwards if iCloud files were downloaded.
+// Set while the viewer is open; the pane refreshes afterwards if files were downloaded or edited.
 final class ViewerOutcome {
     var downloaded = false
+    var modified = false
 }
 
 struct ViewerRequest: Identifiable {
@@ -24,6 +25,7 @@ final class ViewerModel: ObservableObject {
     let source: Location
     private let outcome: ViewerOutcome
     @Published var index: Int
+    @Published var revision = UUID()
     private var scratch: URL?
     private var prepared: [String: URL] = [:]
 
@@ -83,6 +85,10 @@ final class ViewerModel: ObservableObject {
         }
         if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audiovisualContent) {
             return .video(AVPlayerItem(url: url))
+        }
+        if PlainTextFile.handles(url.lastPathComponent),
+           let doc = try? await Task.detached(priority: .userInitiated, operation: { try PlainTextFile.load(url) }).value {
+            return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent))
         }
         return .file(url)
     }
@@ -167,6 +173,32 @@ final class ViewerModel: ObservableObject {
         return (entry, source)
     }
 
+    func editableTarget(for entry: Entry) -> (url: URL, keep: AnyObject?)? {
+        guard !entry.isFolder, !entry.inCloud, PlainTextFile.canEdit(entry.name),
+              (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return nil }
+        switch source {
+        case let .folder(grant, folder):
+            let url = folder.appendingPathComponent(entry.name)
+            guard !Incoming.isInbox(url) else { return nil }
+            return (url, grant)
+        case let .place(place):
+            guard entry.placeRole == .rootItem, let root = Places.shared.root(place) else { return nil }
+            return (root.url.appendingPathComponent(entry.name), root)
+        case let .selectedFiles(grants):
+            guard let grant = grants.first(where: { $0.url.absoluteString == entry.id }),
+                  !Incoming.isInbox(grant.url) else { return nil }
+            return (grant.url, grant)
+        default:
+            return nil
+        }
+    }
+
+    func markEdited(_ entry: Entry) {
+        prepared.removeValue(forKey: entry.id)
+        outcome.modified = true
+        revision = UUID()
+    }
+
     private func workspace() throws -> URL {
         if let scratch { return scratch }
         let made = try Files.workspace()
@@ -186,7 +218,7 @@ struct SharedFile: Identifiable {
     let url: URL
 }
 
-// Full-screen viewer: swipe for the next or previous file, Info, Share, and Send to the other pane.
+// Full-screen viewer: swipe for the next or previous file, Info, Edit, Share, and Send to the other pane.
 struct ViewerView: View {
     @StateObject private var model: ViewerModel
     @ObservedObject private var other: Pane
@@ -197,6 +229,7 @@ struct ViewerView: View {
     @State private var showingInfo = false
     @State private var sharing: SharedFile?
     @State private var preparingShare = false
+    @State private var editing: TextEditorRequest?
 
     init(request: ViewerRequest, other: Pane) {
         _model = StateObject(wrappedValue: ViewerModel(request))
@@ -205,12 +238,13 @@ struct ViewerView: View {
 
     private var entry: Entry { model.current }
     private var showsSend: Bool {
-        other.message == nil && SendRule.allows(other.location, sourceFolder: model.sourceFolder(for: entry))
+        other.message == nil && SendRule.allows(other.location, sourceFolder: model.sourceFolder(for: entry), origin: model.source)
     }
 
     var body: some View {
         NavigationStack {
             PagerView(count: model.items.count, index: $model.index, page: model.page)
+                .id(model.revision)
                 .navigationTitle(entry.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -218,6 +252,15 @@ struct ViewerView: View {
                         Button("Close") { dismiss() }.disabled(transfers.running).accessibilityIdentifier("viewer-close")
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
+                        if let target = model.editableTarget(for: entry) {
+                            let current = entry
+                            Button {
+                                editing = TextEditorRequest(url: target.url, keep: target.keep) {
+                                    model.markEdited(current)
+                                }
+                            } label: { Image(systemName: "square.and.pencil") }
+                            .accessibilityLabel("Edit text").accessibilityIdentifier("viewer-edit")
+                        }
                         Button { showingInfo = true } label: { Image(systemName: "info.circle") }
                             .accessibilityLabel("Info").accessibilityIdentifier("viewer-info")
                         Button(action: share) {
@@ -230,6 +273,7 @@ struct ViewerView: View {
         .onChange(of: model.index) { _, _ in problem = nil }
         .conflictQuestion(transfers)
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
+        .sheet(item: $editing) { TextEditorSheet(request: $0) }
         .sheet(item: $sharing) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
         .onDisappear { model.cleanup() }
     }
@@ -351,6 +395,7 @@ struct PagerView: UIViewControllerRepresentable {
 
 enum PageContent {
     case file(URL)
+    case text(PlainTextDocument, Bool)
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
@@ -421,6 +466,8 @@ final class PageController: UIViewController {
             let preview = QLPreviewController()
             preview.dataSource = source
             embed(preview)
+        case let .text(doc, mono):
+            embed(TextPreviewController(document: doc, monospaced: mono))
         case let .image(image):
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):

@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import CryptoKit
 import Photos
 import AVFoundation
 import ImageIO
@@ -16,11 +18,17 @@ struct InfoSection: Identifiable {
     var id: String { title }
 }
 
+struct ChecksumTarget {
+    let bytes: Int64?
+    let resolve: @MainActor () async throws -> URL
+}
+
 // What an Info sheet shows and how to load it; cleanup runs when the sheet closes.
 struct InfoRequest: Identifiable {
     let id = UUID()
     let title: String
     let load: @MainActor () async throws -> [InfoSection]
+    var checksums: ChecksumTarget? = nil
     var cleanup: (@MainActor () -> Void)? = nil
 }
 
@@ -28,19 +36,30 @@ struct InfoRequest: Identifiable {
 struct InfoView: View {
     private let title: String
     private let load: @MainActor () async throws -> [InfoSection]
+    private let checksumTarget: ChecksumTarget?
     private let cleanup: (@MainActor () -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var sections: [InfoSection]?
     @State private var failure: String?
+    @State private var checksumRows: [InfoRow]?
+    @State private var hashing = false
+    @State private var checksumError: String?
+    @State private var hashTask: Task<Void, Never>?
 
     init(entry: Entry, model: ViewerModel) {
         title = entry.name
         load = { try await MediaInfo.sections(for: entry, in: model) }
+        if case .photos = model.source {
+            checksumTarget = nil
+        } else {
+            checksumTarget = ChecksumTarget(bytes: entry.bytes) { try await model.file(for: entry) }
+        }
         cleanup = nil
     }
     init(_ request: InfoRequest) {
         title = request.title
         load = request.load
+        checksumTarget = request.checksums
         cleanup = request.cleanup
     }
 
@@ -59,6 +78,38 @@ struct InfoView: View {
                             }
                         }
                     }
+                    if checksumTarget != nil {
+                        Section("Checksums") {
+                            if let checksumRows {
+                                ForEach(checksumRows) { row in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.label).font(.caption).foregroundStyle(.secondary)
+                                        Text(row.value)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .textSelection(.enabled)
+                                    }
+                                    .contextMenu {
+                                        Button("Copy " + row.label, systemImage: "doc.on.doc") {
+                                            UIPasteboard.general.string = row.value
+                                        }
+                                    }
+                                }
+                            } else if hashing {
+                                HStack {
+                                    Text("Calculating SHA-256 and MD5…").foregroundStyle(.secondary)
+                                    Spacer()
+                                    ProgressView()
+                                }
+                            } else {
+                                if let checksumError {
+                                    Text(checksumError).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Button("Calculate SHA-256 and MD5", systemImage: "number") {
+                                    startHashing(force: true)
+                                }.accessibilityIdentifier("info-checksums")
+                            }
+                        }
+                    }
                 } else {
                     HStack { Spacer(); ProgressView(); Spacer() }
                 }
@@ -73,14 +124,64 @@ struct InfoView: View {
         }
         .presentationDetents([.medium, .large])
         .task {
-            do { sections = try await load() }
-            catch { failure = error.localizedDescription }
+            do {
+                sections = try await load()
+                startHashing(force: false)
+            } catch { failure = error.localizedDescription }
         }
-        .onDisappear { cleanup?() }
+        .onDisappear {
+            hashTask?.cancel()
+            hashTask = nil
+            cleanup?()
+        }
+    }
+
+    @MainActor private func startHashing(force: Bool) {
+        guard let target = checksumTarget, !hashing, checksumRows == nil else { return }
+        if !force, let known = target.bytes, known > MediaInfo.autoChecksumLimit { return }
+        hashing = true
+        checksumError = nil
+        hashTask = Task {
+            defer { hashing = false }
+            do {
+                let url = try await target.resolve()
+                if !force, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                   Int64(size) > MediaInfo.autoChecksumLimit {
+                    return
+                }
+                let digests = try await Task.detached(priority: .utility) {
+                    try MediaInfo.checksums(url)
+                }.value
+                guard !Task.isCancelled else { return }
+                checksumRows = [InfoRow(label: "SHA-256", value: digests.sha256),
+                                InfoRow(label: "MD5", value: digests.md5)]
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { checksumError = error.localizedDescription }
+            }
+        }
     }
 }
 
 enum MediaInfo {
+    static let autoChecksumLimit: Int64 = 64 * 1024 * 1024
+
+    static func checksums(_ url: URL) throws -> (sha256: String, md5: String) {
+        try Files.read(url) { item in
+            let handle = try FileHandle(forReadingFrom: item)
+            defer { try? handle.close() }
+            var sha = SHA256()
+            var md5 = Insecure.MD5()
+            while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                sha.update(data: chunk)
+                md5.update(data: chunk)
+            }
+            return (sha.finalize().map { String(format: "%02x", $0) }.joined(),
+                    md5.finalize().map { String(format: "%02x", $0) }.joined())
+        }
+    }
+
     @MainActor static func sections(for entry: Entry, in model: ViewerModel) async throws -> [InfoSection] {
         let place = model.whereText(for: entry)
         if case .photos = model.source { return try await photoSections(entry, place: place) }
@@ -101,7 +202,12 @@ enum MediaInfo {
         if case .share = location { return InfoRequest(title: row.name) { entrySections(row, place: location.title) } }
         if row.inCloud { return InfoRequest(title: row.name) { entrySections(row, place: location.title, stored: "In iCloud, not downloaded") } }
         let model = ViewerModel(ViewerRequest(items: [row], start: 0, source: location, outcome: ViewerOutcome()))
-        return InfoRequest(title: row.name, load: { try await sections(for: row, in: model) }, cleanup: { model.cleanup() })
+        let checksumTarget: ChecksumTarget? = {
+            if case .photos = location { return nil }
+            return ChecksumTarget(bytes: row.bytes) { try await model.file(for: row) }
+        }()
+        return InfoRequest(title: row.name, load: { try await sections(for: row, in: model) },
+                           checksums: checksumTarget, cleanup: { model.cleanup() })
     }
     // What the list already knows, for files that would have to be downloaded first.
     static func entrySections(_ row: Entry, place: String, stored: String? = nil) -> [InfoSection] {

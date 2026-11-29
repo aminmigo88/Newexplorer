@@ -94,7 +94,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.14.0'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.15.0'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -108,14 +108,14 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.14.0'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.15.0'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.14.0'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.15.0'
         with:
-          name: Newexplorer-v0.14.0-unsigned
+          name: Newexplorer-v0.15.0-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt

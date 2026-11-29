@@ -6,19 +6,23 @@ import UniformTypeIdentifiers
 enum FileIcon {
     static func symbol(for name: String, isFolder: Bool) -> String {
         if isFolder { return "folder.fill" }
-        if ArchiveTools.isBrowsable(name) { return "archivebox" }
-        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return "doc" }
-        if type.conforms(to: .image) { return "photo" }
-        if type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio) { return "film" }
-        if type.conforms(to: .audio) { return "music.note" }
-        if type.conforms(to: .pdf) { return "doc.richtext" }
-        if type.conforms(to: .presentation) { return "rectangle.on.rectangle" }
-        if type.conforms(to: .spreadsheet) { return "tablecells" }
-        if type.conforms(to: .archive) { return "archivebox" }
-        if type.conforms(to: .sourceCode) || type.conforms(to: .script) || type.conforms(to: .json) || type.conforms(to: .xml) {
-            return "chevron.left.forwardslash.chevron.right"
+        if ArchiveTools.isBrowsable(name) || name.lowercased().hasSuffix(".7z") { return "archivebox" }
+        if let type = UTType(filenameExtension: (name as NSString).pathExtension) {
+            if type.conforms(to: .image) { return "photo" }
+            if type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio) { return "film" }
+            if type.conforms(to: .audio) { return "music.note" }
+            if type.conforms(to: .pdf) { return "doc.richtext" }
+            if type.conforms(to: .presentation) { return "rectangle.on.rectangle" }
+            if type.conforms(to: .spreadsheet) { return "tablecells" }
+            if type.conforms(to: .archive) { return "archivebox" }
+            if type.conforms(to: .sourceCode) || type.conforms(to: .script) || type.conforms(to: .json) || type.conforms(to: .xml) {
+                return "chevron.left.forwardslash.chevron.right"
+            }
+            if type.conforms(to: .text) || type.conforms(to: .compositeContent) { return "doc.text" }
         }
-        if type.conforms(to: .text) || type.conforms(to: .compositeContent) { return "doc.text" }
+        if PlainTextFile.handles(name) {
+            return PlainTextFile.isMonospaced(name) ? "chevron.left.forwardslash.chevron.right" : "doc.text"
+        }
         return "doc"
     }
     // Photos, videos, PDFs and DXF drawings get a thumbnail; other files keep their type icon.

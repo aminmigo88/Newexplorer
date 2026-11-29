@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP and IGES models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.14.0 (build 20)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.15.0 (build 21)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -88,10 +88,11 @@ What you can do in each:
 
 ### Viewer and Info
 
-- Tap a file, photo or video to open it. Photos fit the screen and zoom with two fingers or a double tap. Videos play in the system player, and other files open in Quick Look.
+- Tap a file, photo or video to open it. Photos fit the screen and zoom with two fingers or a double tap. Videos play in the system player, plain-text, config, code and G-code files open in a built-in text viewer with Find, and other files open in Quick Look.
+- For editable local text, config, G-code or HTML/SVG files up to 10 MB, tap the pencil button in the viewer (or long-press the row and choose **Edit text**) to edit and save atomically while preserving encoding and line endings.
 - Swipe left or right for the next or previous file in the list, in the order shown. In the 3D view, use the ‹ › buttons instead.
 - **Send to** *(the other pane's address)* copies the item there in one tap, the same as Copy and Paste. **Share** opens the share sheet.
-- **ⓘ Info** shows the name, kind, size, dates and where the item is.
+- **ⓘ Info** shows the name, kind, size, dates, where the item is, and **SHA-256** and **MD5** checksums (calculated automatically up to 64 MB and on demand for larger files).
   - Photos add dimensions, camera, lens, focal length, aperture, shutter speed, ISO, date taken and location.
   - Videos add duration, resolution and frame rate.
   - For a folder (long-press, then **Info**), it shows the total size and how many files and folders it holds.
@@ -166,7 +167,7 @@ What you can do in each:
 
 ### Saving files from other apps
 
-- In another app's share sheet, choose Newexplorer (Open in or Copy to). A sheet asks where to save: **App files**, or the location shown in pane A or B when it can take the files. Photos takes only images and videos.
+- In another app's share sheet, choose Newexplorer (Open in or Copy to). Choose **Preview now** (or **Browse archive** for a single ZIP, RAR, TAR, TGZ or ISO) to inspect the file immediately without saving a copy first, or save to **App files** or an open pane location that accepts it. Photos takes only images and videos.
 - iOS's temporary Inbox copy is removed afterwards.
 
 ### Reopening where you were
@@ -183,16 +184,16 @@ What you can do in each:
   - **Refresh** and **Show hidden files**
   - **Sort by** Name, Date, Size or Kind. Pick the current order again to reverse it.
   - **Select visible items** and **Clear selection**
-  - **Compress selected items…**, **New folder** and **Delete selected…** (asks first)
+  - **Compress selected items…**, **New folder**, **New text file** and **Delete selected…** (asks first)
   - **Find duplicates and empty folders**
 - Folders stay on top, and each pane keeps its own order. Photos keeps its own order: newest first by default, and no Size.
-- Long-press an item to rename or delete it.
+- Long-press an item to edit text, rename or delete it.
 - The ⚙︎ menu shows the version and has **Clear temporary transfer files**.
 
 ### Storage review
 
-- **Find duplicates and empty folders** (in App files and Files folders) lists files with identical contents (same size and SHA-256), the space their extra copies take, and empty folders.
-- It only reports. Delete the copies you don't want in the browser. Identical contents alone don't tell you which copy is safe to delete, and a scan can download cloud files.
+- **Find duplicates and empty folders** (in App files and Files folders) lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files** in the folder, and **Empty folders**.
+- Tap any duplicate copy or largest file in Storage review to preview it in the viewer, or tap its trash button to confirm and permanently delete that copy or empty folder in place.
 
 ## Permissions
 
@@ -245,8 +246,8 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 
 1. It builds Open CASCADE 7.9.3 for iPhone and simulator with `Scripts/build_occt.sh`, or takes it from the Actions cache. The first build takes about an hour; the cache is used until that script changes.
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.14.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.14.0-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/v0.15.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.15.0-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -283,15 +284,16 @@ Notes:
 
 - **Unit tests** cover:
   - copying, streaming and cancelling, name conflicts, moves and unique names
-  - folder Info, ZIPs, archive browsing and extraction
+  - folder Info, SHA-256 and MD5 checksums, ZIPs, archive browsing and extraction
+  - plain-text, config and G-code viewing, creating and atomic editing
   - the On My iPhone and iCloud Drive lists and their deletes, and picked files
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
-  - share paths, and two connections to the same share
+  - share paths, case-only renames, and two connections to the same share
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP and IGES: a box from each, an IGES wireframe, and files that aren't CAD
-  - subfolder search, reopening the exact folder, receiving files, file icons and the storage scan
+  - subfolder search, reopening the exact folder, receiving files, file icons and interactive storage review
 - **UI tests** cover:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
@@ -309,6 +311,17 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and STEP and IGES colors aren't used.
 
 ## Version history
+
+### 0.15.0 (build 21)
+
+- **Preview now & Browse archive** when opening files from other apps: inspect incoming STEP, DXF, 3D, text, PDF or media files in the viewer — or browse inside an incoming ZIP, RAR, TAR, TGZ or ISO — without saving a copy to a folder first.
+- **Built-in plain-text, config and G-code viewer and editor**: view and edit `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini`, `.toml`, `.yaml`, `.json`, `.xml`, `.csv`, `.gcode`, `.nc` and source files up to 10 MB with Find, **New text file** in the ⋯ menu, **Edit text** in the viewer and row menu, line-ending and BOM/encoding preservation, and staged atomic saves.
+- **Interactive Storage review**: lists the top 25 **Largest files** alongside duplicate groups and empty folders, with tap-to-preview in the viewer and confirmed in-place deletion of extra copies, large files and empty folders.
+- **SHA-256 and MD5 checksums in ⓘ Info**: single-pass streaming checksums with copyable hex digests (calculated automatically up to 64 MB and on demand for larger files).
+- **Bug fixes**:
+  - Case-only renames (`readme.txt` → `README.txt`) now work on local case-insensitive APFS volumes and Windows SMB shares (with crash-safe recovery on SMB disconnect).
+  - Long-pressing a row and choosing **Delete…** targets only that row without overwriting existing multi-selection ticks.
+  - Subfolder search (**Subfolders**) groups swipeable viewer neighbours by actual folder identity instead of display note text, **Send to** skips the same SMB folder when open in both panes, and archive/Photos → SMB copies count transfer progress bytes once instead of twice.
 
 ### 0.14.0 (build 20)
 

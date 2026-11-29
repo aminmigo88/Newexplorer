@@ -174,11 +174,26 @@ struct SaveChoice: Identifiable {
     let location: Location
 }
 
-// Asked when another app hands files to Newexplorer: where to save them.
+struct IncomingPreview: Identifiable {
+    let id = UUID()
+    let request: ViewerRequest
+    let inboxURLs: [URL]
+}
+
+struct ReportSession: Identifiable {
+    let id = UUID()
+    let grant: FolderGrant
+    let root: URL
+    let initial: ScanReport
+}
+
+// Asked when another app hands files to Newexplorer: preview right away or choose where to save them.
 struct SaveToView: View {
     let urls: [URL]
     let choices: [SaveChoice]
     @ObservedObject var transfers: TransferCenter
+    var preview: (() -> Void)? = nil
+    var browseArchive: (() -> Void)? = nil
     let save: (Location) -> Void
     let cancel: () -> Void
     var body: some View {
@@ -187,6 +202,22 @@ struct SaveToView: View {
                 Section {
                     ForEach(urls, id: \.self) { url in
                         Label(url.lastPathComponent, systemImage: FileIcon.symbol(for: url.lastPathComponent, isFolder: url.hasDirectoryPath))
+                    }
+                }
+                if preview != nil || browseArchive != nil {
+                    Section {
+                        if let preview {
+                            Button(action: preview) {
+                                Label(urls.count == 1 ? "Preview now" : "Preview files", systemImage: "eye")
+                            }.accessibilityIdentifier("incoming-preview")
+                        }
+                        if let browseArchive {
+                            Button(action: browseArchive) {
+                                Label("Browse archive", systemImage: "archivebox")
+                            }.accessibilityIdentifier("incoming-browse-archive")
+                        }
+                    } footer: {
+                        Text("Opens without saving a copy to a folder first.")
                     }
                 }
                 Section {
@@ -198,7 +229,7 @@ struct SaveToView: View {
                     if transfers.running { Text("Waiting for the current copy to finish…") }
                 }
             }
-            .navigationTitle(urls.count == 1 ? "Save file" : "Save \(urls.count) files")
+            .navigationTitle(urls.count == 1 ? "Open or save file" : "Open or save \(urls.count) files")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel) } }
         }
@@ -229,30 +260,247 @@ struct PhotoThumbnail: View {
 }
 
 struct ReportView: View {
-    let report: ScanReport
+    private enum PendingDelete {
+        case file(path: String, remainingCopies: Int?)
+        case emptyFolder(String)
+        case allEmptyFolders([String])
+
+        var title: String {
+            switch self {
+            case let .file(path, _): return "Delete “\((path as NSString).lastPathComponent)”?"
+            case let .emptyFolder(path): return "Remove empty folder “\((path as NSString).lastPathComponent)”?"
+            case let .allEmptyFolders(paths): return "Remove \(paths.count) empty folders?"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case let .file(path, remaining?):
+                return "Permanently deletes \(path). \(remaining) identical \(remaining == 1 ? "copy stays" : "copies stay") in this folder."
+            case let .file(path, nil):
+                return "Permanently deletes \(path). This cannot be undone."
+            case let .emptyFolder(path):
+                return "Removes \(path) only if it is still empty."
+            case .allEmptyFolders:
+                return "Removes only folders that are still empty."
+            }
+        }
+    }
+
+    let session: ReportSession
+    @ObservedObject var otherPane: Pane
+    let onChanged: @MainActor () async -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var report: ScanReport
+    @State private var busy = false
+    @State private var error: String?
+    @State private var pendingDelete: PendingDelete?
+    @State private var viewing: ViewerRequest?
+    @State private var viewerOutcome: ViewerOutcome?
+
+    init(session: ReportSession, otherPane: Pane, onChanged: @escaping @MainActor () async -> Void) {
+        self.session = session
+        _otherPane = ObservedObject(wrappedValue: otherPane)
+        self.onChanged = onChanged
+        _report = State(initialValue: session.initial)
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("Identical file contents") {
-                    if report.groups.isEmpty { Text("No duplicate files found.") }
+                Section {
+                    LabeledContent("Size of extra copies", value: ByteCountFormatter.string(fromByteCount: report.reclaimable, countStyle: .file))
+                    if report.skipped > 0 { Text("\(report.skipped) items could not be checked.").foregroundStyle(.secondary) }
+                }
+                Section {
+                    if report.groups.isEmpty {
+                        Text("No duplicate files found.").foregroundStyle(.secondary)
+                    }
                     ForEach(report.groups.indices, id: \.self) { index in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(report.groups[index].count) copies").font(.headline)
-                            ForEach(report.groups[index], id: \.self) { Text($0).font(.callout) }
+                        let group = report.groups[index]
+                        let each = index < report.groupSizes.count ? report.groupSizes[index] : 0
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(each > 0
+                                 ? "\(group.count) copies · \(ByteCountFormatter.string(fromByteCount: each, countStyle: .file)) each"
+                                 : "\(group.count) copies")
+                                .font(.subheadline.weight(.semibold))
+                            ForEach(group, id: \.self) { path in
+                                HStack(spacing: 10) {
+                                    Button { openPreview(path) } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: FileIcon.symbol(for: (path as NSString).lastPathComponent, isFolder: false))
+                                                .foregroundStyle(.secondary)
+                                            Text(path).font(.callout).foregroundStyle(.primary).multilineTextAlignment(.leading)
+                                            Spacer()
+                                        }.contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                    Button(role: .destructive) {
+                                        pendingDelete = .file(path: path, remainingCopies: max(group.count - 1, 0))
+                                    } label: {
+                                        Image(systemName: "trash").font(.callout)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Delete \(path)")
+                                }
+                            }
+                        }.padding(.vertical, 2)
+                    }
+                } header: { Text("Identical file contents") } footer: {
+                    if !report.groups.isEmpty { Text("Tap a file to preview it before deleting an extra copy.") }
+                }
+
+                Section {
+                    if report.largestFiles.isEmpty {
+                        Text("No files found.").foregroundStyle(.secondary)
+                    }
+                    ForEach(report.largestFiles) { item in
+                        HStack(spacing: 10) {
+                            Button { openPreview(item.path) } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: FileIcon.symbol(for: (item.path as NSString).lastPathComponent, isFolder: false))
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.path).font(.callout).foregroundStyle(.primary).lineLimit(2)
+                                        Text(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            Button(role: .destructive) {
+                                pendingDelete = .file(path: item.path, remainingCopies: nil)
+                            } label: {
+                                Image(systemName: "trash").font(.callout)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete \(item.path)")
+                        }
+                    }
+                } header: { Text("Largest files") }
+
+                Section("Empty folders") {
+                    if report.emptyFolders.isEmpty {
+                        Text("No empty folders found.").foregroundStyle(.secondary)
+                    }
+                    if report.emptyFolders.count > 1 {
+                        Button("Remove all empty folders…", role: .destructive) {
+                            pendingDelete = .allEmptyFolders(report.emptyFolders)
+                        }
+                    }
+                    ForEach(report.emptyFolders, id: \.self) { folder in
+                        HStack {
+                            Label(folder, systemImage: "folder").font(.callout)
+                            Spacer()
+                            Button(role: .destructive) {
+                                pendingDelete = .emptyFolder(folder)
+                            } label: {
+                                Image(systemName: "trash").font(.callout)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove \(folder)")
                         }
                     }
                 }
-                Section("Empty folders") {
-                    if report.emptyFolders.isEmpty { Text("No empty folders found.") }
-                    ForEach(report.emptyFolders, id: \.self) { Text($0) }
+            }
+            .disabled(busy)
+            .navigationTitle("Storage review")
+            .toolbar {
+                if busy {
+                    ToolbarItem(placement: .cancellationAction) { ProgressView() }
                 }
-                Section {
-                    LabeledContent("Size of extra copies", value: ByteCountFormatter.string(fromByteCount: report.reclaimable, countStyle: .file))
-                    if report.skipped > 0 { Text("\(report.skipped) items could not be checked.") }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.disabled(busy)
                 }
-            }.navigationTitle("Storage review")
-            .toolbar { Button("Done") { dismiss() } }
+            }
+        }
+        .confirmationDialog(pendingDelete?.title ?? "Delete?",
+                            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible, presenting: pendingDelete) { choice in
+            Button("Delete", role: .destructive) { performDelete(choice) }
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: { choice in
+            Text(choice.message)
+        }
+        .alert("Storage review", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") { error = nil }
+        } message: { Text(error ?? "") }
+        .fullScreenCover(item: $viewing, onDismiss: {
+            if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true {
+                refreshReport()
+            }
+            viewerOutcome = nil
+        }) { request in
+            ViewerView(request: request, other: otherPane)
+        }
+    }
+
+    @MainActor private func openPreview(_ relativePath: String) {
+        do {
+            let url = try ScanReport.resolve(relativePath, in: session.root)
+            if ArchiveTools.isBrowsable(url.lastPathComponent) {
+                error = "Close Storage review to browse inside “\(url.lastPathComponent)”."
+                return
+            }
+            let parent = url.deletingLastPathComponent()
+            let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let entry = Entry(id: url.lastPathComponent, name: url.lastPathComponent, isFolder: false,
+                              bytes: info?.fileSize.map { Int64($0) }, date: info?.contentModificationDate)
+            let outcome = ViewerOutcome()
+            viewerOutcome = outcome
+            viewing = ViewerRequest(items: [entry], start: 0, source: .folder(session.grant, parent), outcome: outcome)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    @MainActor private func refreshReport() {
+        guard !busy else { return }
+        busy = true
+        let grant = session.grant
+        let root = session.root
+        Task {
+            defer { busy = false }
+            do {
+                report = try await Task.detached {
+                    try withExtendedLifetime(grant) { try Files.read(root) { try ScanReport.scan($0) } }
+                }.value
+                await onChanged()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func performDelete(_ choice: PendingDelete) {
+        guard !busy else { return }
+        busy = true
+        pendingDelete = nil
+        let grant = session.grant
+        let root = session.root
+        Task {
+            defer { busy = false }
+            do {
+                let updated = try await Task.detached {
+                    try withExtendedLifetime(grant) {
+                        switch choice {
+                        case let .file(path, _):
+                            try ScanReport.deleteFile(path, in: root)
+                        case let .emptyFolder(path):
+                            try ScanReport.deleteEmptyFolder(path, in: root)
+                        case let .allEmptyFolders(paths):
+                            // Deeper empty folders go first so newly emptied parents are picked up on the rescan.
+                            for path in paths.sorted(by: { $0.count > $1.count }) {
+                                try ScanReport.deleteEmptyFolder(path, in: root)
+                            }
+                        }
+                        return try Files.read(root) { try ScanReport.scan($0) }
+                    }
+                }.value
+                report = updated
+                await onChanged()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

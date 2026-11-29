@@ -47,4 +47,17 @@ enum Incoming {
     static func discard(_ urls: [URL]) {
         for url in urls where isInbox(url) { try? Files.fm.removeItem(at: url) }
     }
+    static func previewableURLs(_ urls: [URL]) -> [URL] {
+        urls.filter { url in
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? url.hasDirectoryPath
+            return !isDir && !ArchiveTools.isBrowsable(url.lastPathComponent)
+        }
+    }
+    static func browsableArchive(_ urls: [URL]) -> URL? {
+        guard urls.count == 1 else { return nil }
+        let url = urls[0]
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? url.hasDirectoryPath
+        guard !isDir, ArchiveTools.isBrowsable(url.lastPathComponent) else { return nil }
+        return url
+    }
 }

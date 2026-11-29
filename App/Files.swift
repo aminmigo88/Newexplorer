@@ -266,27 +266,52 @@ enum Files {
 }
 
 struct ScanReport {
+    struct RankedFile: Equatable, Identifiable {
+        let path: String
+        let bytes: Int64
+        let date: Date?
+        var id: String { path }
+    }
+
+    static let largestLimit = 25
     var groups: [[String]] = []
+    var groupSizes: [Int64] = []
+    var largestFiles: [RankedFile] = []
     var emptyFolders: [String] = []
     var skipped = 0
     var reclaimable: Int64 = 0
+
     static func scan(_ root: URL) throws -> ScanReport {
         var report = ScanReport()
         var sizes: [Int64: [URL]] = [:]
-        func relative(_ url: URL) -> String { url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/") }
+        var allFiles: [RankedFile] = []
+        let baseRoot = root.standardizedFileURL
+        let baseCount = baseRoot.pathComponents.count
+        func relative(_ url: URL) -> String { url.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/") }
         func collect(_ directory: URL) throws {
             let contents = try Files.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Directory.keys))
-            if contents.isEmpty && directory != root { report.emptyFolders.append(relative(directory)) }
+            if contents.isEmpty && directory.standardizedFileURL != baseRoot { report.emptyFolders.append(relative(directory)) }
             for url in contents {
+                if url.lastPathComponent.hasPrefix(".NX-") { continue }
                 do {
                     let info = try url.resourceValues(forKeys: Directory.keys)
                     if info.isSymbolicLink == true { continue }
                     if info.isDirectory == true { try collect(url) }
-                    else if info.isRegularFile == true, let size = info.fileSize, size > 0 { sizes[Int64(size), default: []].append(url) }
+                    else if info.isRegularFile == true, let size = info.fileSize, size > 0 {
+                        let byteCount = Int64(size)
+                        sizes[byteCount, default: []].append(url)
+                        allFiles.append(RankedFile(path: relative(url), bytes: byteCount, date: info.contentModificationDate))
+                    }
                 } catch { report.skipped += 1 }
             }
         }
-        try collect(root)
+        try collect(baseRoot)
+        report.largestFiles = Array(allFiles.sorted {
+            if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+            return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }.prefix(largestLimit))
+
+        var pairedGroups: [([String], Int64)] = []
         for (size, candidates) in sizes where candidates.count > 1 {
             var hashes: [Data: [String]] = [:]
             for url in candidates {
@@ -294,12 +319,53 @@ struct ScanReport {
                 catch { report.skipped += 1 }
             }
             for matches in hashes.values where matches.count > 1 {
-                report.groups.append(matches.sorted())
+                pairedGroups.append((matches.sorted(), size))
                 report.reclaimable += size * Int64(matches.count - 1)
             }
         }
-        report.groups.sort { $0[0] < $1[0] }
+        pairedGroups.sort { $0.0[0] < $1.0[0] }
+        report.groups = pairedGroups.map(\.0)
+        report.groupSizes = pairedGroups.map(\.1)
         report.emptyFolders.sort()
         return report
+    }
+
+    static func resolve(_ relativePath: String, in root: URL) throws -> URL {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else { throw ExplorerError("Invalid item path.") }
+        var current = root.standardizedFileURL
+        for part in parts {
+            current = current.appendingPathComponent(try safeName(part))
+            let info = try current.resourceValues(forKeys: [.isSymbolicLinkKey])
+            guard info.isSymbolicLink != true else { throw ExplorerError("Symbolic links cannot be modified here.") }
+        }
+        guard PaneSpot.path(from: root, to: current) == parts else {
+            throw ExplorerError("Item is outside the scanned folder.")
+        }
+        return current
+    }
+
+    static func deleteFile(_ relativePath: String, in root: URL) throws {
+        let target = try resolve(relativePath, in: root)
+        let info = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isSymbolicLink != true, info.isRegularFile == true else {
+            throw ExplorerError("Only regular files can be deleted here.")
+        }
+        try Files.remove(target)
+    }
+
+    static func deleteEmptyFolder(_ relativePath: String, in root: URL) throws {
+        let target = try resolve(relativePath, in: root)
+        try Files.write(target.deletingLastPathComponent()) { _ in
+            let info = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard info.isSymbolicLink != true, info.isDirectory == true else {
+                throw ExplorerError("Only empty folders can be removed here.")
+            }
+            let contents = try Files.fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)
+            guard contents.isEmpty else {
+                throw ExplorerError("“\(target.lastPathComponent)” is no longer empty.")
+            }
+            try Files.fm.removeItem(at: target)
+        }
     }
 }

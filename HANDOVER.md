@@ -7,38 +7,53 @@
 | 0.12.0 | Optimize CAD memory, cancel CAD loading, recover interrupted SMB transfers, improve regression testing, establish shared AI handover. |
 | 0.13.0 | Original STEP colors, assembly hierarchy, individual component selection, hide and isolate components, dimensions and measurement tools. |
 | 0.14.0 | 7z and encrypted archives, transfer queue, favorite locations, additional tabs, SFTP support. |
+| 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
 
 ## Current work
 
-v0.14.0 starts from build 18 at `ff3966a` on `dev/v0.14.0`. Amine reported that v0.13.0 works on his iPhone. Individual feature results were not supplied. The scope is the five file-management items in the roadmap above.
+Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplorer/pull/18) (`0.12.0`), [#19](https://github.com/aminmigo88/Newexplorer/pull/19) (`0.13.0`) and [#20](https://github.com/aminmigo88/Newexplorer/pull/20) (`0.14.0` build 20) into `main` (`d468d68`) after confirming build 20 fixed the RAR issue on iPhone 17 Pro Max, and selected the **Everyday File-Manager Polish & Bug Sweep** scope for `v0.15.0` on `dev/v0.15.0`.
 
-Build 19 added persistent favorites and extra tabs, a session transfer queue, plain and encrypted 7z extraction, encrypted ZIP extraction, and an SFTP browser with pinned host key verification. The loopback test found that Citadel 0.12.1 appended a flags field to an SFTP v3 rename request; `Scripts/prepare_citadel.sh` applies `Scripts/citadel-sftp-v3.patch` to the pinned upstream revision before Xcode resolves packages.
+### Build 21 — Everyday file-manager polish & bug sweep (`dev/v0.15.0`)
 
-### Build 20 — RAR / non-ASCII archive fix
+- **Preview now & Browse archive (`App/PaneSpot.swift`, `App/Views.swift`, `App/Browser.swift`)**:
+  - `SaveToView` (`onOpenURL`) now offers **Preview now** (for incoming files) and **Browse archive** (for a single browsable `.zip`/`.rar`/`.tar`/`.tgz`/`.iso`) without forcing a folder copy first.
+  - `Documents/Inbox` temporary copies are discarded only after the viewer closes (or moved into `NX-` temporary workspace when browsing an Inbox archive), while files opened in place from Files retain their `FolderGrant` untouched.
+- **Built-in plain-text, config and G-code viewer & editor (`App/TextFile.swift`, `App/Viewer.swift`, `App/Browser.swift`, `App/FileActions.swift`)**:
+  - `PlainTextFile` handles `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini`, `.toml`, `.yaml`, `.yml`, `.env`, `.json`, `.jsonl`, `.xml`, `.plist` (XML; binary `bplist00` falls back to Quick Look in the viewer and is rejected before editing), `.csv`, `.tsv`, `.gcode`, `.gco`, `.nc`, `.cnc`, `.scad` and source files up to 10 MB, plus **Edit text** for `.html`/`.htm`/`.svg`.
+  - Detects and preserves UTF-8, UTF-8 BOM, UTF-16 LE/BE and ISO-8859-1 (upgrading Latin-1 to UTF-8 if characters outside Latin-1 are added) as well as dominant line endings (`LF`, `CRLF`, `CR`).
+  - Saves atomically via `.NX-` staging and `Files.place(..., replacing: true)` inside `Files.write`, preserving the existing file on failure or cancellation. Blocks in-place editing of ephemeral `Documents/Inbox` copies. Adds **New text file** in the pane `⋯` menu and **Edit text** in both `ViewerView` and row context menus.
+- **Interactive Storage review (`App/Files.swift`, `App/Views.swift`, `App/Browser.swift`)**:
+  - `ScanReport` now ranks the top 25 `largestFiles` and records `groupSizes` alongside `groups`, `emptyFolders` and `reclaimable` (skipping `.NX-` staging items and symbolic links).
+  - `ReportView` lets the user tap any duplicate copy or largest file to preview it in `ViewerView`, or confirm deletion of individual files and still-empty folders (`ScanReport.deleteFile` / `ScanReport.deleteEmptyFolder` verify `PaneSpot.path` containment, non-symlink status and directory emptiness before removal, then rescan and reload affected panes).
+- **SHA-256 and MD5 checksums (`App/Info.swift`)**:
+  - `MediaInfo.checksums(_:)` streams a file once in 1 MB chunks through both `SHA256` and `Insecure.MD5` with `Task.checkCancellation()`.
+  - `InfoView` renders `File`/`Image`/`Video` metadata immediately, auto-computes checksums in the background for files up to 64 MB, and offers an on-demand **Calculate SHA-256 and MD5** button above 64 MB, with text selection and context-menu Copy.
+- **Bug sweep (`App/FileActions.swift`, `App/ShareRecovery.swift`, `App/Browser.swift`, `App/Locations.swift`, `App/Transfer.swift`)**:
+  - **Case-only renames (`readme.txt` → `README.txt`)**: Local `.folder` checks `fileResourceIdentifierKey` to distinguish the same underlying file on case-insensitive APFS from a distinct sibling on case-sensitive volumes, applying atomic `Darwin.rename` (with staged rollback fallback). SMB `.share` checks sibling collisions excluding `entry.name` and runs case-only renames through durable `ShareRecovery.renameCaseOnly` so a mid-rename disconnect restores the original filename. `ShareRecovery.records()` also skips corrupt `.json` files via `compactMap`.
+  - **Non-destructive row `Delete…`**: Context-menu **Delete…** uses `Pane.deleteTargets(forContextRow:)` (`[row]`) without overwriting `pane.marked`, preserving active multi-selections across confirmation or cancellation.
+  - **`DeepSearch` viewer grouping & same-SMB-folder `Send` guard**: `Pane.viewerSiblings(for:)` groups swipeable subfolder-search files by `Location.sameContainer(as:)` on `homes[id]` rather than `row.note`, and `SendRule.allows` skips offering **Send to** when both panes show the same SMB folder.
+  - **1× SMB staging progress**: `Transfer.toShare` stages non-disk sources (archives, Photos, cross-share) with `hooks.meter.cancellationOnly()` so Cancel still aborts staging immediately without double-counting progress bytes before `upload`.
+- **Regression coverage (`Tests/DailyPolishTests.swift`)**: Added 8 unit/integration tests covering local & SMB case-only renames and disconnect recovery, multi-selection preservation on context delete, `DeepSearch` folder-identity viewer grouping, 1× staging progress + cancellation, multi-chunk `SHA-256`/`MD5` streaming + cancellation, `PlainTextFile` CRLF/BOM/Latin-1/binary/Inbox rules, `ScanReport` largest files & safe deletions, and `Incoming` preview / `SendRule` guards.
 
-- **Device issue reported on build 19**: Opening `SuperMarioMaker2-BASE-NSP-Romsim.com.rar` on iPhone failed in `Directory.list(.archive(...))` with `Couldn’t open SuperMarioMaker2-BASE-NSP-Romsim.com.rar. The operation couldn’t be completed. (LibArchive.ArchiveError error 11.)`.
-- **Root cause**: `LibArchive.ArchiveError` case tag `11` is `.invalidEntryPath` (Swift multi-payload enum layout places the 9 payload cases at `0...8` and the 3 empty cases at `9...11`), thrown when `archive_entry_pathname(entry)` returns `NULL`. On iOS, GUI apps start with `LC_CTYPE = "C"` (US-ASCII) and `CArchive.xcframework` (libarchive 3.8.7) is compiled with `-DENABLE_ICONV=OFF`. When RAR5 sets a non-ASCII UTF-8 entry name (such as `™` or `—` via `archive_entry_update_pathname_utf8`), `best_effort_strncat_in_locale` fails without setting `errno = EILSEQ`, causing `archive_entry_pathname` to return `NULL` while `archive_entry_pathname_utf8` holds the valid UTF-8 path. In `"C"` locale, ZIP/RAR4/TAR Unicode headers also return `ARCHIVE_WARN` (`-20`), which `LibArchive.ArchiveReader` and `ProtectedArchives.zip` previously rejected.
-- **Native Linux reproduction**: Built libarchive 3.8.7 natively with the exact `CArchive.xcframework` CMake flags (`-DENABLE_ICONV=OFF`) under `setlocale(LC_CTYPE, "C")`. Confirmed `archive_entry_pathname` returns `NULL` (`errno = 0`) on `"Super Mario Maker™ 2 [01009B90006DC000][v0].nsp"` in RAR5 and `hdr = -20` (`ARCHIVE_WARN`) in ZIP, whereas `LC_CTYPE` set to UTF-8 plus `archive_entry_pathname_utf8` succeeds with `hdr = 0` and exact UTF-8 paths.
-- **Changes in build 20 (`App/ArchiveTools.swift`, `App/ProtectedArchives.swift`, `Tests/FileManagementTests.swift`)**:
-  - Replaced `LibArchive.ArchiveReader` wrapper calls with direct `CArchive` readers in `ArchiveTools` (`items`, `unpack`, `extract`) and updated `ProtectedArchives.zip`.
-  - Added thread-safe `ArchiveTools.ensureUTF8Locale()` (`LC_CTYPE` only; `LC_NUMERIC` stays untouched) and `ArchiveTools.entryPath(_:)` reading `archive_entry_pathname_utf8` before falling back to `archive_entry_pathname`, tolerating `ARCHIVE_WARN` and surfacing `archive_error_string` via `ExplorerError`.
-  - Made `ArchiveTools.extract` and `ArchiveTools.unpack` single-pass streaming operations into `.NX-` staging (avoiding double decompression on solid RAR archives) and switched free-space checks to `volumeAvailableCapacityForImportantUsageKey` (with fallback to `volumeAvailableCapacityKey`) so multi-GB RAR/7z/ZIP archives are not rejected when APFS holds purgeable cache space.
-  - Added `FileManagementTests.testRARWithUnicodePathsBrowsesUnpacksAndExtractsInCLocale` and extended `testEncryptedArchivesVerifyPasswordBeforePublishing` with a non-ASCII encrypted ZIP (`café™.txt`), resetting `setlocale(LC_CTYPE, "C")` before each production call and verifying wrong-password rejection, clean staging and exact extracted bytes.
+### Build 21 verification (pending CI & device check)
 
-### Build 20 verification
+- **Simulator & IPA packaging**: Pending GitHub Actions run on `dev/v0.15.0` (will be recorded here once complete).
+- **Physical device check (next step)**: Sign `Newexplorer-v0.15.0-unsigned.ipa` (build 21) with KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify:
+  1. Opening a file or archive from Safari/Files via *Open in Newexplorer* → **Preview now** / **Browse archive**.
+  2. Creating and editing `.txt` / `.cfg` / `.gcode` files via **New text file** and **Edit text**.
+  3. **Find duplicates and empty folders** → previewing largest/duplicate files and deleting an extra copy or empty folder.
+  4. **ⓘ Info** → **SHA-256** and **MD5** checksums (both auto `<= 64 MB` and on-demand `> 64 MB`), plus case-only rename (`readme.txt` → `README.txt`) and multi-selection preservation on long-press **Delete…**.
 
-- **Candidate source**: `ee10231` on `dev/v0.14.0` ([PR #20](https://github.com/aminmigo88/Newexplorer/pull/20)).
-- **Simulator results**: Both the [branch simulator and packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46298939624) and the [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46298944286) passed all **68 tests** (0 failures, 0 expected failures, 0 skipped), including `testRARWithUnicodePathsBrowsesUnpacksAndExtractsInCLocale`, wrong- and right-password encrypted 7z/ZIP byte checks under `LC_CTYPE = "C"`, and the loopback SFTP round trip.
-- **Package validation**: Unsigned arm64 Release IPA (`Newexplorer-v0.14.0-unsigned.ipa`, `13,399,748` bytes) passed `Scripts/package_ipa.py` and independent artifact verification: `CFBundleShortVersionString = 0.14.0`, `CFBundleVersion = 20`, embedded `AMSMB2.framework`, valid ZIP structure and SHA-256 `562a375db66f2087383e0506cd296802c4115aedbfb796813e0200c00442afd4`.
-- **Physical device results**: Amine confirmed on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner) that build 20 fixes opening `SuperMarioMaker2-BASE-NSP-Romsim.com.rar`. Individual device results for live SFTP, Favorites, extra tabs, transfer queue and 7z/encrypted ZIP were not separately supplied yet.
-- **Open issues / known limits**: Encrypted RAR headers/entries and multi-volume `.part01.rar` sets remain unsupported by libarchive; they now return readable `ExplorerError` messages instead of opaque `LibArchive.ArchiveError` codes.
-- **Next check**: Confirm any remaining v0.14.0 device checks (such as live SFTP), merge stacked PRs (`#18` → `#19` → `#20`) into `main` once approved, and agree on the `v0.15.0` scope on `dev/v0.15.0`.
+## Prior milestones
 
-### Build 19 verification (superseded by build 20)
+### v0.14.0 (merged to `main` at `d468d68`, build 20)
 
-Candidate source `d813b9f`, PR #20. [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293159491) passed all 67 tests. The [device packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293154089) recorded 66 passes and one expected failure when the simulator kept the Files picker open. The unsigned arm64 IPA had version 0.14.0, build 19, and SHA-256 `8643d957c684d218387eba2b3b6bb92d06b03cf8057d757569696555b0406c1a`. Physical-device check on iPhone exposed the RAR `LibArchive.ArchiveError error 11` bug fixed in build 20.
-
-## Prior milestone
+- **Build 20 RAR / non-ASCII archive fix (`ee10231`)**: Replaced `LibArchive.ArchiveReader` wrapper calls with direct `CArchive` readers (`ensureUTF8Locale()` + `archive_entry_pathname_utf8`), single-pass `.NX-` streaming and purgeable-aware APFS free-space checks.
+  - **Simulator results**: Both [branch run 46298939624](https://github.com/aminmigo88/Newexplorer/actions/runs/46298939624) and [PR run 46298944286](https://github.com/aminmigo88/Newexplorer/actions/runs/46298944286) passed all **68 tests**.
+  - **Package validation**: `Newexplorer-v0.14.0-unsigned.ipa` (`13,399,748` bytes, build 20, SHA-256 `562a375db66f2087383e0506cd296802c4115aedbfb796813e0200c00442afd4`).
+  - **Physical device results**: Amine confirmed on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner) that build 20 fixes opening `SuperMarioMaker2-BASE-NSP-Romsim.com.rar`.
+  - **Known limits**: Encrypted RAR headers/entries and multi-volume `.part01.rar` sets remain unsupported by libarchive and surface readable `ExplorerError` messages.
+- **Build 19 (`d813b9f`)**: Added persistent favorites, extra tabs, session transfer queue, plain and encrypted 7z/ZIP extraction, and SFTP browser (`Scripts/citadel-sftp-v3.patch`). Superseded by build 20 after physical-device RAR testing.
 
 Development branch `dev/v0.13.0`, candidate build 18, based on build 17 at `73a6234`. STEP uses XDE occurrence labels, inherited colors and model-space coordinates. Tests/ColoredAssembly.step is a synthetic nested assembly with three placed boxes. Check component picking, hide/isolate, Show all, dimensions and surface measurement on iPhone. Device testing is pending.
 
