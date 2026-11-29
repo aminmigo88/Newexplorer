@@ -13,6 +13,31 @@ final class CADTests: XCTestCase {
 
     private func size(_ model: Model3D) -> DXFVec { model.extent.high - model.extent.low }
 
+    func testColoredNestedAssemblyAndRepeatedBoxPlacements() throws {
+        let fixture = try XCTUnwrap(Bundle(for: CADTests.self).url(forResource: "ColoredAssembly", withExtension: "step"))
+        let model = try CADReader.read(fixture)
+        XCTAssertEqual(model.triangleCount, 36)
+        let names = model.parts.map(\.name)
+        let bracket = try XCTUnwrap(names.firstIndex(of: "Bracket"))
+        let red = try XCTUnwrap(names.firstIndex(of: "Red"))
+        let blue = try XCTUnwrap(names.firstIndex(of: "Blue"))
+        let spare = try XCTUnwrap(names.firstIndex(of: "Spare"))
+        XCTAssertEqual(model.parts[red].parent, bracket)
+        XCTAssertEqual(model.parts[blue].parent, bracket)
+        XCTAssertNotEqual(model.parts[spare].parent, bracket)
+        for (id, ink, x, y) in [(red, DXFInk.rgb(255, 0, 0), -5.0, 26.0),
+                                (blue, .rgb(0, 0, 255), 15.0, 26.0),
+                                (spare, .rgb(255, 0, 0), 35.0, -4.0)] {
+            var part = Model3D()
+            part.surfaces = model.surfaces.filter { $0.part == id }
+            XCTAssertEqual(part.triangleCount, 12)
+            XCTAssertEqual(part.surfaces.first?.ink, ink)
+            XCTAssertEqual(part.extent.low.x, x, accuracy: 0.001)
+            XCTAssertEqual(part.extent.low.y, y, accuracy: 0.001)
+            XCTAssertEqual(size(part).z, 6, accuracy: 0.001)
+        }
+    }
+
     func testCancelledCADReadAndImmediateReopen() throws {
         let base = try Files.workspace()
         defer { try? Files.fm.removeItem(at: base) }

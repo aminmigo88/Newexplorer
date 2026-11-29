@@ -57,12 +57,16 @@ for target,folder,ext,typ in targets:
         notice = obj("notice", "PBXFileReference", lastKnownFileType="text", path="ThirdPartyNotices.txt", sourceTree="<group>")
         files += [asset, notice]
         resources = [obj("assetsbuild", "PBXBuildFile", fileRef=asset), obj("noticebuild", "PBXBuildFile", fileRef=notice)]
+    if folder == "Tests":
+        fixture = obj("cadFixture", "PBXFileReference", lastKnownFileType="text", path="ColoredAssembly.step", sourceTree="<group>")
+        files.append(fixture)
+        resources.append(obj("cadFixtureBuild", "PBXBuildFile", fileRef=fixture))
     groups.append(group(folder,files,path=folder))
     resourcePhase = obj(target+"resources", "PBXResourcesBuildPhase", buildActionMask=2147483647, files=resources, runOnlyForDeploymentPostprocessing=0)
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests'}[folder]
-    cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':'0.12.0','CURRENT_PROJECT_VERSION':'17'}
+    cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':'0.13.0','CURRENT_PROJECT_VERSION':'18'}
     phases=[sources,fw,resourcePhase]
     deps=[]
     if app:

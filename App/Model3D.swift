@@ -10,6 +10,7 @@ struct Model3D {
 
     // Triangles: x, y and z of each corner, three corners per triangle.
     struct Surface {
+        var part: Int?
         let positions: MeshPositions
         let ink: DXFInk?
 
@@ -18,12 +19,18 @@ struct Model3D {
     }
     // Line segments (two ends each) or points: x, y and z of each.
     struct Lines {
+        var part: Int?
         let positions: MeshPositions
         let ink: DXFInk
 
         init(positions: [Float], ink: DXFInk) { self.init(storage: .array(positions), ink: ink) }
         init(storage: MeshPositions, ink: DXFInk) { positions = storage; self.ink = ink }
     }
+    struct Part {
+        let name: String
+        let parent: Int?
+    }
+    var parts: [Part] = []
     var surfaces: [Surface] = []
     var lines: [Lines] = []
     var points: [Lines] = []
@@ -247,15 +254,34 @@ enum CADReader {
         default: throw ExplorerError(iges ? "This IGES file can’t be read." : "This STEP file can’t be read.")
         }
         var model = Model3D()
-        if let triangles = mesh.triangles, mesh.triangleFloats > 0 {
-            result.pointee.triangles = nil
-            let positions = Data(bytesNoCopy: triangles, count: mesh.triangleFloats * MemoryLayout<Float>.stride, deallocator: .free)
-            model.surfaces = [Model3D.Surface(storage: .native(positions), ink: nil)]
+        func adopt(_ ptr: inout UnsafeMutablePointer<Float>?, _ count: Int) -> Data {
+            guard let allocation = ptr else { return Data() }
+            ptr = nil
+            return Data(bytesNoCopy: allocation, count: count * MemoryLayout<Float>.stride, deallocator: .free)
         }
-        if let lines = mesh.lines, mesh.lineFloats > 0 {
-            result.pointee.lines = nil
-            let positions = Data(bytesNoCopy: lines, count: mesh.lineFloats * MemoryLayout<Float>.stride, deallocator: .free)
-            model.lines = [Model3D.Lines(storage: .native(positions), ink: .foreground)]
+        let triangles = adopt(&result.pointee.triangles, mesh.triangleFloats)
+        let lines = adopt(&result.pointee.lines, mesh.lineFloats)
+        for i in 0..<CADPartCount(result) {
+            let parent = CADPartParent(result, i)
+            model.parts.append(.init(name: String(cString: CADPartName(result, i)), parent: parent < 0 ? nil : Int(parent)))
+        }
+        if model.parts.isEmpty {
+            if !triangles.isEmpty { model.surfaces = [.init(storage: .native(triangles), ink: nil)] }
+            if !lines.isEmpty { model.lines = [.init(storage: .native(lines), ink: .foreground)] }
+        }
+        for i in 0..<CADSpanCount(result) {
+            let span = CADSpanAt(result, i)
+            let bytes = (span.start * 4)..<((span.start + span.count) * 4)
+            let ink = span.color < 0 ? nil : DXFInk.trueColor(Int(span.color))
+            if span.isLine != 0 {
+                var group = Model3D.Lines(storage: .native(lines[bytes]), ink: ink ?? .foreground)
+                group.part = Int(span.part)
+                model.lines.append(group)
+            } else {
+                var surface = Model3D.Surface(storage: .native(triangles[bytes]), ink: ink)
+                surface.part = Int(span.part)
+                model.surfaces.append(surface)
+            }
         }
         return model
     }

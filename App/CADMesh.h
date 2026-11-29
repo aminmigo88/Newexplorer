@@ -12,6 +12,7 @@ extern "C" {
 typedef struct CADMesh {
     // 0: read; 1: the file can't be read; 2: it has no shapes; 3: too many triangles; 4: not enough memory; 5: cancelled.
     int status;
+    void *assembly;
     // 9 floats per triangle.
     float *triangles;
     long triangleFloats;
@@ -26,6 +27,12 @@ CADCancel *CADCancelCreate(void);
 void CADCancelRequest(CADCancel *token);
 void CADCancelFree(CADCancel *token);
 CADMesh *CADMeshRead(const char *path, int format, long maxTriangles, const CADCancel *token);
+typedef struct CADSpan { int part, color, isLine; long start, count; } CADSpan;
+int CADPartCount(const CADMesh *mesh);
+int CADPartParent(const CADMesh *mesh, int index);
+const char *CADPartName(const CADMesh *mesh, int index);
+int CADSpanCount(const CADMesh *mesh);
+CADSpan CADSpanAt(const CADMesh *mesh, int index);
 void CADMeshFree(CADMesh *mesh);
 
 #ifdef __cplusplus
