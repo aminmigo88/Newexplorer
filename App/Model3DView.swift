@@ -66,7 +66,7 @@ final class Model3DViewController: UIViewController {
     private static let modelColor = UIColor(red: 0.72, green: 0.76, blue: 0.82, alpha: 1)
 
     // Let go once the model is built, so the file's data doesn't stay in memory twice.
-    private var inspection: CADInspector?
+    private(set) var inspection: CADInspector?
     private var content: Model3DContent?
     private let folder: URL?
     private let sceneView = SCNView()

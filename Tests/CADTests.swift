@@ -1,4 +1,5 @@
 import XCTest
+import SceneKit
 @testable import Newexplorer
 
 // STEP and IGES files in the 3D view, read by Open CASCADE: a 10 × 20 × 30 mm box in each format, an IGES wireframe
@@ -36,6 +37,39 @@ final class CADTests: XCTestCase {
             XCTAssertEqual(part.extent.low.y, y, accuracy: 0.001)
             XCTAssertEqual(size(part).z, 6, accuracy: 0.001)
         }
+    }
+
+    @MainActor func testInspectorSelectHideIsolateAndMeasureKnownSpan() throws {
+        let fixture = try XCTUnwrap(Bundle(for: CADTests.self).url(forResource: "ColoredAssembly", withExtension: "step"))
+        let model = try CADReader.read(fixture)
+        let viewer = Model3DViewController(content: .mesh(model), folder: nil)
+        viewer.loadViewIfNeeded()
+        let inspector = try XCTUnwrap(viewer.inspection)
+        let names = model.parts.map(\.name)
+        let red = try XCTUnwrap(inspector.node(for: names.firstIndex(of: "Red")))
+        let blue = try XCTUnwrap(inspector.node(for: names.firstIndex(of: "Blue")))
+        let spare = try XCTUnwrap(inspector.node(for: names.firstIndex(of: "Spare")))
+        func top(_ node: SCNNode, x: Float) throws -> SCNHitTestResult {
+            try XCTUnwrap(node.hitTestWithSegment(from: SCNVector3(x, 30, 12), to: SCNVector3(x, 30, -12),
+                                                  options: [.backFaceCulling: false]).first)
+        }
+        inspector.handle(try top(red, x: 0))
+        inspector.isolateSelected()
+        XCTAssertFalse(red.isHidden)
+        XCTAssertTrue(blue.isHidden)
+        XCTAssertTrue(spare.isHidden)
+        inspector.showAll()
+        inspector.handle(try top(blue, x: 20))
+        inspector.hideSelected()
+        XCTAssertFalse(red.isHidden)
+        XCTAssertTrue(blue.isHidden)
+        inspector.showAll()
+        inspector.toggleMeasurement()
+        inspector.handle(try top(red, x: 0))
+        inspector.handle(try top(blue, x: 20))
+        let status = viewer.view.subviews.compactMap { $0 as? UIStackView }.flatMap { $0.arrangedSubviews }
+            .compactMap { $0 as? UILabel }.first
+        XCTAssertTrue(status?.text?.contains("20.000 mm") == true, status?.text ?? "Missing measurement")
     }
 
     func testCancelledCADReadAndImmediateReopen() throws {

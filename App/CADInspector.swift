@@ -67,32 +67,12 @@ import simd
 
     private func refresh() {
         var actions = [action("Assembly tree") { $0.tree() },
-                       action(measuring ? "Finish measuring" : "Measure two surface points") { inspector in
-            inspector.clearMeasurement()
-            inspector.measuring.toggle()
-            inspector.refresh()
-        }]
-        if let selected {
-            actions.append(action("Hide selected") { inspector in
-                inspector.nodes[selected].isHidden = true
-                inspector.select(nil)
-            })
-            actions.append(action("Isolate selected") { inspector in
-                inspector.nodes.forEach { $0.isHidden = false }
-                var current = inspector.nodes[selected]
-                while let parent = current.parent {
-                    for sibling in parent.childNodes where sibling !== current && sibling.name?.hasPrefix("cad-") == true { sibling.isHidden = true }
-                    if parent === inspector.root { break }
-                    current = parent
-                }
-                inspector.clearMeasurement()
-                inspector.refresh()
-            })
+                       action(measuring ? "Finish measuring" : "Measure two surface points") { $0.toggleMeasurement() }]
+        if selected != nil {
+            actions.append(action("Hide selected") { $0.hideSelected() })
+            actions.append(action("Isolate selected") { $0.isolateSelected() })
         }
-        actions.append(action("Show all") { inspector in
-            inspector.nodes.forEach { $0.isHidden = false }
-            inspector.select(nil)
-        })
+        actions.append(action("Show all") { $0.showAll() })
         tools.menu = UIMenu(children: actions)
         if measuring { status.text = firstPoint == nil ? "Tap the first surface point" : "Tap the second surface point" }
         else {
@@ -101,6 +81,38 @@ import simd
             let extent = SCNVector3(box.max.x-box.min.x, box.max.y-box.min.y, box.max.z-box.min.z)
             status.text = (selected.map { parts[$0].name } ?? "Model") + String(format: "\nX %.2f · Y %.2f · Z %.2f mm", extent.x, extent.y, extent.z)
         }
+    }
+
+    func toggleMeasurement() {
+        clearMeasurement()
+        measuring.toggle()
+        refresh()
+    }
+
+    func hideSelected() {
+        guard let id = selected else { return }
+        nodes[id].isHidden = true
+        select(nil)
+    }
+
+    func isolateSelected() {
+        guard let id = selected else { return }
+        nodes.forEach { $0.isHidden = false }
+        var current = nodes[id]
+        while let parent = current.parent {
+            for sibling in parent.childNodes where sibling !== current && sibling.name?.hasPrefix("cad-") == true {
+                sibling.isHidden = true
+            }
+            if parent === root { break }
+            current = parent
+        }
+        clearMeasurement()
+        refresh()
+    }
+
+    func showAll() {
+        nodes.forEach { $0.isHidden = false }
+        select(nil)
     }
 
     private func select(_ id: Int?) {
@@ -126,6 +138,11 @@ import simd
 
     @objc private func pick(_ gesture: UITapGestureRecognizer) {
         guard let scene, let hit = scene.hitTest(gesture.location(in: scene), options: [.categoryBitMask: 1]).first else { return }
+        handle(hit)
+    }
+
+    func handle(_ hit: SCNHitTestResult) {
+        guard let scene else { return }
         if measuring {
             let p = root.convertPosition(hit.worldCoordinates, from: nil)
             let point = SIMD3<Float>(p.x, p.y, p.z)
