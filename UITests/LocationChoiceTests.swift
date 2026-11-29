@@ -313,6 +313,15 @@ final class LocationChoiceTests: XCTestCase {
         for attempt in 1...4 {
             closeMenu(in: app)
             if visible("Folder Test Source", in: app, timeout: 3) != nil { return }
+            // Files exposes the location row and several identically labelled descendants.
+            // Tap the actual sidebar row before considering the navigation back button.
+            let local = app.descendants(matching: .any).matching(identifier: "DOC.sidebar.item.On My iPhone")
+                .allElementsBoundByIndex.first { $0.isHittable }
+            if let local {
+                local.tap()
+                if visible("Folder Test Source", in: app, timeout: 4) != nil { return }
+                continue
+            }
             let back = app.navigationBars.buttons.matching(NSPredicate(format: "label == %@", "On My iPhone")).firstMatch
             if back.exists && back.isHittable {
                 XCTContext.runActivity(named: "Back to On My iPhone, attempt \(attempt)") { _ in }
@@ -320,7 +329,7 @@ final class LocationChoiceTests: XCTestCase {
                 continue
             }
             let browse = app.buttons["Browse"].firstMatch
-            if browse.exists { browse.tap() }
+            if browse.exists && browse.isHittable { browse.tap() }
             visible("On My iPhone", in: app, timeout: 5)?.tap()
         }
         XCTAssertNotNil(visible("Folder Test Source", in: app, timeout: 5), app.debugDescription)
