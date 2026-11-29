@@ -12,6 +12,8 @@
 
 v0.14.0 starts from build 18 at `ff3966a` on `dev/v0.14.0`. Amine reported that v0.13.0 works on his iPhone. Individual feature results were not supplied. The scope is the five file-management items in the roadmap above.
 
+Build 19 adds persistent favorites and extra tabs, a session transfer queue, plain and encrypted 7z extraction, encrypted ZIP extraction, and an SFTP browser with pinned host key verification. New regression coverage includes incorrect passwords, extracted file content, queue order and cancellation of a waiting job. Test live SFTP uploads and downloads against the owner’s server and verify KravaSigner installation on iPhone.
+
 ## Prior milestone
 
 Development branch `dev/v0.13.0`, candidate build 18, based on build 17 at `73a6234`. STEP uses XDE occurrence labels, inherited colors and model-space coordinates. Tests/ColoredAssembly.step is a synthetic nested assembly with three placed boxes. Check component picking, hide/isolate, Show all, dimensions and surface measurement on iPhone. Device testing is pending.

@@ -21,7 +21,7 @@ def lst(k,settings):
     return obj(k+'cfg','XCConfigurationList',buildConfigurations=ls,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
 rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='17.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))
 packs=[]
-for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel/ZIPFoundation','0.9.20'),('LibArchive','kmworks/libarchive-swift','0.1.6')]:
+for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel/ZIPFoundation','0.9.20'),('PLzmaSDK','OlehKulykov/PLzmaSDK','1.6.2'),('Citadel','orlandos-nl/Citadel','0.12.1'),('LibArchive','kmworks/libarchive-swift','0.1.6')]:
     ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement={'kind':'exactVersion','version':v})
     packs.append(ref)
     dep=obj(n+'prod','XCSwiftPackageProductDependency',package=ref,productName=n)
@@ -64,9 +64,9 @@ for target,folder,ext,typ in targets:
     groups.append(group(folder,files,path=folder))
     resourcePhase = obj(target+"resources", "PBXResourcesBuildPhase", buildActionMask=2147483647, files=resources, runOnlyForDeploymentPostprocessing=0)
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
-    fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive']] if app else [],runOnlyForDeploymentPostprocessing=0)
+    fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests'}[folder]
-    cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':'0.13.0','CURRENT_PROJECT_VERSION':'18'}
+    cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':'0.14.0','CURRENT_PROJECT_VERSION':'19'}
     phases=[sources,fw,resourcePhase]
     deps=[]
     if app:
@@ -85,7 +85,7 @@ for target,folder,ext,typ in targets:
             cfg.update(TEST_HOST='$(BUILT_PRODUCTS_DIR)/Newexplorer.app/Newexplorer',BUNDLE_LOADER='$(TEST_HOST)')
         proxy=obj(target+'proxy','PBXContainerItemProxy',containerPortal=ID('project'),proxyType=1,remoteGlobalIDString=ID('Newexplorer'),remoteInfo='Newexplorer')
         deps=[obj(target+'dep','PBXTargetDependency',target=ID('Newexplorer'),targetProxy=proxy)]
-    obj(target,'PBXNativeTarget',name=target,productName=target,productReference=prod,productType='com.apple.product-type.'+typ,buildPhases=phases,dependencies=deps,buildRules=[],packageProductDependencies=[ID(n+'prod') for n in ['AMSMB2','ZIPFoundation','LibArchive']] if app else [],buildConfigurationList=lst(target,cfg))
+    obj(target,'PBXNativeTarget',name=target,productName=target,productReference=prod,productType='com.apple.product-type.'+typ,buildPhases=phases,dependencies=deps,buildRules=[],packageProductDependencies=[ID(n+'prod') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],buildConfigurationList=lst(target,cfg))
 productGroup=group('products',products,name='Products')
 obj('project','PBXProject',mainGroup=group('main',groups+[productGroup]),productRefGroup=productGroup,buildConfigurationList=rootCfg,compatibilityVersion='Xcode 14.0',developmentRegion='en',knownRegions=['en','Base'],hasScannedForEncodings=0,projectDirPath='',projectRoot='',packageReferences=packs,targets=[ID(name) for name,_,_,_ in targets])
 def emit(v,i=0):

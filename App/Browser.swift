@@ -140,6 +140,25 @@ final class Pane: ObservableObject {
         }
         defaults.set(data, forKey: spotKey)
     }
+    var favoriteSpot: PaneSpot? {
+        if case .archive = location { return nil }
+        return spot(for: location)
+    }
+    func openFavorite(_ favorite: FavoriteLocation) async {
+        do {
+            if let data = favorite.bookmark {
+                let (grant, _) = try FolderGrant.restore(data)
+                let url = PaneSpot.descend(grant.url, favorite.spot.path)
+                guard PaneSpot.path(from: grant.url, to: url) == favorite.spot.path else {
+                    throw ExplorerError("The saved folder is unavailable.")
+                }
+                await open(.folder(grant, url))
+            } else {
+                var note: String?
+                if !(await restore(favorite.spot, note: &note)) { info = note ?? "This favorite is unavailable." }
+            }
+        } catch { info = error.localizedDescription }
+    }
     private func spot(for location: Location) -> PaneSpot? {
         switch location {
         case let .folder(grant, url):
@@ -397,6 +416,8 @@ struct NewexplorerApp: App {
 struct ExplorerView: View {
     @StateObject private var first = Pane(label: "A")
     @StateObject private var second = Pane(label: "B")
+    @StateObject private var tabs = ExtraTabs()
+    @State private var showingSFTP = false
     @StateObject private var transfers = TransferCenter()
     @State private var picker: FilesPickerRequest?
     @State private var shelf: Shelf?
@@ -425,6 +446,7 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("view-mode")
                     Menu {
                         Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
+                        Button("SFTP connection…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
                             Task {
@@ -442,6 +464,11 @@ struct ExplorerView: View {
                             .accessibilityHidden(activeTab != 0)
                         pane(second, label: "B").opacity(activeTab == 1 ? 1 : 0).allowsHitTesting(activeTab == 1)
                             .accessibilityHidden(activeTab != 1)
+                        ForEach(tabs.entries) { entry in
+                            let visible = activeTab == entry.index
+                            pane(entry.pane, label: String(entry.index + 1))
+                                .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+                        }
                     }.disabled(working)
                 } else {
                     let layout = geo.size.width > geo.size.height ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
@@ -466,11 +493,35 @@ struct ExplorerView: View {
                         Button("Clear") { self.shelf = nil }
                     }.font(.footnote).padding(.horizontal, 16)
                 }
-                if tabMode { PaneTabs(first: first, second: second, active: $activeTab) }
+                if tabMode {
+                    HStack {
+                        PaneTabs(first: first, second: second, active: $activeTab)
+                        Menu {
+                            Button("New tab") { activeTab = tabs.add().index }
+                            ForEach(tabs.entries) { entry in
+                                Button("Tab " + String(entry.index + 1)) { activeTab = entry.index }
+                            }
+                            if activeTab >= 2 {
+                                Button("Close current tab", role: .destructive) {
+                                    let old = activeTab
+                                    activeTab = 0
+                                    tabs.remove(old)
+                                }
+                            }
+                        } label: {
+                            Label(activeTab >= 2 ? "Tab " + String(activeTab + 1) : "Tabs", systemImage: "rectangle.on.rectangle")
+                        }
+                    }.padding(.trailing, 10)
+                }
             }.padding(.vertical, 6)
         }
         .tint(.teal)
         .task { async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b) }
+        .task {
+            if activeTab >= 2 && !tabs.entries.contains(where: { $0.index == activeTab }) { activeTab = 0 }
+            for tab in tabs.entries { await tab.pane.start() }
+        }
+        .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
         .sheet(item: $picker) { request in
             FilesPicker(mode: request.mode) { urls in
                 picker = nil
@@ -496,8 +547,7 @@ struct ExplorerView: View {
 
     private func pane(_ model: Pane, label: String) -> some View {
         let other = model === first ? second : first
-        return PaneView(pane: model, other: other, label: label, canPaste: shelf != nil && !transfers.running,
-                        transferring: transfers.running,
+        return PaneView(pane: model, other: other, label: label, canPaste: shelf != nil,
                         pick: { picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
                             shelf = Shelf(from: model.location, items: model.listed.filter { model.marked.contains($0.id) }, move: move,
@@ -507,7 +557,7 @@ struct ExplorerView: View {
                         paste: { transfer(into: model) },
                         scan: { scan(model) },
                         send: { items in send(items, from: model, to: other) },
-                        archive: { archive($0, extract: $1, pane: model) },
+                        archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
                         action: { edit($0, pane: model) })
     }
@@ -549,7 +599,7 @@ struct ExplorerView: View {
     // Reloads, in place, only the panes that show one of the changed locations.
     private func reloadPanes(showing locations: [Location]) async {
         let keys = locations.reduce(into: Set<String>()) { $0.formUnion($1.spotKeys) }
-        for pane in [first, second] where !keys.isDisjoint(with: pane.location.spotKeys) { await pane.reload() }
+        for pane in [first, second] + tabs.entries.map(\.pane) where !keys.isDisjoint(with: pane.location.spotKeys) { await pane.reload() }
     }
     private func summary(_ report: TransferCenter.Report, move: Bool, to destination: Location) -> String {
         var parts = ["\(move ? "Moved" : "Copied") \(report.done) to \(destination.title)"]
@@ -559,11 +609,12 @@ struct ExplorerView: View {
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
-        guard let selection = shelf, !transfers.running else { return }
+        guard let selection = shelf else { return }
+        shelf = nil
         let destination = pane.location
         transferStatus = nil
         transfers.start(selection.items, from: selection.from, homes: selection.homes, to: destination, move: selection.move) { report in
-            if shelf?.id == selection.id {
+            if shelf == nil {
                 if report.failure == nil && !report.cancelled && !report.stopped { shelf = nil }
                 // Only the unfinished items stay on the clipboard, so Paste carries on from there.
                 else { shelf = selection.remaining(after: report.finished) }
@@ -574,7 +625,7 @@ struct ExplorerView: View {
         }
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
-        guard !transfers.running, !items.isEmpty else { return }
+        guard !items.isEmpty else { return }
         let origin = source.location, destination = target.location
         transferStatus = nil
         transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
@@ -620,7 +671,7 @@ struct ExplorerView: View {
         default: return nil
         }
     }
-    private func archive(_ row: Entry, extract: Bool, pane: Pane) {
+    private func archive(_ row: Entry, extract: Bool, pane: Pane, password: String = "") {
         guard !working else { return }
         let location = pane.location
         working = true
@@ -633,7 +684,7 @@ struct ExplorerView: View {
                 try await Task.detached {
                     try withExtendedLifetime(keep) {
                         let item = folder.appendingPathComponent(row.name)
-                        if extract { try ArchiveTools.extract(item) } else { try Files.zip(item) }
+                        if extract { try ArchiveTools.extract(item, password: password) } else { try Files.zip(item) }
                     }
                 }.value
                 await reloadPanes(showing: [location])
@@ -675,15 +726,15 @@ struct PaneView: View {
     @ObservedObject var other: Pane
     let label: String
     let canPaste: Bool
-    let transferring: Bool
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
     let copy: (Bool) -> Void
     let paste, scan: () -> Void
     let send: ([Entry]) -> Void
-    let archive: (Entry, Bool) -> Void
+    let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
     let action: (FileAction) -> Void
+    @ObservedObject private var favorites = FavoriteLocations.shared
     @State private var connecting = false
     @State private var prefill: SavedShare?
     @State private var viewing: ViewerRequest?
@@ -691,6 +742,8 @@ struct PaneView: View {
     @State private var info: InfoRequest?
     @State private var sharing: SharedFile?
     @State private var shareTemporary: URL?
+    @State private var decrypting: Entry?
+    @State private var archivePassword = ""
     @State private var zipNaming = false
     @State private var zipName = ""
     @State private var newName = ""
@@ -735,7 +788,7 @@ struct PaneView: View {
         }
     }
     private func canSend(_ row: Entry) -> Bool {
-        guard !transferring, selectable(row), row.placeRole != .unavailable, other.message == nil, !other.busy else { return false }
+        guard selectable(row), row.placeRole != .unavailable, other.message == nil, !other.busy else { return false }
         return SendRule.allows(other.location, sourceFolder: sourceFolder(row))
     }
     // Extract and Create ZIP write next to the item, so they need a folder on disk.
@@ -830,6 +883,21 @@ struct PaneView: View {
                             .accessibilityIdentifier("choose-folder-" + label)
                         Button("Browse Files locations", systemImage: "externaldrive") { choose(.files) }
                             .accessibilityIdentifier("browse-files-" + label)
+                    }
+                    Menu("Favorite locations") {
+                        Button("Add current location") {
+                            do { try favorites.add(from: pane) } catch { pane.info = error.localizedDescription }
+                        }.disabled(pane.favoriteSpot == nil)
+                        ForEach(favorites.items) { item in
+                            Button(item.title) { Task { await pane.openFavorite(item) } }
+                        }
+                        if !favorites.items.isEmpty {
+                            Menu("Remove favorite") {
+                                ForEach(favorites.items) { item in
+                                    Button(item.title, role: .destructive) { favorites.remove(item) }
+                                }
+                            }
+                        }
                     }
                     if !shares.all.isEmpty {
                         Section {
@@ -1000,10 +1068,13 @@ struct PaneView: View {
                                 }
                             }
                             if writesNext(to: row) {
-                                if !row.isFolder && ArchiveTools.isBrowsable(row.name) {
-                                    Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true) }
+                                if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
+                                    Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
                                 }
-                                Button("Create ZIP", systemImage: "archivebox") { archive(row, false) }
+                                if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
+                                    Button("Extract with password…") { archivePassword = ""; decrypting = row }
+                                }
+                                Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
                             }
                         }
                     }
@@ -1091,6 +1162,11 @@ struct PaneView: View {
             Button("Delete", role: .destructive) { action(.delete(pane.rows.filter { pane.marked.contains($0.id) })) }
         } message: {
             Text(photoLocation ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
+        }
+        .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
+            SecureField("Password", text: $archivePassword)
+            Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
+            Button("Cancel", role: .cancel) { archivePassword = "" }
         }
         .sheet(isPresented: $connecting) { ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
     }

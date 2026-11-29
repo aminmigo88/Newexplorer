@@ -5,13 +5,21 @@ enum ArchiveTools {
     // Extracts into a hidden folder next to the archive, then names it "<archive> - extracted"
     // (with a number added if that name is taken). Nothing goes through a temporary copy.
     @discardableResult
-    static func extract(_ archive: URL) throws -> URL {
+    static func extract(_ archive: URL, password: String = "") throws -> URL {
         let folder = archive.deletingLastPathComponent()
         let staging = try Files.staging(in: folder)
         defer { try? Files.fm.removeItem(at: staging) }
         let base = archive.lastPathComponent + " - extracted"
         let output = staging.appendingPathComponent(try safeName(base))
         try Files.read(archive) { input in
+            if archive.pathExtension.lowercased() == "7z" {
+                try ProtectedArchives.sevenZip(input, to: output, password: password)
+                return
+            }
+            if archive.pathExtension.lowercased() == "zip" && !password.isEmpty {
+                try ProtectedArchives.zip(input, to: output, password: password)
+                return
+            }
             let reader = ArchiveReader()
             let entries = try reader.entries(at: input)
             var seen = Set<String>()
@@ -145,7 +153,7 @@ extension ArchiveTools {
             files = [(item, target)]
         }
         guard files.allSatisfy({ !$0.0.encrypted }) else {
-            throw ExplorerError("“\(entry.name)” is password-protected. Newexplorer can’t open password-protected archives.")
+            throw ExplorerError("“\(entry.name)” is password-protected. Use Extract with password from the ZIP file’s menu.")
         }
         let needed = files.reduce(Int64(0)) { $0 + $1.0.size }
         if let free = try folder.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
