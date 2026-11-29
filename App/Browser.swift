@@ -152,7 +152,10 @@ final class Pane: ObservableObject {
                 guard PaneSpot.path(from: grant.url, to: url) == favorite.spot.path else {
                     throw ExplorerError("The saved folder is unavailable.")
                 }
-                await open(.folder(grant, url))
+                await useFolder(grant, saveBookmark: true)
+                if !favorite.spot.path.isEmpty, message == nil, case let .folder(current, _) = location, current === grant {
+                    await open(.folder(grant, url))
+                }
             } else {
                 var note: String?
                 if !(await restore(favorite.spot, note: &note)) { info = note ?? "This favorite is unavailable." }
@@ -734,7 +737,7 @@ struct PaneView: View {
     let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
     let action: (FileAction) -> Void
-    @ObservedObject private var favorites = FavoriteLocations.shared
+    @ObservedObject var favorites = FavoriteLocations.shared
     @State private var connecting = false
     @State private var prefill: SavedShare?
     @State private var viewing: ViewerRequest?

@@ -1,7 +1,37 @@
+import Citadel
 import XCTest
 @testable import Newexplorer
 
 final class FileManagementTests: XCTestCase {
+    func testSFTPLoopbackRoundTripAndCollision() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let port = env["NX_SFTP_PORT"].flatMap(Int.init), let key = env["NX_SFTP_KEY"] else {
+            throw XCTSkip("Requires the loopback SFTP fixture from Scripts/sftp_test_server.py")
+        }
+        let client = try await SFTPFiles.connect(host: "127.0.0.1", port: port, user: "fixture", password: "simulator-only", publicKey: key)
+        do {
+            let sftp = try await client.openSFTP()
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let source = dir.appendingPathComponent(UUID().uuidString + ".bin")
+            let bytes = Data((0..<75001).map { UInt8(truncatingIfNeeded: $0) })
+            try bytes.write(to: source)
+            try await SFTPFiles.upload(source, to: sftp, directory: "/")
+            try Data("replacement".utf8).write(to: source)
+            do {
+                try await SFTPFiles.upload(source, to: sftp, directory: "/")
+                XCTFail("An existing remote file was overwritten")
+            } catch {}
+            let files = try await sftp.listDirectory(atPath: "/").flatMap(\.components)
+            XCTAssertTrue(files.contains { $0.filename == source.lastPathComponent })
+            let name = try await SFTPFiles.download(sftp, name: source.lastPathComponent, path: "/" + source.lastPathComponent, into: dir)
+            XCTAssertNotEqual(name, source.lastPathComponent)
+            XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(name)), bytes)
+        } catch { try? await client.close(); throw error }
+        try await client.close()
+    }
+
     func testEncryptedArchivesVerifyPasswordBeforePublishing() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

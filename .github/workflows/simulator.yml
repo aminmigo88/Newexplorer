@@ -30,6 +30,17 @@ jobs:
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; runtimes=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,devices in reversed(list(runtimes.items())) if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone") and d["isAvailable"]))')
           echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+      - name: Start loopback SFTP test server
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sftp-env"
+          "$RUNNER_TEMP/sftp-env/bin/pip" -q install asyncssh==2.21.1
+          "$RUNNER_TEMP/sftp-env/bin/python" Scripts/sftp_test_server.py > "$RUNNER_TEMP/sftp.log" 2>&1 &
+          for attempt in {1..40}; do
+            if [ -f "$RUNNER_TEMP/newexplorer-sftp/.ready" ]; then exit 0; fi
+            sleep 0.25
+          done
+          cat "$RUNNER_TEMP/sftp.log"
+          exit 1
       - name: Test the app
         run: |
           xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \

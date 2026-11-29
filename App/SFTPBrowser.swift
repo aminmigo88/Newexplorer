@@ -34,7 +34,7 @@ struct SFTPBrowser: View {
                             let isFolder = kind == 0o040000
                             Button {
                                 run {
-                                    let path = try child(item.filename)
+                                    let path = try SFTPFiles.child(item.filename, in: directory)
                                     if isFolder { try await list(session, path: path) }
                                     else { try await download(session, name: item.filename, path: path) }
                                 }
@@ -88,9 +88,7 @@ struct SFTPBrowser: View {
     }
     @MainActor private func connect() async throws {
         guard let port = Int(port), (1...65535).contains(port) else { throw ExplorerError("Enter a port from 1 to 65535.") }
-        let key = try NIOSSHPublicKey(openSSHPublicKey: publicKey.trimmingCharacters(in: .whitespacesAndNewlines))
-        let client = try await SSHClient.connect(host: host, port: port, authenticationMethod: .passwordBased(username: user, password: password),
-                                                 hostKeyValidator: .trustedKeys([key]), reconnect: .never)
+        let client = try await SFTPFiles.connect(host: host, port: port, user: user, password: password, publicKey: publicKey)
         do {
             let sftp = try await client.openSFTP()
             try await list(sftp, path: ".")
@@ -106,11 +104,27 @@ struct SFTPBrowser: View {
             .sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
         directory = resolved
     }
-    private func child(_ name: String) throws -> String {
+    @MainActor private func download(_ session: SFTPClient, name: String, path: String) async throws {
+        let chosen = try await SFTPFiles.download(session, name: name, path: path, into: Location.documents)
+        message = "Saved " + chosen + " in App files."
+    }
+    @MainActor private func upload(_ url: URL, to session: SFTPClient) async throws {
+        try await SFTPFiles.upload(url, to: session, directory: directory)
+        try await list(session, path: directory)
+    }
+}
+
+enum SFTPFiles {
+    static func child(_ name: String, in directory: String) throws -> String {
         (directory == "/" ? "/" : directory + "/") + (try safeName(name))
     }
-    @MainActor private func download(_ session: SFTPClient, name: String, path: String) async throws {
-        let folder = Location.documents
+    static func connect(host: String, port: Int, user: String, password: String, publicKey: String) async throws -> SSHClient {
+        let key = try NIOSSHPublicKey(openSSHPublicKey: publicKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        return try await SSHClient.connect(host: host, port: port, authenticationMethod: .passwordBased(username: user, password: password),
+                                                 hostKeyValidator: .trustedKeys([key]), reconnect: .never)
+    }
+
+    static func download(_ session: SFTPClient, name: String, path: String, into folder: URL) async throws -> String {
         let staging = try Files.staging(in: folder)
         defer { try? Files.fm.removeItem(at: staging) }
         let output = staging.appendingPathComponent("download")
@@ -129,13 +143,14 @@ struct SFTPBrowser: View {
         }
         let chosen = Files.uniqueName(name, isFolder: false) { Files.fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
         try Files.publish(output, into: folder, as: chosen, replacing: false)
-        message = "Saved " + chosen + " in App files."
+        return chosen
     }
-    @MainActor private func upload(_ url: URL, to session: SFTPClient) async throws {
+
+    static func upload(_ url: URL, to session: SFTPClient, directory: String) async throws {
         let grant = FolderGrant(url)
         defer { withExtendedLifetime(grant) {} }
-        let target = try child(url.lastPathComponent)
-        let temporary = try child(".NX-" + UUID().uuidString)
+        let target = try child(url.lastPathComponent, in: directory)
+        let temporary = try child(".NX-" + UUID().uuidString, in: directory)
         let remote = try await session.openFile(filePath: temporary, flags: [.write, .create, .forceCreate])
         do {
             let reader = try FileHandle(forReadingFrom: url)
@@ -152,6 +167,5 @@ struct SFTPBrowser: View {
             try? await session.remove(at: temporary)
             throw error
         }
-        try await list(session, path: directory)
     }
 }

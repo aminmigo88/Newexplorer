@@ -156,7 +156,7 @@ What you can do in each:
 - Tap a ZIP, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
 - In App files, a Files folder or at the top of On My iPhone or iCloud Drive, long-press an archive for **Extract here**, or a file or folder for **Create ZIP**. If the name is taken, a number is added.
 - **Compress selected items…** in the ⋯ menu puts all ticked items into one ZIP that you name.
-- Not supported: 7z, password-protected archives, encrypted or multipart RAR, archives on a Windows share, archives inside archives, and making RAR files.
+- Long-press a local 7z file to extract it. For a password-protected 7z or ZIP, choose **Extract with password…**. RAR encryption, multipart RAR and RAR creation remain unsupported.
 
 ### Search
 
