@@ -16,6 +16,10 @@ Build 19 adds persistent favorites and extra tabs, a session transfer queue, pla
 
 The loopback test found that Citadel 0.12.1 appended a flags field to an SFTP v3 rename request. Scripts/prepare_citadel.sh applies the protocol correction to the pinned upstream revision before Xcode resolves packages.
 
+### Build 19 verification
+
+Candidate source `d813b9f`, PR #20. [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293159491) passed all 67 tests. The [device packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46293154089) recorded 66 passes and one expected failure when the simulator kept the Files picker open. Both runs verified the encrypted archive fixtures and loopback SFTP round trip. The unsigned arm64 IPA has version 0.14.0, build 19, and SHA-256 `8643d957c684d218387eba2b3b6bb92d06b03cf8057d757569696555b0406c1a`. Physical-device installation, Files provider behavior and SFTP on Amine’s network await confirmation.
+
 ## Prior milestone
 
 Development branch `dev/v0.13.0`, candidate build 18, based on build 17 at `73a6234`. STEP uses XDE occurrence labels, inherited colors and model-space coordinates. Tests/ColoredAssembly.step is a synthetic nested assembly with three placed boxes. Check component picking, hide/isolate, Show all, dimensions and surface measurement on iPhone. Device testing is pending.
