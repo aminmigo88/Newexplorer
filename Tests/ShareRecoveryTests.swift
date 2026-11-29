@@ -26,8 +26,9 @@ final class ShareRecoveryTests: XCTestCase {
         let server = try Share(host: "pc", share: "files", user: "tester", password: "")
         let folder = ShareFolder(server, "/Models")
         for renameApplied in [false, true] {
-            let journal = try Files.workspace()
-            defer { try? Files.fm.removeItem(at: journal) }
+            let workspace = try Files.workspace()
+            defer { try? Files.fm.removeItem(at: workspace) }
+            let journal = workspace.appendingPathComponent("FirstLaunch/SMBRecovery")
             let remote = Directory()
             let transfers = ShareRecovery(directory: journal)
             do {

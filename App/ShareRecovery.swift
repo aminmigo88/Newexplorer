@@ -61,13 +61,11 @@ actor ShareRecovery {
     private func file(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".json") }
 
     private func save(_ record: Record) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(record).write(to: file(record.id), options: .atomic)
     }
     private func records() throws -> [Record] {
-        let files: [URL]
-        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         return try files.filter { $0.pathExtension == "json" }.map {
             try JSONDecoder().decode(Record.self, from: Data(contentsOf: $0))
         }

@@ -23,3 +23,5 @@ Install with KravaSigner. Compare the same representative STEP and IGES files on
 - In-flight native STEP reads returned cancellation when requested at 10, 80 and 150 ms, and the following box opened successfully. OCCT's initial ReadFile call checks the token on return. Do not promise instantaneous interruption in that phase.
 - Recovery records are written under Application Support before remote changes. Reconciliation runs on listing the same host, account, share and folder. An ambiguous publication preserves the old item under a visible recovery name. Records from installations before build 17 do not exist.
 - Device validation, comparison of rendered output on iPhone and live Windows disconnect checks are pending. Simulator and IPA evidence belongs to the candidate's GitHub Actions run.
+
+First-launch correction: create the recovery directory before enumerating its records. Regression coverage now starts with a missing directory. The previous candidate's PR simulator run passed; its branch run stopped at the system Files folder picker before packaging. Keep both results visible.
