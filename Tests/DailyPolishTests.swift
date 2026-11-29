@@ -7,15 +7,17 @@ final class DailyPolishTests: XCTestCase {
 
     private actor MockShareDirectory: RecoveryDirectory {
         var files: [String: String]
-        var failSecondRename = false
+        // How many of the next renames out of a `.NX-old-` backup fail as a dropped connection.
+        var backupRenameFailures = 0
 
         init(_ initial: [String: String]) {
             files = initial
         }
-        func setFailSecondRename(_ flag: Bool) { failSecondRename = flag }
+        func failBackupRenames(_ count: Int) { backupRenameFailures = count }
         func names() throws -> [String] { Array(files.keys) }
         func rename(_ from: String, to: String) throws {
-            if failSecondRename && from.hasPrefix(".NX-old-") {
+            if backupRenameFailures > 0 && from.hasPrefix(".NX-old-") {
+                backupRenameFailures -= 1
                 throw Disconnected()
             }
             guard files[to] == nil, let value = files.removeValue(forKey: from) else {
@@ -70,22 +72,50 @@ final class DailyPolishTests: XCTestCase {
             XCTFail("SMB rename must reject case-insensitive sibling collisions")
         } catch is ExplorerError {}
 
-        // Disconnect between backup move and final case-only publication: original must be restored.
-        await remote.setFailSecondRename(true)
+        func journalRecords() throws -> [String] {
+            try Files.fm.contentsOfDirectory(atPath: journal.path).filter { $0.hasSuffix(".json") && $0 != "broken.json" }
+        }
+
+        // Brief drop during the final case-only publication: the in-line rollback restores the original at once.
+        await remote.failBackupRenames(1)
         do {
             try await FileActions.renameOnShare(smbEntry, to: "README.txt", siblings: try await remote.names(),
                                                 remote: remote, in: shareFolder, recovery: recovery)
             XCTFail("Interrupted SMB rename should surface error")
-        } catch {}
+        } catch is Disconnected {}
+        let rolledBack = await remote.files
+        XCTAssertEqual(rolledBack, ["readme.txt": "v1", "other.txt": "v2"])
+        XCTAssertEqual(try journalRecords(), [])
+
+        // The connection stays down: the original survives under its backup name with a journal record,
+        // and listing the folder after relaunch and reconnect restores it.
+        await remote.failBackupRenames(Int.max)
+        do {
+            try await FileActions.renameOnShare(smbEntry, to: "README.txt", siblings: try await remote.names(),
+                                                remote: remote, in: shareFolder, recovery: recovery)
+            XCTFail("Interrupted SMB rename should surface error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Reopen"), error.localizedDescription)
+        }
+        let interrupted = await remote.files
+        XCTAssertEqual(interrupted.count, 2)
+        XCTAssertEqual(interrupted["other.txt"], "v2")
+        XCTAssertEqual(interrupted.filter { $0.key.hasPrefix(".NX-old-") }.map(\.value), ["v1"])
+        XCTAssertEqual(try journalRecords().count, 1)
+
+        await remote.failBackupRenames(0)
+        let relaunched = ShareRecovery(directory: journal)
+        try await relaunched.recover(in: shareFolder, remote: remote)
         let restored = await remote.files
         XCTAssertEqual(restored, ["readme.txt": "v1", "other.txt": "v2"])
+        XCTAssertEqual(try journalRecords(), [])
 
         // Clean case-only rename succeeds and removes its journal record.
-        await remote.setFailSecondRename(false)
         try await FileActions.renameOnShare(smbEntry, to: "README.txt", siblings: try await remote.names(),
                                             remote: remote, in: shareFolder, recovery: recovery)
         let finalFiles = await remote.files
         XCTAssertEqual(finalFiles, ["README.txt": "v1", "other.txt": "v2"])
+        XCTAssertEqual(try journalRecords(), [])
     }
 
     @MainActor func testContextDeletePreservesMultiSelection() {
@@ -251,9 +281,14 @@ final class DailyPolishTests: XCTestCase {
 
         // ViewerModel blocks in-place editing of temporary Documents/Inbox files.
         let inbox = Incoming.inbox
+        let inboxExisted = Files.fm.fileExists(atPath: inbox.path)
         try Files.fm.createDirectory(at: inbox, withIntermediateDirectories: true)
         let inboxFile = inbox.appendingPathComponent("temp-note.txt")
-        defer { try? Files.fm.removeItem(at: inboxFile) }
+        // UI tests share this app container and expect empty App files, so remove a folder created here.
+        defer {
+            try? Files.fm.removeItem(at: inboxFile)
+            if !inboxExisted { try? Files.fm.removeItem(at: inbox) }
+        }
         try Data("hello".utf8).write(to: inboxFile)
         let inboxGrant = FolderGrant(inboxFile)
         let inboxModel = ViewerModel(ViewerRequest(items: [Incoming.entry(for: inboxFile)], start: 0,
