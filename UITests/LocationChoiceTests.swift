@@ -294,7 +294,11 @@ final class LocationChoiceTests: XCTestCase {
     // First visible element named like a picker item ("Downloads" or "Downloads, 1 item").
     // The panes' own rows can share a name but sit behind the picker, so they are not hittable.
     private func visible(_ name: String, in app: XCUIApplication, timeout: TimeInterval = 8) -> XCUIElement? {
-        let query = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@ OR identifier BEGINSWITH %@", name, name + ",", name + ","))
+        // Files also puts the current folder name on the toolbar. Tapping that label
+        // opens its location menu. Documents themselves are cells in both list and icon views.
+        let documents = ["Folder Test Source", "Downloads", "root-file"].contains(name)
+        let candidates = documents ? app.cells : app.descendants(matching: .any)
+        let query = candidates.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@ OR identifier BEGINSWITH %@", name, name + ",", name + ","))
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             if let element = query.allElementsBoundByIndex.first(where: { $0.exists && $0.isHittable }) { return element }
@@ -337,6 +341,8 @@ final class LocationChoiceTests: XCTestCase {
 
     // A slow tap can open the picker's menu for an item instead of the item; tap outside to close it.
     private func closeMenu(in app: XCUIApplication) {
+        let keyboardIntro = app.otherElements["UIContinuousPathIntroductionView"].buttons["Continue"]
+        if keyboardIntro.exists && keyboardIntro.isHittable { keyboardIntro.tap() }
         let menu = app.otherElements["LP.CaptionBar.TopCaption"]
         guard menu.exists else { return }
         XCTContext.runActivity(named: "Closing a menu the picker opened") { _ in }
