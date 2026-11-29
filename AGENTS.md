@@ -6,4 +6,4 @@ Trace failures through the production entry point. Preserve files on failure or 
 
 Update HANDOVER.md with decisions, evidence, open issues and the next check. Report simulator, package validation, performance measurements and physical device results separately. Device target is iPhone 17 Pro Max, iOS 27.2.1, signed with KravaSigner. Keep signing material and credentials out of git.
 
-For archive changes, exercise both wrong and correct passwords and inspect extracted bytes. For SFTP changes, verify host keys before sending credentials and preserve destination files on transfer failure.
+For archive changes, exercise both wrong and correct passwords, inspect extracted bytes, read libarchive entry paths as UTF-8 (`archive_entry_pathname_utf8` with `LC_CTYPE` set to UTF-8) and test non-ASCII entry names under `LC_CTYPE = "C"`. For SFTP changes, verify host keys before sending credentials and preserve destination files on transfer failure.

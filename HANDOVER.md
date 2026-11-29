@@ -27,9 +27,14 @@ Build 19 added persistent favorites and extra tabs, a session transfer queue, pl
 
 ### Build 20 verification
 
-Pending CI simulator test run and arm64 IPA packaging on `dev/v0.14.0` (will be recorded once the Actions run finishes). Next physical-device checks for Amine (and any follow-up agent — Claude or GPT):
-1. Install unsigned build 20 IPA with KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and open, copy from and extract `SuperMarioMaker2-BASE-NSP-Romsim.com.rar` (note: encrypted RAR and multi-volume `.part01.rar` remain unsupported by libarchive and now surface a readable `ExplorerError` if encountered).
-2. Verify live SFTP uploads/downloads against Amine’s server, Favorites, extra tabs, transfer queue and 7z/encrypted ZIP extraction on device before merging PRs #18 → #19 → #20 or scoping v0.15.0.
+- **Candidate source**: `ee10231` on `dev/v0.14.0` ([PR #20](https://github.com/aminmigo88/Newexplorer/pull/20)).
+- **Simulator results**: The [branch simulator and packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46298939624) passed all **68 tests** (0 failures, 0 expected failures, 0 skipped), including `testRARWithUnicodePathsBrowsesUnpacksAndExtractsInCLocale`, wrong- and right-password encrypted 7z/ZIP byte checks under `LC_CTYPE = "C"`, and the loopback SFTP round trip. (Duplicate [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46298944286) was also triggered on `ee10231`.)
+- **Package validation**: Unsigned arm64 Release IPA (`Newexplorer-v0.14.0-unsigned.ipa`, `13,399,748` bytes) passed `Scripts/package_ipa.py` and independent artifact verification: `CFBundleShortVersionString = 0.14.0`, `CFBundleVersion = 20`, embedded `AMSMB2.framework`, valid ZIP structure and SHA-256 `562a375db66f2087383e0506cd296802c4115aedbfb796813e0200c00442afd4`.
+- **Open issues / known limits**: Encrypted RAR headers/entries and multi-volume `.part01.rar` sets remain unsupported by libarchive; they now return readable `ExplorerError` messages instead of opaque `LibArchive.ArchiveError` codes.
+- **Physical device check (next step)**:
+  1. Download **Newexplorer-v0.14.0-unsigned** from [Actions run 46298939624](https://github.com/aminmigo88/Newexplorer/actions/runs/46298939624), sign with KravaSigner, and install on iPhone 17 Pro Max (iOS 27.2.1).
+  2. Open, browse, selectively copy from and extract `SuperMarioMaker2-BASE-NSP-Romsim.com.rar` on device.
+  3. Confirm live SFTP uploads/downloads against Amine’s server, Favorites, extra tabs, transfer queue and 7z/encrypted ZIP extraction on device before merging PRs #18 → #19 → #20 into `main` or scoping v0.15.0.
 
 ### Build 19 verification (superseded by build 20)
 
