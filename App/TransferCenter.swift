@@ -37,6 +37,14 @@ final class TransferCenter: ObservableObject {
     private var always: ConflictChoice?
     private var meter = TransferMeter()
 
+    struct Waiting: Identifiable {
+        let id = UUID()
+        let title: String
+        let begin: () -> Void
+    }
+    @Published private(set) var waiting: [Waiting] = []
+    func removeWaiting(_ id: UUID) { waiting.removeAll { $0.id == id } }
+
     private var items: [Entry] = []
     private var position = 0
     private var total: Int64?
@@ -45,7 +53,14 @@ final class TransferCenter: ObservableObject {
     // homes gives the folder of items found by a search inside subfolders; other items come from origin.
     func start(_ items: [Entry], from origin: Location, homes: [String: Location] = [:], to destination: Location, move: Bool,
                finished: @escaping @MainActor (Report) -> Void) {
-        guard !running, !items.isEmpty else { return }
+        guard !items.isEmpty else { return }
+        if running {
+            let title = (move ? "Move " : "Copy ") + items[0].name + " → " + destination.title
+            waiting.append(Waiting(title: title) { [weak self] in
+                self?.start(items, from: origin, homes: homes, to: destination, move: move, finished: finished)
+            })
+            return
+        }
         running = true
         always = nil
         meter = TransferMeter()
@@ -95,6 +110,7 @@ final class TransferCenter: ObservableObject {
             prompt = nil
             running = false
             finished(report)
+            if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
         }
     }
 
@@ -155,6 +171,13 @@ struct TransferBar: View {
             HStack {
                 Text(center.title).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                if !center.waiting.isEmpty {
+                    Menu("Queued (\(center.waiting.count))") {
+                        ForEach(center.waiting) { job in
+                            Button("Remove " + job.title, role: .destructive) { center.removeWaiting(job.id) }
+                        }
+                    }
+                }
                 Button("Cancel", role: .destructive) { center.cancel() }.accessibilityIdentifier("transfer-cancel")
             }
             if let fraction = center.fraction { ProgressView(value: fraction) } else { ProgressView().progressViewStyle(.linear) }
