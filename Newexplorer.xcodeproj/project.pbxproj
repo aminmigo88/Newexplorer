@@ -97,12 +97,8 @@
 			"productRef" = "2A6C2000FD79B4EFED34419D";
 		};
 		"CDB431D8B29A79686F33ECC2" = {
-			"isa" = "XCRemoteSwiftPackageReference";
-			"repositoryURL" = "https://github.com/orlandos-nl/Citadel.git";
-			"requirement" = {
-				"kind" = "exactVersion";
-				"version" = "0.12.1";
-			};
+			"isa" = "XCLocalSwiftPackageReference";
+			"relativePath" = "Vendor/Citadel";
 		};
 		"8FCF9A640B533DFDC1D76710" = {
 			"isa" = "XCSwiftPackageProductDependency";

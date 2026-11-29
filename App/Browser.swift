@@ -568,7 +568,8 @@ struct ExplorerView: View {
     // Where a received file can go: App files, and each pane's location that accepts it.
     private func saveChoices(for urls: [URL]) -> [SaveChoice] {
         var choices = [SaveChoice(title: "App files", symbol: "iphone", location: .appFiles)]
-        for (label, pane) in [("A", first), ("B", second)] where pane.message == nil && accepts(pane.location, urls) {
+        let panes = [("A", first), ("B", second)] + tabs.entries.map { (String($0.index + 1), $0.pane) }
+        for (label, pane) in panes where pane.message == nil && accepts(pane.location, urls) {
             choices.append(SaveChoice(title: "Pane \(label) · \(pane.location.title)", symbol: pane.location.symbol, location: pane.location))
         }
         return choices

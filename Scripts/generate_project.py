@@ -22,7 +22,10 @@ def lst(k,settings):
 rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='17.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))
 packs=[]
 for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel/ZIPFoundation','0.9.20'),('PLzmaSDK','OlehKulykov/PLzmaSDK','1.6.2'),('Citadel','orlandos-nl/Citadel','0.12.1'),('LibArchive','kmworks/libarchive-swift','0.1.6')]:
-    ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement={'kind':'exactVersion','version':v})
+    if n=='Citadel':
+        ref=obj(n+'ref','XCLocalSwiftPackageReference',relativePath='Vendor/Citadel')
+    else:
+        ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement={'kind':'exactVersion','version':v})
     packs.append(ref)
     dep=obj(n+'prod','XCSwiftPackageProductDependency',package=ref,productName=n)
     obj(n+'link','PBXBuildFile',productRef=dep)

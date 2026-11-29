@@ -252,9 +252,9 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 ### Xcode
 
-You need a Mac with Xcode 16 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
+You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository.
+1. Clone the repository and run `bash Scripts/prepare_citadel.sh` to prepare the pinned SFTP client.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -269,10 +269,12 @@ Notes:
 
 - `Scripts/generate_project.py` generates the Xcode project, so make lasting project changes there. Running it again overwrites `project.pbxproj`.
 - The version and build numbers are set in `Scripts/generate_project.py` and checked by `Scripts/package_ipa.py`.
-- Xcode resolves three Swift packages:
+- Xcode resolves these Swift packages:
   - AMSMB2 4.0.3 for Windows shares (LGPL-2.1)
   - ZIPFoundation 0.9.20 for making ZIPs (MIT)
   - LibArchive 0.1.6 for reading archives (BSD)
+  - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
+  - Citadel 0.12.1 for SSH and SFTP (MIT)
 - Open CASCADE Technology 7.9.3 reads STEP and IGES files (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
   Their licenses are in `App/ThirdPartyNotices.txt`, which ships inside the app.

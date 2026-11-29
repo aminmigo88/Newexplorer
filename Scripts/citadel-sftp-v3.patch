@@ -1,0 +1,13 @@
+diff --git a/Sources/Citadel/SFTP/SFTPSerializer.swift b/Sources/Citadel/SFTP/SFTPSerializer.swift
+index 9c88b01..4c3ef0a 100644
+--- a/Sources/Citadel/SFTP/SFTPSerializer.swift
++++ b/Sources/Citadel/SFTP/SFTPSerializer.swift
+@@ -130,7 +130,7 @@ final class SFTPMessageSerializer: MessageToByteEncoder {
+             out.writeInteger(rename.requestId)
+             out.writeSSHString(rename.oldPath)
+             out.writeSSHString(rename.newPath)
+-            out.writeInteger(rename.flags)
++            // The negotiated SFTP v3 rename packet ends after the destination path.
+         }
+         
+         let length = out.writerIndex - lengthIndex - 4

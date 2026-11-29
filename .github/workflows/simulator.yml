@@ -9,6 +9,8 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
+      - name: Prepare SFTP client
+        run: bash Scripts/prepare_citadel.sh
       # Open CASCADE (the STEP and IGES reader's library) is built once per version of Scripts/build_occt.sh and kept
       # in the Actions cache. It's saved right after building, so a later failing step doesn't lose it.
       - name: Restore Open CASCADE
