@@ -17,7 +17,17 @@
 #include <Message_PrinterOStream.hxx>
 #include <Poly_Triangle.hxx>
 #include <Poly_Triangulation.hxx>
-#include <STEPControl_Reader.hxx>
+#include <STEPCAFControl_Reader.hxx>
+#include <TDocStd_Document.hxx>
+#include <TDataStd_Name.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+#include <XCAFPrs.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <BRep_Builder.hxx>
+#include <map>
+#include <string>
+#include <memory>
 #include <Standard_Failure.hxx>
 #include <Standard_OutOfMemory.hxx>
 #include <TopAbs_Orientation.hxx>
@@ -79,26 +89,118 @@ void quiet() {
 
 // The file's shapes. readable is false when the file can't be read at all; a file read with nothing in it
 // gives a null shape.
-TopoDS_Shape load(const char *path, int format, bool &readable, ReadProgress &progress) {
+struct Part {
+    int parent;
+    std::string name;
+    TopoDS_Shape leaf;
+    int color;
+};
+struct Assembly {
+    std::vector<Part> parts;
+    std::vector<CADSpan> spans;
+};
+
+std::string labelName(const TDF_Label &label) {
+    Handle(TDataStd_Name) name;
+    if (!label.FindAttribute(TDataStd_Name::GetID(), name)) return {};
+    const auto &value = name->Get();
+    std::vector<char> bytes(value.LengthOfCString() + 1, 0);
+    char *ptr = bytes.data();
+    value.ToUTF8CString(ptr);
+    return bytes.data();
+}
+
+int surfaceColor(const TopoDS_Shape &shape, const XCAFPrs_IndexedDataMapOfShapeStyle &styles, int fallback) {
+    int index = styles.FindIndex(shape);
+    if (!index || !styles.FindFromIndex(index).IsSetColorSurf()) return fallback;
+    double r,g,b;
+    styles.FindFromIndex(index).GetColorSurf().Values(r,g,b,Quantity_TOC_sRGB);
+    auto byte = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+    return (byte(r)<<16) | (byte(g)<<8) | byte(b);
+}
+
+void visit(const TDF_Label &occurrence, const TopLoc_Location &parentLocation, int parent,
+           int depth, Assembly &assembly, const XCAFPrs_IndexedDataMapOfShapeStyle &styles,
+           ReadProgress &progress) {
+    progress.check();
+    if (depth > 128 || assembly.parts.size() >= 100000) throw Standard_Failure("Assembly limit");
+    TDF_Label definition = occurrence;
+    TopLoc_Location location = parentLocation;
+    TDF_Label referred;
+    if (XCAFDoc_ShapeTool::GetReferredShape(occurrence, referred)) {
+        definition = referred;
+        location = location * XCAFDoc_ShapeTool::GetLocation(occurrence);
+    }
+    auto shape = XCAFDoc_ShapeTool::GetShape(definition);
+    if (shape.IsNull()) return;
+    shape = shape.Moved(location);
+    auto name = labelName(occurrence);
+    // Some exporters put an automatic sequence number on the occurrence.
+    if (name.empty() || name.rfind("=>", 0) == 0 || name.find_first_not_of("0123456789") == std::string::npos) {
+        auto product = labelName(definition);
+        if (!product.empty()) name = product;
+    }
+    int id = static_cast<int>(assembly.parts.size());
+    if (name.empty()) name = "Component " + std::to_string(id+1);
+    int color = surfaceColor(shape, styles, parent < 0 ? -1 : assembly.parts[parent].color);
+    assembly.parts.push_back({parent, name, {}, color});
+    TDF_LabelSequence children;
+    if (XCAFDoc_ShapeTool::GetComponents(definition, children) && children.Length()) {
+        for (int i=1; i<=children.Length(); ++i)
+            visit(children.Value(i), location, id, depth+1, assembly, styles, progress);
+    } else {
+        assembly.parts[id].leaf = shape;
+    }
+}
+
+TopoDS_Shape load(const char *path, int format, bool &readable, ReadProgress &progress,
+                  Assembly &assembly, XCAFPrs_IndexedDataMapOfShapeStyle &styles) {
     if (format == 1) {
         IGESControl_Reader reader;
-        // Only what the drawing shows, not hidden construction geometry.
         Interface_Static::SetIVal("read.iges.onlyvisible", 1);
         reader.SetReadVisible(Standard_True);
         readable = reader.ReadFile(path) == IFSelect_RetDone;
-        if (!readable) return TopoDS_Shape();
+        if (!readable) return {};
         progress.check();
         reader.TransferRoots(progress.Start());
-        progress.check();
         return reader.OneShape();
     }
-    STEPControl_Reader reader;
+    Handle(TDocStd_Document) doc = new TDocStd_Document("BinXCAF");
+    STEPCAFControl_Reader reader;
     readable = reader.ReadFile(path) == IFSelect_RetDone;
-    if (!readable) return TopoDS_Shape();
+    if (!readable) return {};
     progress.check();
-    reader.TransferRoots(progress.Start());
+    if (!reader.Transfer(doc, progress.Start())) return {};
+    auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    TDF_LabelSequence roots;
+    shapes->GetFreeShapes(roots);
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+    for (int i=1; i<=roots.Length(); ++i) {
+        progress.check();
+        const auto &root = roots.Value(i);
+        XCAFPrs::CollectStyleSettings(root, {}, styles);
+        visit(root, {}, -1, 0, assembly, styles, progress);
+        builder.Add(compound, shapes->GetShape(root));
+    }
+    return compound;
+}
+
+// Collect faces by inherited surface color, preserving occurrence locations.
+void coloredFaces(const TopoDS_Shape &shape, int inherited, const XCAFPrs_IndexedDataMapOfShapeStyle &styles,
+                  std::map<int, TopoDS_Compound> &groups, ReadProgress &progress) {
     progress.check();
-    return reader.OneShape();
+    int color = surfaceColor(shape, styles, inherited);
+    if (shape.ShapeType() == TopAbs_FACE) {
+        BRep_Builder builder;
+        auto &group = groups[color];
+        if (group.IsNull()) builder.MakeCompound(group);
+        builder.Add(group, shape);
+    } else if (shape.ShapeType() < TopAbs_FACE) {
+        for (TopoDS_Iterator it(shape); it.More(); it.Next())
+            coloredFaces(it.Value(), color, styles, groups, progress);
+    }
 }
 
 // The size of the model: the length of its box's diagonal.
@@ -183,7 +285,9 @@ int read(const char *path, int format, long maxTriangles, CADMesh *result, ReadP
     progress.check();
     quiet();
     bool readable = false;
-    TopoDS_Shape shape = load(path, format, readable, progress);
+    auto assembly = std::make_unique<Assembly>();
+    XCAFPrs_IndexedDataMapOfShapeStyle styles;
+    TopoDS_Shape shape = load(path, format, readable, progress, *assembly, styles);
     progress.check();
     if (!readable) return Unreadable;
     if (shape.IsNull()) return Empty;
@@ -216,11 +320,32 @@ int read(const char *path, int format, long maxTriangles, CADMesh *result, ReadP
         const long capacity = count * 9;
         result->triangles = static_cast<float *>(std::malloc(static_cast<size_t>(capacity) * sizeof(float)));
         if (!result->triangles) return NoMemory;
-        result->triangleFloats = fillTriangles(shape, result->triangles, capacity, progress);
+        if (format == 1) result->triangleFloats = fillTriangles(shape, result->triangles, capacity, progress);
     }
 
     std::vector<float> lines;
-    freeEdges(shape, deflection, lines, progress);
+    if (format == 1) {
+        freeEdges(shape, deflection, lines, progress);
+    } else {
+        for (int i=0; i<static_cast<int>(assembly->parts.size()); ++i) {
+            const auto &part = assembly->parts[i];
+            if (part.leaf.IsNull()) continue;
+            std::map<int, TopoDS_Compound> groups;
+            coloredFaces(part.leaf, part.color, styles, groups, progress);
+            for (const auto &group : groups) {
+                long start = result->triangleFloats;
+                if (!result->triangles) continue;
+                long used = fillTriangles(group.second, result->triangles + start, count*9-start, progress);
+                if (used) assembly->spans.push_back({i, group.first, 0, start, used});
+                result->triangleFloats += used;
+            }
+            long start = static_cast<long>(lines.size());
+            if (start/6 < maxSegments) freeEdges(part.leaf, deflection, lines, progress);
+            long used = static_cast<long>(lines.size())-start;
+            if (used) assembly->spans.push_back({i, part.color, 1, start, used});
+        }
+        result->assembly = assembly.release();
+    }
     if (!lines.empty()) {
         result->lines = static_cast<float *>(std::malloc(lines.size() * sizeof(float)));
         if (!result->lines) return NoMemory;
@@ -256,6 +381,7 @@ extern "C" CADMesh *CADMeshRead(const char *path, int format, long maxTriangles,
     if (status != Read) {
         std::free(result->triangles);
         std::free(result->lines);
+        delete static_cast<Assembly *>(result->assembly);
         *result = CADMesh();
     }
     result->status = status;
@@ -266,5 +392,13 @@ extern "C" void CADMeshFree(CADMesh *mesh) {
     if (!mesh) return;
     std::free(mesh->triangles);
     std::free(mesh->lines);
+    delete static_cast<Assembly *>(mesh->assembly);
     std::free(mesh);
 }
+
+static const Assembly *parts(const CADMesh *mesh) { return static_cast<const Assembly *>(mesh->assembly); }
+int CADPartCount(const CADMesh *mesh) { return parts(mesh) ? static_cast<int>(parts(mesh)->parts.size()) : 0; }
+int CADPartParent(const CADMesh *mesh, int i) { return parts(mesh)->parts[i].parent; }
+const char *CADPartName(const CADMesh *mesh, int i) { return parts(mesh)->parts[i].name.c_str(); }
+int CADSpanCount(const CADMesh *mesh) { return parts(mesh) ? static_cast<int>(parts(mesh)->spans.size()) : 0; }
+CADSpan CADSpanAt(const CADMesh *mesh, int i) { return parts(mesh)->spans[i]; }

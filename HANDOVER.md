@@ -10,7 +10,9 @@
 
 ## Current work
 
-Development branch `dev/v0.12.0`, candidate build 17. Baseline is v0.11.0 build 16 at `ca2c62f`. The README contains the release history. AGENTS.md has the shared development rules.
+Development branch `dev/v0.13.0`, candidate build 18, based on build 17 at `73a6234`. STEP uses XDE occurrence labels, inherited colors and model-space coordinates. Tests/ColoredAssembly.step is a synthetic nested assembly with three placed boxes. Check component picking, hide/isolate, Show all, dimensions and surface measurement on iPhone. Device testing is pending.
+
+Previous milestone: v0.12.0 candidate build 17. Baseline is v0.11.0 build 16 at `ca2c62f`. The README contains the release history. AGENTS.md has the shared development rules.
 
 ## Verification on the intended device
 

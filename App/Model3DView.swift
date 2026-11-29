@@ -66,6 +66,7 @@ final class Model3DViewController: UIViewController {
     private static let modelColor = UIColor(red: 0.72, green: 0.76, blue: 0.82, alpha: 1)
 
     // Let go once the model is built, so the file's data doesn't stay in memory twice.
+    private(set) var inspection: CADInspector?
     private var content: Model3DContent?
     private let folder: URL?
     private let sceneView = SCNView()
@@ -107,6 +108,9 @@ final class Model3DViewController: UIViewController {
         var high = SCNVector3(0, 0, 0)
         switch content {
         case let .mesh(mesh)?:
+            if !mesh.parts.isEmpty {
+                inspection = CADInspector(parts: mesh.parts, root: model, scene: sceneView, host: self)
+            }
             build(mesh, into: model)
             zUp = mesh.zUp
             let extent = mesh.extent
@@ -161,6 +165,7 @@ final class Model3DViewController: UIViewController {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(fitBack))
         doubleTap.numberOfTapsRequired = 2
         sceneView.addGestureRecognizer(doubleTap)
+        inspection?.install(after: doubleTap)
 
         setUpButton(previousButton, symbol: "chevron.left", action: #selector(showPrevious))
         setUpButton(nextButton, symbol: "chevron.right", action: #selector(showNext))
@@ -261,10 +266,10 @@ final class Model3DViewController: UIViewController {
 
     private func build(_ mesh: Model3D, into node: SCNNode) {
         for surface in mesh.surfaces where surface.positions.count >= 9 {
-            node.addChildNode(Self.surfaceNode(surface.positions, material(surface.ink, lit: true)))
+            (inspection?.node(for: surface.part) ?? node).addChildNode(Self.surfaceNode(surface.positions, material(surface.ink, lit: true)))
         }
         for group in mesh.lines where group.positions.count >= 6 {
-            node.addChildNode(Self.lineNode(group.positions, material(group.ink, lit: false), primitive: .line))
+            (inspection?.node(for: group.part) ?? node).addChildNode(Self.lineNode(group.positions, material(group.ink, lit: false), primitive: .line))
         }
         for group in mesh.points where group.positions.count >= 3 {
             node.addChildNode(Self.lineNode(group.positions, material(group.ink, lit: false), primitive: .point))

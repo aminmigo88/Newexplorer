@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP and IGES models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.12.0 (build 17)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.13.0 (build 18)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -245,8 +245,8 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 
 1. It builds Open CASCADE 7.9.3 for iPhone and simulator with `Scripts/build_occt.sh`, or takes it from the Actions cache. The first build takes about an hour; the cache is used until that script changes.
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.12.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.12.0-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/v0.13.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.13.0-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -307,6 +307,12 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and STEP and IGES colors aren't used.
 
 ## Version history
+
+### 0.13.0 (build 18)
+
+STEP files open with their assembly hierarchy, surface colors and individually selectable occurrences. Tap a part or choose **Inspect → Assembly tree**. Tap a branch to browse it, or use its info button to select the whole branch. **Hide selected**, **Isolate selected** and **Show all** control visibility.
+
+The inspector shows model-axis X/Y/Z extents in millimetres. **Measure two surface points** reports straight-line distance between two taps on the displayed mesh. Curved surfaces and touch placement make this measurement approximate.
 
 ### 0.12.0 (build 17)
 
