@@ -16,6 +16,8 @@
 
 Based on build 24 at fd9808b. Carries the editor changes and regression tests from PR #23 without its 0.15 packaging. The Customizer regression saves a parameter, reopens the model to verify its dimension and checks that a subsequent stale save preserves external edits. Existing build 24 findings remain tracked. Physical validation is pending.
 
+Source c8dd6e9, [PR #24](https://github.com/aminmigo88/Newexplorer/pull/24). All 88 tests succeeded independently in the [branch](https://github.com/aminmigo88/Newexplorer/actions/runs/46536460857) and [PR](https://github.com/aminmigo88/Newexplorer/actions/runs/46536475205) simulator results. The downloaded [build 26 IPA](https://github.com/aminmigo88/Newexplorer/actions/runs/46536460857/artifacts/15436075398) passed archive integrity, embedded version, SMB framework, Manifold/Clipper2 notices and SHA-256 verification (79c3f6b5a8304d78d3ae96ecadcfb38382d769e0021da9ffdd09651b58a76197). Amine’s physical iPhone and iCloud tests remain pending.
+
 ### Build 24 (`0.16.24`) — Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export (`dev/v0.16.0`)
 
 - **Physical-device feedback on build 23 (`0.16.23`)**: Amine tested `0.16.23` on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner) and reported that opening a complex `.scad` file took ~1 minute, asking whether that was expected before approving a two-speed engine upgrade.
