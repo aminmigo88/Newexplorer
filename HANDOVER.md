@@ -28,9 +28,11 @@
   - **Build 23 (`0.16.23`) OCCT 3D open/preview**: **`51,730.4 ms`** (`51.7 s`, matching Amine's ~1 minute observation on complex `.scad` models).
   - **Build 24 (`0.16.24`) Manifold + Clipper2 3D open/preview**: **`118.23 ms`** (`0.118 s`, median of 5 runs, `9,276` triangles) — **`437.6×` faster** 3D open and slider updates.
   - **Build 24 (`0.16.24`) on-demand optimized OCCT `.step` export**: **`2,038.9 ms`** (`2.04 s`, median of 3 runs, verified via `CADMeshRead` round-trip at `12,396` triangles) — **`25.4×` faster** `.step`/`.stp` export.
-- **Simulator results**: Pending GitHub Actions run on `dev/v0.16.0`.
-- **Package validation**: Pending `Newexplorer-v0.16.24-unsigned.ipa` artifact verification.
-- **Physical device check (next step)**: Install `Newexplorer-v0.16.24-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify `.scad` opening time on the same model tested on `0.16.23`, **Parameters** responsiveness, and **Export STEP (`.step`) / STP (`.stp`) / STL (`.stl`)**. Keep PRs #21 and #22 in draft until approved.
+- **Build 24 (`0.16.24`) verification**:
+  - **Candidate source**: `3eb317b` on `dev/v0.16.0` ([draft PR #22](https://github.com/aminmigo88/Newexplorer/pull/22), stacked on [draft PR #21](https://github.com/aminmigo88/Newexplorer/pull/21)).
+  - **Simulator results**: [Branch run 46448410081](https://github.com/aminmigo88/Newexplorer/actions/runs/46448410081) succeeded on Attempt 1 across all **85 tests** (`0` skipped, `0` failed): **84 passed** and **1 expected failure** (`testSystemFilesPickerDeliversSingleFile()`). [PR run 46448428307](https://github.com/aminmigo88/Newexplorer/actions/runs/46448428307) on the same commit passed all **81 unit tests** (including all 6 `SCADTests`) and 2 UI tests (`83` passed, `1` expected failure) and stopped on the transient iOS simulator Files-picker delivery drop in `testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()`.
+  - **Package validation**: `Newexplorer-v0.16.24-unsigned.ipa` ([artifact 15395736526](https://github.com/aminmigo88/Newexplorer/actions/runs/46448410081/artifacts/15395736526), `15,854,642` bytes, version `0.16.24`, build `24`, custom `BUNDLE_ID` embedded, `AMSMB2.framework` verified, `Manifold` + `Clipper2` notices verified in `ThirdPartyNotices.txt`, SHA-256 `429445ca0bea23fc4cc8a126312e8175f861bca7547865c60da4e16eaa056b8f`).
+  - **Physical device check (next step)**: Install `Newexplorer-v0.16.24-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify `.scad` opening time on the same model tested on `0.16.23`, **Parameters** responsiveness, and **Export STEP (`.step`) / STP (`.stp`) / STL (`.stl`)**. Keep PRs #21 and #22 in draft until approved.
 
 ### Build 23 (`0.16.23`, superseded by build 24) — OpenSCAD (`.scad`) 3D viewer, Customizer & STEP/STP/STL export (`dev/v0.16.0`)
 
