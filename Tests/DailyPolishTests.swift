@@ -368,4 +368,101 @@ final class DailyPolishTests: XCTestCase {
         XCTAssertFalse(SendRule.allows(.share(shareB, "/CAD/"), sourceFolder: nil, origin: .share(shareA, "/cad")))
         XCTAssertTrue(SendRule.allows(.share(shareB, "/CAD/Out"), sourceFolder: nil, origin: .share(shareA, "/cad")))
     }
+
+    @MainActor func testPlaceRootsScanFindsCrossFolderDuplicatesDeduplicatesOverlapsAndSkipsCloudStubs() async throws {
+        let base = try Files.workspace()
+        defer {
+            Places.shared.clearForTesting(.iCloudDrive)
+            UserDefaults.standard.removeObject(forKey: Places.storeKey)
+            try? Files.fm.removeItem(at: base)
+        }
+
+        let cloudRoot = base.appendingPathComponent("com~apple~CloudDocs")
+        let downloads = cloudRoot.appendingPathComponent("Downloads")
+        let pagesDocs = base.appendingPathComponent("PagesContainer/Documents")
+        try Files.fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        try Files.fm.createDirectory(at: pagesDocs.appendingPathComponent("Drafts"), withIntermediateDirectories: true)
+        try Files.fm.createDirectory(at: pagesDocs.appendingPathComponent("EmptyAppSub"), withIntermediateDirectories: true)
+
+        let body = Data("identical-manual-content".utf8)
+        try body.write(to: downloads.appendingPathComponent("manual.pdf"))
+        try body.write(to: downloads.appendingPathComponent("manual (1).pdf"))
+        try body.write(to: pagesDocs.appendingPathComponent("Drafts/Copy of manual.pdf"))
+        try Data("unique".utf8).write(to: cloudRoot.appendingPathComponent("notes.txt"))
+
+        // Two undownloaded iCloud stubs with identical bytes must be skipped rather than grouped as duplicates.
+        let stubBytes = Data("cloud-stub-plist".utf8)
+        try stubBytes.write(to: cloudRoot.appendingPathComponent(".photo1.heic.icloud"))
+        try stubBytes.write(to: cloudRoot.appendingPathComponent(".photo2.heic.icloud"))
+
+        // Add the iCloud Drive root, an external app folder, AND an overlapping subfolder (Downloads).
+        _ = await Places.shared.add([cloudRoot, pagesDocs, downloads], to: .iCloudDrive)
+        let roots = Places.shared.scanRoots(for: .iCloudDrive)
+        XCTAssertEqual(roots.count, 3)
+
+        let report = try ScanReport.scan(roots)
+        XCTAssertEqual(report.notDownloaded, 2)
+        XCTAssertEqual(report.groups.count, 1)
+        let group = try XCTUnwrap(report.groups.first)
+        XCTAssertEqual(group.count, 3)
+        XCTAssertTrue(group.contains("Downloads/manual.pdf"))
+        XCTAssertTrue(group.contains("Downloads/manual (1).pdf"))
+        XCTAssertEqual(report.reclaimable, Int64(body.count * 2))
+
+        // Smart selection keeps the clean original "Downloads/manual.pdf" unselected and selects both copies.
+        let extras = report.recommendedExtraCopies()
+        XCTAssertEqual(extras.count, 2)
+        XCTAssertFalse(extras.contains("Downloads/manual.pdf"))
+        XCTAssertEqual(report.fullySelectedGroupCount(for: extras), 0)
+        XCTAssertEqual(report.fullySelectedGroupCount(for: Set(group)), 1)
+        XCTAssertEqual(report.selectedBytes(for: extras), Int64(body.count * 2))
+
+        // Batch-deleting selected extras and the app folder's empty subfolder across multiple roots in one pass.
+        let outcome = report.deleteSelection(files: extras, emptyFolders: Set(report.emptyFolders), in: roots)
+        XCTAssertEqual(outcome.deletedFiles, 2)
+        XCTAssertEqual(outcome.deletedFolders, 1)
+        XCTAssertTrue(outcome.failures.isEmpty)
+
+        let rescanned = try ScanReport.scan(roots)
+        XCTAssertTrue(rescanned.groups.isEmpty)
+        XCTAssertTrue(rescanned.emptyFolders.isEmpty)
+        XCTAssertEqual(rescanned.reclaimable, 0)
+        XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent("manual.pdf")), body)
+        XCTAssertFalse(Files.fm.fileExists(atPath: downloads.appendingPathComponent("manual (1).pdf").path))
+        XCTAssertFalse(Files.fm.fileExists(atPath: pagesDocs.appendingPathComponent("Drafts/Copy of manual.pdf").path))
+    }
+
+    func testBatchDeleteSelectionHandlesManyDuplicatesAndNestedEmptyFolders() throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        try Files.fm.createDirectory(at: root.appendingPathComponent("Archive"), withIntermediateDirectories: true)
+        try Files.fm.createDirectory(at: root.appendingPathComponent("Stale/DeepEmpty"), withIntermediateDirectories: true)
+
+        let alpha = Data(repeating: 0x31, count: 250)
+        let beta = Data(repeating: 0x32, count: 120)
+        try alpha.write(to: root.appendingPathComponent("part.stl"))
+        try alpha.write(to: root.appendingPathComponent("part 2.stl"))
+        try alpha.write(to: root.appendingPathComponent("Archive/part - copy.stl"))
+        try beta.write(to: root.appendingPathComponent("drawing.dxf"))
+        try beta.write(to: root.appendingPathComponent("drawing (1).dxf"))
+
+        let scanRoots = [ScanRoot(url: root)]
+        let report = try ScanReport.scan(scanRoots)
+        XCTAssertEqual(report.groups.count, 2)
+        XCTAssertEqual(report.reclaimable, 250 * 2 + 120)
+
+        let extras = report.recommendedExtraCopies()
+        XCTAssertEqual(extras, ["Archive/part - copy.stl", "drawing (1).dxf", "part 2.stl"])
+
+        let outcome = report.deleteSelection(files: extras, emptyFolders: ["Stale/DeepEmpty"], in: scanRoots)
+        XCTAssertEqual(outcome.deletedFiles, 3)
+        XCTAssertEqual(outcome.deletedFolders, 1)
+        XCTAssertTrue(outcome.failures.isEmpty)
+
+        let after = try ScanReport.scan(scanRoots)
+        XCTAssertTrue(after.groups.isEmpty)
+        XCTAssertEqual(after.emptyFolders, ["Stale"])
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("part.stl")), alpha)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("drawing.dxf")), beta)
+    }
 }

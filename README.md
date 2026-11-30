@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP and IGES models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.15.0 (build 21)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.15.0 (build 22)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -192,8 +192,8 @@ What you can do in each:
 
 ### Storage review
 
-- **Find duplicates and empty folders** (in App files and Files folders) lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files** in the folder, and **Empty folders**.
-- Tap any duplicate copy or largest file in Storage review to preview it in the viewer, or tap its trash button to confirm and permanently delete that copy or empty folder in place.
+- **Find duplicates and empty folders** works in **On My iPhone** and **iCloud Drive** roots (scanning their top-level items plus added app folders while skipping undownloaded iCloud stubs) as well as **App files** and **Files folders**. It lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files**, and **Empty folders**.
+- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass.
 
 ## Permissions
 
@@ -312,11 +312,11 @@ Notes:
 
 ## Version history
 
-### 0.15.0 (build 21)
+### 0.15.0 (build 22)
 
 - **Preview now & Browse archive** when opening files from other apps: inspect incoming STEP, DXF, 3D, text, PDF or media files in the viewer — or browse inside an incoming ZIP, RAR, TAR, TGZ or ISO — without saving a copy to a folder first.
 - **Built-in plain-text, config and G-code viewer and editor**: view and edit `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini`, `.toml`, `.yaml`, `.json`, `.xml`, `.csv`, `.gcode`, `.nc` and source files up to 10 MB with Find, **New text file** in the ⋯ menu, **Edit text** in the viewer and row menu, line-ending and BOM/encoding preservation, and staged atomic saves.
-- **Interactive Storage review**: lists the top 25 **Largest files** alongside duplicate groups and empty folders, with tap-to-preview in the viewer and confirmed in-place deletion of extra copies, large files and empty folders.
+- **Multi-root & batch-delete Storage review**: **Find duplicates and empty folders** now runs directly on **On My iPhone** and **iCloud Drive** roots (including added app folders, deduplicating overlapping grants and skipping undownloaded iCloud stubs) as well as local folders, lists the top 25 **Largest files**, supports **Select extra copies** (keeping one clean original per group) and **Select all empty folders**, previews files on tap, and removes all ticked items in a single **Delete selected…** pass.
 - **SHA-256 and MD5 checksums in ⓘ Info**: single-pass streaming checksums with copyable hex digests (calculated automatically up to 64 MB and on demand for larger files).
 - **Bug fixes**:
   - Case-only renames (`readme.txt` → `README.txt`) now work on local case-insensitive APFS volumes and Windows SMB shares (with crash-safe recovery on SMB disconnect).

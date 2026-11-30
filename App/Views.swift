@@ -182,8 +182,9 @@ struct IncomingPreview: Identifiable {
 
 struct ReportSession: Identifiable {
     let id = UUID()
-    let grant: FolderGrant
-    let root: URL
+    let title: String
+    let roots: [ScanRoot]
+    var missingTopLevelTitle: String? = nil
     let initial: ScanReport
 }
 
@@ -260,41 +261,16 @@ struct PhotoThumbnail: View {
 }
 
 struct ReportView: View {
-    private enum PendingDelete {
-        case file(path: String, remainingCopies: Int?)
-        case emptyFolder(String)
-        case allEmptyFolders([String])
-
-        var title: String {
-            switch self {
-            case let .file(path, _): return "Delete “\((path as NSString).lastPathComponent)”?"
-            case let .emptyFolder(path): return "Remove empty folder “\((path as NSString).lastPathComponent)”?"
-            case let .allEmptyFolders(paths): return "Remove \(paths.count) empty folders?"
-            }
-        }
-
-        var message: String {
-            switch self {
-            case let .file(path, remaining?):
-                return "Permanently deletes \(path). \(remaining) identical \(remaining == 1 ? "copy stays" : "copies stay") in this folder."
-            case let .file(path, nil):
-                return "Permanently deletes \(path). This cannot be undone."
-            case let .emptyFolder(path):
-                return "Removes \(path) only if it is still empty."
-            case .allEmptyFolders:
-                return "Removes only folders that are still empty."
-            }
-        }
-    }
-
     let session: ReportSession
     @ObservedObject var otherPane: Pane
     let onChanged: @MainActor () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var report: ScanReport
+    @State private var selectedFiles = Set<String>()
+    @State private var selectedFolders = Set<String>()
+    @State private var confirmingDelete = false
     @State private var busy = false
     @State private var error: String?
-    @State private var pendingDelete: PendingDelete?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
 
@@ -305,13 +281,74 @@ struct ReportView: View {
         _report = State(initialValue: session.initial)
     }
 
+    private var totalSelected: Int { selectedFiles.count + selectedFolders.count }
+    private var selectedBytes: Int64 { report.selectedBytes(for: selectedFiles) }
+
+    private var deleteTitle: String {
+        if totalSelected == 1 {
+            if let only = selectedFiles.first { return "Delete “\((only as NSString).lastPathComponent)”?" }
+            if let folder = selectedFolders.first { return "Remove empty folder “\((folder as NSString).lastPathComponent)”?" }
+        }
+        return "Delete \(totalSelected) selected items?"
+    }
+
+    private var deleteMessage: String {
+        var parts: [String] = []
+        if !selectedFiles.isEmpty {
+            let sizeText = ByteCountFormatter.string(fromByteCount: selectedBytes, countStyle: .file)
+            parts.append("\(selectedFiles.count) \(selectedFiles.count == 1 ? "file" : "files") (\(sizeText))")
+        }
+        if !selectedFolders.isEmpty {
+            parts.append("\(selectedFolders.count) empty \(selectedFolders.count == 1 ? "folder" : "folders")")
+        }
+        var text = "Permanently removes " + parts.joined(separator: " and ") + ". This cannot be undone."
+        let allSelectedGroups = report.fullySelectedGroupCount(for: selectedFiles)
+        if allSelectedGroups > 0 {
+            text += " Warning: every copy is selected in \(allSelectedGroups) duplicate \(allSelectedGroups == 1 ? "group" : "groups"), so no copy will remain there."
+        }
+        return text
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     LabeledContent("Size of extra copies", value: ByteCountFormatter.string(fromByteCount: report.reclaimable, countStyle: .file))
-                    if report.skipped > 0 { Text("\(report.skipped) items could not be checked.").foregroundStyle(.secondary) }
+                    if let missing = session.missingTopLevelTitle {
+                        Text("Open the top of \(missing) in the browser to include Downloads and top-level folders too.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if report.notDownloaded > 0 {
+                        Text("\(report.notDownloaded.formatted()) iCloud \(report.notDownloaded == 1 ? "item" : "items") not downloaded on this iPhone \(report.notDownloaded == 1 ? "was" : "were") skipped.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if report.skipped > 0 {
+                        Text("\(report.skipped.formatted()) \(report.skipped == 1 ? "item" : "items") could not be checked.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    let extras = report.recommendedExtraCopies()
+                    if !extras.isEmpty {
+                        Button {
+                            selectedFiles.formUnion(extras)
+                        } label: {
+                            Label("Select extra copies (\(extras.count))", systemImage: "checkmark.circle")
+                        }.accessibilityIdentifier("report-select-extras")
+                    }
+                    if !report.emptyFolders.isEmpty {
+                        Button {
+                            selectedFolders.formUnion(report.emptyFolders)
+                        } label: {
+                            Label("Select all empty folders (\(report.emptyFolders.count))", systemImage: "folder.badge.minus")
+                        }.accessibilityIdentifier("report-select-empty")
+                    }
+                    if totalSelected > 0 {
+                        Button("Clear selection", systemImage: "xmark.circle") {
+                            selectedFiles.removeAll()
+                            selectedFolders.removeAll()
+                        }
+                    }
                 }
+
                 Section {
                     if report.groups.isEmpty {
                         Text("No duplicate files found.").foregroundStyle(.secondary)
@@ -319,13 +356,33 @@ struct ReportView: View {
                     ForEach(report.groups.indices, id: \.self) { index in
                         let group = report.groups[index]
                         let each = index < report.groupSizes.count ? report.groupSizes[index] : 0
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(each > 0
-                                 ? "\(group.count) copies · \(ByteCountFormatter.string(fromByteCount: each, countStyle: .file)) each"
-                                 : "\(group.count) copies")
-                                .font(.subheadline.weight(.semibold))
+                        let picked = group.filter { selectedFiles.contains($0) }.count
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(each > 0
+                                     ? "\(group.count) copies · \(ByteCountFormatter.string(fromByteCount: each, countStyle: .file)) each"
+                                     : "\(group.count) copies")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if picked == group.count {
+                                    Text("All copies selected")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                } else if picked > 0 {
+                                    Text("\(picked) selected · \(group.count - picked) kept")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             ForEach(group, id: \.self) { path in
                                 HStack(spacing: 10) {
+                                    Button { toggleFile(path) } label: {
+                                        Image(systemName: selectedFiles.contains(path) ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(selectedFiles.contains(path) ? Color.teal : .secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Select \(path)")
                                     Button { openPreview(path) } label: {
                                         HStack(spacing: 8) {
                                             Image(systemName: FileIcon.symbol(for: (path as NSString).lastPathComponent, isFolder: false))
@@ -334,19 +391,14 @@ struct ReportView: View {
                                             Spacer()
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(.plain)
-                                    Button(role: .destructive) {
-                                        pendingDelete = .file(path: path, remainingCopies: max(group.count - 1, 0))
-                                    } label: {
-                                        Image(systemName: "trash").font(.callout)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("Delete \(path)")
                                 }
                             }
                         }.padding(.vertical, 2)
                     }
                 } header: { Text("Identical file contents") } footer: {
-                    if !report.groups.isEmpty { Text("Tap a file to preview it before deleting an extra copy.") }
+                    if !report.groups.isEmpty {
+                        Text("Tick the copies to remove (or tap Select extra copies above to keep one copy per group), then tap Delete selected below. Tap a file name to preview it.")
+                    }
                 }
 
                 Section {
@@ -355,6 +407,13 @@ struct ReportView: View {
                     }
                     ForEach(report.largestFiles) { item in
                         HStack(spacing: 10) {
+                            Button { toggleFile(item.path) } label: {
+                                Image(systemName: selectedFiles.contains(item.path) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(selectedFiles.contains(item.path) ? Color.teal : .secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Select \(item.path)")
                             Button { openPreview(item.path) } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: FileIcon.symbol(for: (item.path as NSString).lastPathComponent, isFolder: false))
@@ -367,13 +426,6 @@ struct ReportView: View {
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            Button(role: .destructive) {
-                                pendingDelete = .file(path: item.path, remainingCopies: nil)
-                            } label: {
-                                Image(systemName: "trash").font(.callout)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Delete \(item.path)")
                         }
                     }
                 } header: { Text("Largest files") }
@@ -382,28 +434,24 @@ struct ReportView: View {
                     if report.emptyFolders.isEmpty {
                         Text("No empty folders found.").foregroundStyle(.secondary)
                     }
-                    if report.emptyFolders.count > 1 {
-                        Button("Remove all empty folders…", role: .destructive) {
-                            pendingDelete = .allEmptyFolders(report.emptyFolders)
-                        }
-                    }
                     ForEach(report.emptyFolders, id: \.self) { folder in
-                        HStack {
-                            Label(folder, systemImage: "folder").font(.callout)
-                            Spacer()
-                            Button(role: .destructive) {
-                                pendingDelete = .emptyFolder(folder)
-                            } label: {
-                                Image(systemName: "trash").font(.callout)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Remove \(folder)")
+                        Button { toggleFolder(folder) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: selectedFolders.contains(folder) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(selectedFolders.contains(folder) ? Color.teal : .secondary)
+                                Label(folder, systemImage: "folder").font(.callout).foregroundStyle(.primary)
+                                Spacer()
+                            }.contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Select empty folder \(folder)")
                     }
                 }
             }
             .disabled(busy)
-            .navigationTitle("Storage review")
+            .navigationTitle("Storage review · \(session.title)")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if busy {
                     ToolbarItem(placement: .cancellationAction) { ProgressView() }
@@ -412,14 +460,46 @@ struct ReportView: View {
                     Button("Done") { dismiss() }.disabled(busy)
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if totalSelected > 0 {
+                    VStack(spacing: 8) {
+                        HStack {
+                            let sizeNote = selectedFiles.isEmpty ? "" : " · " + ByteCountFormatter.string(fromByteCount: selectedBytes, countStyle: .file)
+                            Text("\(totalSelected) selected\(sizeNote)")
+                                .font(.footnote.weight(.medium))
+                            Spacer()
+                            Button("Clear") {
+                                selectedFiles.removeAll()
+                                selectedFolders.removeAll()
+                            }
+                            .font(.footnote)
+                            .disabled(busy)
+                        }
+                        Button(role: .destructive) {
+                            confirmingDelete = true
+                        } label: {
+                            Label("Delete \(totalSelected) selected…", systemImage: "trash")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                        .disabled(busy)
+                        .accessibilityIdentifier("report-delete-selected")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                }
+            }
         }
-        .confirmationDialog(pendingDelete?.title ?? "Delete?",
-                            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible, presenting: pendingDelete) { choice in
-            Button("Delete", role: .destructive) { performDelete(choice) }
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-        } message: { choice in
-            Text(choice.message)
+        .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete \(totalSelected) \(totalSelected == 1 ? "item" : "items")", role: .destructive) {
+                performBatchDelete()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(deleteMessage)
         }
         .alert("Storage review", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
@@ -434,20 +514,28 @@ struct ReportView: View {
         }
     }
 
-    @MainActor private func openPreview(_ relativePath: String) {
+    private func toggleFile(_ path: String) {
+        if !selectedFiles.insert(path).inserted { selectedFiles.remove(path) }
+    }
+
+    private func toggleFolder(_ path: String) {
+        if !selectedFolders.insert(path).inserted { selectedFolders.remove(path) }
+    }
+
+    @MainActor private func openPreview(_ displayPath: String) {
         do {
-            let url = try ScanReport.resolve(relativePath, in: session.root)
-            if ArchiveTools.isBrowsable(url.lastPathComponent) {
-                error = "Close Storage review to browse inside “\(url.lastPathComponent)”."
+            let resolved = try report.resolve(displayPath, in: session.roots)
+            if ArchiveTools.isBrowsable(resolved.target.lastPathComponent) {
+                error = "Close Storage review to browse inside “\(resolved.target.lastPathComponent)”."
                 return
             }
-            let parent = url.deletingLastPathComponent()
-            let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let entry = Entry(id: url.lastPathComponent, name: url.lastPathComponent, isFolder: false,
+            let parent = resolved.target.deletingLastPathComponent()
+            let info = try? resolved.target.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let entry = Entry(id: resolved.target.lastPathComponent, name: resolved.target.lastPathComponent, isFolder: false,
                               bytes: info?.fileSize.map { Int64($0) }, date: info?.contentModificationDate)
             let outcome = ViewerOutcome()
             viewerOutcome = outcome
-            viewing = ViewerRequest(items: [entry], start: 0, source: .folder(session.grant, parent), outcome: outcome)
+            viewing = ViewerRequest(items: [entry], start: 0, source: .folder(resolved.grant, parent), outcome: outcome)
         } catch {
             self.error = error.localizedDescription
         }
@@ -456,14 +544,14 @@ struct ReportView: View {
     @MainActor private func refreshReport() {
         guard !busy else { return }
         busy = true
-        let grant = session.grant
-        let root = session.root
+        let roots = session.roots
         Task {
             defer { busy = false }
             do {
-                report = try await Task.detached {
-                    try withExtendedLifetime(grant) { try Files.read(root) { try ScanReport.scan($0) } }
+                let updated = try await Task.detached {
+                    try ScanReport.scan(roots)
                 }.value
+                applyUpdatedReport(updated)
                 await onChanged()
             } catch {
                 self.error = error.localizedDescription
@@ -471,36 +559,37 @@ struct ReportView: View {
         }
     }
 
-    @MainActor private func performDelete(_ choice: PendingDelete) {
-        guard !busy else { return }
+    @MainActor private func performBatchDelete() {
+        guard !busy, totalSelected > 0 else { return }
         busy = true
-        pendingDelete = nil
-        let grant = session.grant
-        let root = session.root
+        let filesToDelete = selectedFiles
+        let foldersToDelete = selectedFolders
+        let roots = session.roots
+        let currentReport = report
         Task {
             defer { busy = false }
             do {
-                let updated = try await Task.detached {
-                    try withExtendedLifetime(grant) {
-                        switch choice {
-                        case let .file(path, _):
-                            try ScanReport.deleteFile(path, in: root)
-                        case let .emptyFolder(path):
-                            try ScanReport.deleteEmptyFolder(path, in: root)
-                        case let .allEmptyFolders(paths):
-                            // Deeper empty folders go first so newly emptied parents are picked up on the rescan.
-                            for path in paths.sorted(by: { $0.count > $1.count }) {
-                                try ScanReport.deleteEmptyFolder(path, in: root)
-                            }
-                        }
-                        return try Files.read(root) { try ScanReport.scan($0) }
-                    }
+                let (outcome, updated) = try await Task.detached {
+                    let result = currentReport.deleteSelection(files: filesToDelete, emptyFolders: foldersToDelete, in: roots)
+                    let rescanned = try ScanReport.scan(roots)
+                    return (result, rescanned)
                 }.value
-                report = updated
+                applyUpdatedReport(updated)
+                if !outcome.failures.isEmpty {
+                    let shown = outcome.failures.prefix(3).joined(separator: "\n")
+                    let more = outcome.failures.count > 3 ? "\n…and \(outcome.failures.count - 3) more." : ""
+                    self.error = shown + more
+                }
                 await onChanged()
             } catch {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    @MainActor private func applyUpdatedReport(_ updated: ScanReport) {
+        report = updated
+        selectedFiles.formIntersection(updated.fileSizes.keys)
+        selectedFolders.formIntersection(updated.emptyFolders)
     }
 }

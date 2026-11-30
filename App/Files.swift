@@ -265,6 +265,18 @@ enum Files {
     }
 }
 
+struct ScanRoot {
+    let label: String
+    let grant: FolderGrant
+    let url: URL
+
+    init(label: String = "", grant: FolderGrant? = nil, url: URL) {
+        self.label = label
+        self.grant = grant ?? FolderGrant(url)
+        self.url = url
+    }
+}
+
 struct ScanReport {
     struct RankedFile: Equatable, Identifiable {
         let path: String
@@ -273,39 +285,105 @@ struct ScanReport {
         var id: String { path }
     }
 
+    struct ItemLocation: Equatable {
+        let rootIndex: Int
+        let relativePath: String
+    }
+
+    struct BatchDeleteOutcome: Equatable {
+        var deletedFiles = 0
+        var deletedFolders = 0
+        var failures: [String] = []
+    }
+
     static let largestLimit = 25
     var groups: [[String]] = []
     var groupSizes: [Int64] = []
     var largestFiles: [RankedFile] = []
     var emptyFolders: [String] = []
+    var fileSizes: [String: Int64] = [:]
+    var locations: [String: ItemLocation] = [:]
     var skipped = 0
+    var notDownloaded = 0
     var reclaimable: Int64 = 0
 
     static func scan(_ root: URL) throws -> ScanReport {
+        try scan([ScanRoot(url: root)])
+    }
+
+    static func scan(_ roots: [ScanRoot]) throws -> ScanReport {
         var report = ScanReport()
-        var sizes: [Int64: [URL]] = [:]
+        var sizes: [Int64: [(display: String, url: URL)]] = [:]
         var allFiles: [RankedFile] = []
-        let baseRoot = root.standardizedFileURL
-        let baseCount = baseRoot.pathComponents.count
-        func relative(_ url: URL) -> String { url.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/") }
-        func collect(_ directory: URL) throws {
-            let contents = try Files.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Directory.keys))
-            if contents.isEmpty && directory.standardizedFileURL != baseRoot { report.emptyFolders.append(relative(directory)) }
-            for url in contents {
-                if url.lastPathComponent.hasPrefix(".NX-") { continue }
-                do {
-                    let info = try url.resourceValues(forKeys: Directory.keys)
-                    if info.isSymbolicLink == true { continue }
-                    if info.isDirectory == true { try collect(url) }
-                    else if info.isRegularFile == true, let size = info.fileSize, size > 0 {
-                        let byteCount = Int64(size)
-                        sizes[byteCount, default: []].append(url)
-                        allFiles.append(RankedFile(path: relative(url), bytes: byteCount, date: info.contentModificationDate))
-                    }
-                } catch { report.skipped += 1 }
+        var visitedFiles = Set<String>()
+        var visitedDirs = Set<String>()
+
+        func makeDisplayPath(label: String, relative: String, rootIndex: Int) -> String {
+            let base = label.isEmpty ? relative : (relative.isEmpty ? label : label + "/" + relative)
+            if report.locations[base] == nil {
+                report.locations[base] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
+                return base
+            }
+            var n = 2
+            while true {
+                let disambiguated = label.isEmpty ? "\(relative) (\(n))" : "\(label) (\(n))/\(relative)"
+                if report.locations[disambiguated] == nil {
+                    report.locations[disambiguated] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
+                    return disambiguated
+                }
+                n += 1
             }
         }
-        try collect(baseRoot)
+
+        for (rootIndex, scanRoot) in roots.enumerated() {
+            try withExtendedLifetime(scanRoot.grant) {
+                try Files.read(scanRoot.url) { coordinatedRoot in
+                    let baseRoot = coordinatedRoot.standardizedFileURL
+                    let baseCount = baseRoot.pathComponents.count
+                    func relative(_ url: URL) -> String {
+                        url.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/")
+                    }
+                    func collect(_ directory: URL) throws {
+                        let canonicalDir = directory.standardizedFileURL.resolvingSymlinksInPath().path
+                        guard visitedDirs.insert(canonicalDir).inserted else { return }
+                        let contents = try Files.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Directory.keys))
+                        if contents.isEmpty && directory.standardizedFileURL != baseRoot {
+                            let rel = relative(directory)
+                            let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
+                            report.emptyFolders.append(display)
+                        }
+                        for url in contents {
+                            let rawName = url.lastPathComponent
+                            if rawName.hasPrefix(".NX-") || Files.samePath(url, Incoming.inbox) { continue }
+                            if Directory.cloudStubName(rawName) != nil {
+                                report.notDownloaded += 1
+                                continue
+                            }
+                            do {
+                                let info = try url.resourceValues(forKeys: Directory.keys)
+                                if info.isSymbolicLink == true { continue }
+                                if info.isDirectory == true {
+                                    try collect(url)
+                                } else if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                                    report.notDownloaded += 1
+                                } else if info.isRegularFile == true, let size = info.fileSize, size > 0 {
+                                    let canonicalFile = url.standardizedFileURL.resolvingSymlinksInPath().path
+                                    guard visitedFiles.insert(canonicalFile).inserted else { continue }
+                                    let byteCount = Int64(size)
+                                    let rel = relative(url)
+                                    let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
+                                    report.fileSizes[display] = byteCount
+                                    sizes[byteCount, default: []].append((display, url))
+                                    allFiles.append(RankedFile(path: display, bytes: byteCount, date: info.contentModificationDate))
+                                }
+                            } catch { report.skipped += 1 }
+                        }
+                    }
+                    try collect(baseRoot)
+                }
+            }
+        }
+
         report.largestFiles = Array(allFiles.sorted {
             if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
             return $0.path.localizedStandardCompare($1.path) == .orderedAscending
@@ -314,8 +392,8 @@ struct ScanReport {
         var pairedGroups: [([String], Int64)] = []
         for (size, candidates) in sizes where candidates.count > 1 {
             var hashes: [Data: [String]] = [:]
-            for url in candidates {
-                do { hashes[Data(try Files.digest(url)), default: []].append(relative(url)) }
+            for candidate in candidates {
+                do { hashes[Data(try Files.digest(candidate.url)), default: []].append(candidate.display) }
                 catch { report.skipped += 1 }
             }
             for matches in hashes.values where matches.count > 1 {
@@ -328,6 +406,104 @@ struct ScanReport {
         report.groupSizes = pairedGroups.map(\.1)
         report.emptyFolders.sort()
         return report
+    }
+
+    static func looksLikeDuplicateCopyName(_ path: String) -> Bool {
+        let file = (path as NSString).lastPathComponent
+        let ext = (file as NSString).pathExtension
+        let stem = (ext.isEmpty ? file : String(file.dropLast(ext.count + 1))).trimmingCharacters(in: .whitespaces)
+        let lower = stem.lowercased()
+        if lower.hasPrefix("copy of ") || lower.hasSuffix(" copy") || lower.hasSuffix("-copy") || lower.hasSuffix("_copy") {
+            return true
+        }
+        if lower.range(of: #"(?:\scopy|\s-\scopy)\s*\d*$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if stem.range(of: #"\s*\(\d+\)$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if stem.range(of: #"\s(?:[2-9]\d*|1\d+)$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func preferredKeep(in group: [String]) -> String? {
+        group.min { a, b in
+            let copyA = looksLikeDuplicateCopyName(a), copyB = looksLikeDuplicateCopyName(b)
+            if copyA != copyB { return !copyA }
+            let depthA = a.split(separator: "/").count, depthB = b.split(separator: "/").count
+            if depthA != depthB { return depthA < depthB }
+            let nameA = (a as NSString).lastPathComponent.count, nameB = (b as NSString).lastPathComponent.count
+            if nameA != nameB { return nameA < nameB }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+    }
+
+    // Selects all extra copies in each duplicate group while leaving one preferred copy unselected.
+    func recommendedExtraCopies() -> Set<String> {
+        var extra = Set<String>()
+        for group in groups where group.count > 1 {
+            guard let keep = Self.preferredKeep(in: group) else { continue }
+            for path in group where path != keep { extra.insert(path) }
+        }
+        return extra
+    }
+
+    func selectedBytes(for selectedFiles: Set<String>) -> Int64 {
+        selectedFiles.reduce(0) { $0 + (fileSizes[$1] ?? 0) }
+    }
+
+    func fullySelectedGroupCount(for selectedFiles: Set<String>) -> Int {
+        groups.filter { !$0.isEmpty && $0.allSatisfy { selectedFiles.contains($0) } }.count
+    }
+
+    func resolve(_ displayPath: String, in roots: [ScanRoot]) throws -> (grant: FolderGrant, root: URL, target: URL) {
+        if let loc = locations[displayPath], roots.indices.contains(loc.rootIndex) {
+            let scanRoot = roots[loc.rootIndex]
+            let target = try Self.resolve(loc.relativePath, in: scanRoot.url)
+            return (scanRoot.grant, scanRoot.url, target)
+        }
+        if roots.count == 1, roots[0].label.isEmpty {
+            let target = try Self.resolve(displayPath, in: roots[0].url)
+            return (roots[0].grant, roots[0].url, target)
+        }
+        throw ExplorerError("“\(displayPath)” is no longer in the scan results.")
+    }
+
+    func deleteSelection(files: Set<String>, emptyFolders: Set<String>, in roots: [ScanRoot]) -> BatchDeleteOutcome {
+        var outcome = BatchDeleteOutcome()
+        let grants = roots.map(\.grant)
+        withExtendedLifetime(grants) {
+            for path in files.sorted() {
+                do {
+                    let resolved = try resolve(path, in: roots)
+                    let info = try resolved.target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard info.isSymbolicLink != true, info.isRegularFile == true else {
+                        throw ExplorerError("Only regular files can be deleted here.")
+                    }
+                    try Files.remove(resolved.target)
+                    outcome.deletedFiles += 1
+                } catch {
+                    outcome.failures.append("\(path): \(error.localizedDescription)")
+                }
+            }
+            // Deeper empty folders go first so newly emptied parent folders also succeed when selected.
+            let orderedFolders = emptyFolders.sorted {
+                let da = $0.split(separator: "/").count, db = $1.split(separator: "/").count
+                return da != db ? da > db : $0 > $1
+            }
+            for folder in orderedFolders {
+                do {
+                    let resolved = try resolve(folder, in: roots)
+                    try Self.removeEmptyDirectory(resolved.target)
+                    outcome.deletedFolders += 1
+                } catch {
+                    outcome.failures.append("\(folder): \(error.localizedDescription)")
+                }
+            }
+        }
+        return outcome
     }
 
     static func resolve(_ relativePath: String, in root: URL) throws -> URL {
@@ -356,6 +532,10 @@ struct ScanReport {
 
     static func deleteEmptyFolder(_ relativePath: String, in root: URL) throws {
         let target = try resolve(relativePath, in: root)
+        try removeEmptyDirectory(target)
+    }
+
+    private static func removeEmptyDirectory(_ target: URL) throws {
         try Files.write(target.deletingLastPathComponent()) { _ in
             let info = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard info.isSymbolicLink != true, info.isDirectory == true else {

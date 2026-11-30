@@ -576,7 +576,7 @@ struct ExplorerView: View {
         } message: { Text(notice ?? "") }
         .sheet(item: $reportSession) { session in
             ReportView(session: session, otherPane: reportOtherPane ?? second) {
-                await reloadPanes(showing: [.folder(session.grant, session.root)])
+                await reloadScannedPanes(for: session.roots)
             }
         }
         .sheet(item: $editingFile) { TextEditorSheet(request: $0) }
@@ -682,6 +682,20 @@ struct ExplorerView: View {
         let keys = locations.reduce(into: Set<String>()) { $0.formUnion($1.spotKeys) }
         for pane in [first, second] + tabs.entries.map(\.pane) where !keys.isDisjoint(with: pane.location.spotKeys) { await pane.reload() }
     }
+    private func reloadScannedPanes(for roots: [ScanRoot]) async {
+        for pane in [first, second] + tabs.entries.map(\.pane) {
+            switch pane.location.base {
+            case .place:
+                await pane.reload()
+            case let .folder(_, url):
+                if roots.contains(where: { Files.samePath(url, $0.url) || Files.isInside(url, $0.url) || Files.isInside($0.url, url) }) {
+                    await pane.reload()
+                }
+            default:
+                break
+            }
+        }
+    }
     private func summary(_ report: TransferCenter.Report, move: Bool, to destination: Location) -> String {
         var parts = ["\(move ? "Moved" : "Copied") \(report.done) to \(destination.title)"]
         if report.skipped > 0 { parts.append("skipped \(report.skipped)") }
@@ -746,7 +760,7 @@ struct ExplorerView: View {
     }
     private func openTextEditor(_ row: Entry, at location: Location) {
         Task {
-            guard let spot = await container(of: row, in: location) else { return }
+            guard let spot = container(of: row, in: location) else { return }
             let (folder, keep) = spot
             let url = folder.appendingPathComponent(row.name)
             editingFile = TextEditorRequest(url: url, keep: keep) {
@@ -754,27 +768,43 @@ struct ExplorerView: View {
             }
         }
     }
-    private func scan(_ pane: Pane, other: Pane) {
-        guard case let .folder(grant, url) = pane.location, !working else { return }
+    @MainActor private func scan(_ pane: Pane, other: Pane) {
+        guard !working else { return }
+        let roots: [ScanRoot]
+        var missingTopLevel: String?
+        switch pane.location {
+        case let .folder(grant, url):
+            roots = [ScanRoot(label: "", grant: grant, url: url)]
+        case let .place(place):
+            roots = Places.shared.scanRoots(for: place)
+            if !Places.shared.hasRoot(place) { missingTopLevel = place.title }
+            guard !roots.isEmpty else {
+                notice = "Open the top of \(place.title) or add app folders before checking for duplicates."
+                return
+            }
+        default:
+            return
+        }
+        let title = pane.location.title
         working = true
-        transferStatus = "Checking \(pane.location.title)…"
+        transferStatus = "Checking \(title)…"
         Task {
             defer { working = false; transferStatus = nil }
             do {
                 let scanned = try await Task.detached {
-                    try withExtendedLifetime(grant) { try Files.read(url) { try ScanReport.scan($0) } }
+                    try ScanReport.scan(roots)
                 }.value
                 reportOtherPane = other
-                reportSession = ReportSession(grant: grant, root: url, initial: scanned)
+                reportSession = ReportSession(title: title, roots: roots, missingTopLevelTitle: missingTopLevel, initial: scanned)
             } catch { notice = error.localizedDescription }
         }
     }
     // The folder that holds a row's file, for actions that write next to it.
-    private func container(of row: Entry, in location: Location) async -> (URL, AnyObject)? {
+    @MainActor private func container(of row: Entry, in location: Location) -> (URL, AnyObject)? {
         switch location {
         case let .folder(grant, url): return (url, grant)
         case let .place(place):
-            guard row.placeRole == .rootItem, let root = await Places.shared.root(place) else { return nil }
+            guard row.placeRole == .rootItem, let root = Places.shared.root(place) else { return nil }
             return (root.url, root)
         default: return nil
         }
@@ -786,13 +816,13 @@ struct ExplorerView: View {
         transferStatus = (extract ? "Extracting " : "Compressing ") + "\(row.name)…"
         Task {
             defer { working = false; transferStatus = nil }
-            guard let spot = await container(of: row, in: location) else { return }
+            guard let spot = container(of: row, in: location) else { return }
             let (folder, keep) = spot
             do {
                 try await Task.detached {
                     try withExtendedLifetime(keep) {
                         let item = folder.appendingPathComponent(row.name)
-                        if extract { try ArchiveTools.extract(item, password: password) } else { try Files.zip(item) }
+                        if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item) }
                     }
                 }.value
                 await reloadPanes(showing: [location])
@@ -806,7 +836,7 @@ struct ExplorerView: View {
         transferStatus = "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…"
         Task {
             defer { working = false; transferStatus = nil }
-            guard let spot = await container(of: row, in: location),
+            guard let spot = container(of: row, in: location),
                   rows.allSatisfy({ $0.placeRole == nil || $0.placeRole == .rootItem }) else {
                 notice = "Only items stored in this folder can be put in a ZIP here."
                 return
@@ -815,7 +845,7 @@ struct ExplorerView: View {
             do {
                 try await Task.detached {
                     try withExtendedLifetime(keep) {
-                        try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder)
+                        _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder)
                     }
                 }.value
                 pane.setSelecting(false)
@@ -1093,7 +1123,9 @@ struct PaneView: View {
                     Button("Delete selected…", systemImage: "trash", role: .destructive) {
                         deleteTargets = pane.deleteTargets(forContextRow: nil)
                     }.disabled(pane.marked.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
-                    if local { Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() } }
+                    if local || currentPlace != nil {
+                        Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
+                    }
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
             }.padding(10)
             Divider()

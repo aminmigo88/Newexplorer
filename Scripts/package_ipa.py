@@ -10,7 +10,7 @@ import hashlib
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
 assert info["CFBundleShortVersionString"] == "0.15.0"
-assert info["CFBundleVersion"] == "21"
+assert info["CFBundleVersion"] == "22"
 # The bundle ID set for this build: the BUNDLE_ID secret, or the placeholder when it isn't set.
 assert info["CFBundleIdentifier"] == (os.environ.get("BUNDLE_ID") or "com.example.newexplorer"), "The app doesn't have the bundle ID set for this build"
 assert info["UIFileSharingEnabled"] and info["LSSupportsOpeningDocumentsInPlace"]

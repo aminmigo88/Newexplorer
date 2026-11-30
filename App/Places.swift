@@ -76,6 +76,12 @@ final class Places: ObservableObject {
         save()
     }
 
+    func clearForTesting(_ place: Place) {
+        roots[place] = nil
+        folders[place] = nil
+        save()
+    }
+
     func entries(for place: Place) async throws -> [Entry] {
         var rows: [Entry] = []
         if let grant = root(place) {
@@ -123,6 +129,33 @@ final class Places: ObservableObject {
         default:
             return nil
         }
+    }
+
+    // All accessible folders belonging to On My iPhone or iCloud Drive for duplicate and storage scanning.
+    func scanRoots(for place: Place) -> [ScanRoot] {
+        var result: [ScanRoot] = []
+        var usedLabels = Set<String>()
+        func uniqueLabel(_ raw: String) -> String {
+            let base = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = base.isEmpty ? "Folder" : base
+            if usedLabels.insert(fallback.lowercased()).inserted { return fallback }
+            var number = 2
+            while !usedLabels.insert("\(fallback) (\(number))".lowercased()).inserted { number += 1 }
+            return "\(fallback) (\(number))"
+        }
+        if let top = root(place) {
+            result.append(ScanRoot(label: "", grant: top, url: top.url))
+        }
+        for saved in folders[place] ?? [] {
+            guard let grant = saved.grant else { continue }
+            result.append(ScanRoot(label: uniqueLabel(saved.name), grant: grant, url: grant.url))
+        }
+        if place == .onMyIPhone {
+            let docs = Location.documents
+            let grant = FolderGrant(docs, place: place, isPlaceRoot: false)
+            result.append(ScanRoot(label: uniqueLabel(Self.appName), grant: grant, url: docs))
+        }
+        return result
     }
 
     static var appName: String {
