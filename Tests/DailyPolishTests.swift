@@ -465,4 +465,14 @@ final class DailyPolishTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("part.stl")), alpha)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("drawing.dxf")), beta)
     }
+
+    func testAppVersionEndsWithBuildNumber() {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        XCTAssertNotNil(shortVersion)
+        XCTAssertNotNil(build)
+        let parts = (shortVersion ?? "").split(separator: ".").map(String.init)
+        XCTAssertEqual(parts.count, 3, "Expected <major>.<minor>.<build>, got \(shortVersion ?? "nil")")
+        XCTAssertEqual(parts.last, build, "Expected CFBundleShortVersionString (\(shortVersion ?? "nil")) to end with CFBundleVersion (\(build ?? "nil"))")
+    }
 }

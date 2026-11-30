@@ -115,7 +115,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.15.0'
         with:
-          name: Newexplorer-v0.15.0-unsigned
+          name: Newexplorer-v0.15.22-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
