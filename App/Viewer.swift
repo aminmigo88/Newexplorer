@@ -57,7 +57,7 @@ final class ViewerModel: ObservableObject {
 
     func page(_ index: Int) -> PageController {
         let entry = items[index]
-        return PageController(index: index, cancelWhenHidden: CADReader.handles(entry.name)) { [weak self] in
+        return PageController(index: index, cancelWhenHidden: CADReader.handles(entry.name) || SCADDocument.handles(entry.name)) { [weak self] in
             guard let self else { return .failure("") }
             do { return try await self.content(for: entry) }
             catch { return .failure(error.localizedDescription) }
@@ -72,7 +72,40 @@ final class ViewerModel: ObservableObject {
             let drawing = try await Task.detached(priority: .userInitiated) { try DXFDrawing.load(url) }.value
             return .drawing(drawing, sourceFolder(for: entry))
         }
-        // STL, OBJ and 3MF models open in the 3D view.
+        // OpenSCAD (.scad) files open in the 3D + Code + Customizer + STEP/STL export view.
+        if SCADDocument.handles(url.lastPathComponent) {
+            let folder = sourceFolder(for: entry)
+            let target = editableTarget(for: entry)
+            let doc = try await Task.detached(priority: .userInitiated) { try PlainTextFile.load(url) }.value
+            let parameters = SCADDocument.parseParameters(in: doc.text)
+            let cancellation = try CADCancellation()
+            var rendered: SCADRenderOutput?
+            var renderError: String?
+            do {
+                rendered = try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
+                    return try await Task.detached(priority: .userInitiated) {
+                        try SCADDocument.evaluate(source: doc.text, folder: folder, cancellation: cancellation)
+                    }.value
+                } onCancel: { cancellation.cancel() }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                renderError = error.localizedDescription
+            }
+            let payload = SCADPagePayload(
+                fileURL: url,
+                sourceFolder: folder,
+                editableTarget: target,
+                document: doc,
+                parameters: parameters,
+                initialOutput: rendered,
+                initialError: renderError,
+                onRecordModified: { [weak self] in self?.outcome.modified = true }
+            )
+            return .scad(payload)
+        }
+        // STL, OBJ, 3MF, STEP and IGES models open in the 3D view.
         if Model3DFile.handles(url.lastPathComponent) {
             let cancellation = CADReader.handles(url.lastPathComponent) ? try CADCancellation() : nil
             let model = try await withTaskCancellationHandler {
@@ -399,6 +432,7 @@ enum PageContent {
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
+    case scad(SCADPagePayload)
     case model(Model3DContent, URL?)
     case failure(String)
 }
@@ -472,6 +506,8 @@ final class PageController: UIViewController {
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):
             embed(DXFViewController(drawing: drawing, folder: folder))
+        case let .scad(payload):
+            embed(SCADViewController(payload: payload))
         case let .model(model, folder):
             embed(Model3DViewController(content: model, folder: folder))
         case let .video(item):

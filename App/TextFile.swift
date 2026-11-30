@@ -58,14 +58,14 @@ enum PlainTextFile {
     ]
 
     private static let editableRenderedExtensions: Set<String> = [
-        "html", "htm", "svg"
+        "html", "htm", "svg", "scad"
     ]
 
     private static let textExtensions: Set<String> = [
         "txt", "text", "md", "markdown", "rst", "log",
         "cfg", "conf", "config", "ini", "toml", "yaml", "yml", "env", "properties",
         "json", "jsonl", "ndjson", "geojson", "xml", "plist", "csv", "tsv",
-        "gcode", "gco", "g", "nc", "cnc", "tap", "mpf", "scad",
+        "gcode", "gco", "g", "nc", "cnc", "tap", "mpf",
         "sql", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
         "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "swift",
         "c", "h", "cpp", "hpp", "cc", "cxx", "m", "mm",
@@ -79,7 +79,7 @@ enum PlainTextFile {
     ]
 
     static func handles(_ name: String) -> Bool {
-        if DXFDrawing.handles(name) || Model3DFile.handles(name) || ArchiveTools.isBrowsable(name) { return false }
+        if DXFDrawing.handles(name) || Model3DFile.handles(name) || SCADDocument.handles(name) || ArchiveTools.isBrowsable(name) { return false }
         let lower = name.lowercased()
         if exactNames.contains(lower) { return true }
         let ext = (lower as NSString).pathExtension

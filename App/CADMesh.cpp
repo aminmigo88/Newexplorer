@@ -1,11 +1,12 @@
 // STEP and IGES files for the 3D view: read with Open CASCADE Technology and turned into triangles and lines.
 
-#include "CADMesh.h"
+#include "CADInternal.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GCPnts_TangentialDeflection.hxx>
@@ -18,87 +19,51 @@
 #include <Poly_Triangle.hxx>
 #include <Poly_Triangulation.hxx>
 #include <STEPCAFControl_Reader.hxx>
-#include <TDocStd_Document.hxx>
-#include <TDataStd_Name.hxx>
-#include <XCAFDoc_DocumentTool.hxx>
-#include <XCAFDoc_ShapeTool.hxx>
-#include <XCAFPrs.hxx>
-#include <TopoDS_Iterator.hxx>
-#include <BRep_Builder.hxx>
-#include <map>
-#include <string>
-#include <memory>
 #include <Standard_Failure.hxx>
 #include <Standard_OutOfMemory.hxx>
+#include <TDataStd_Name.hxx>
+#include <TDocStd_Document.hxx>
 #include <TopAbs_Orientation.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
-#include <TopoDS_Shape.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 
-#include <Message_ProgressIndicator.hxx>
-#include <atomic>
-#include <chrono>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <mutex>
+#include <map>
 #include <new>
-#include <vector>
-
-struct CADCancel { std::atomic<bool> stopped{false}; };
 
 extern "C" CADCancel *CADCancelCreate() { return new (std::nothrow) CADCancel; }
 extern "C" void CADCancelRequest(CADCancel *token) { if (token) token->stopped.store(true); }
 extern "C" void CADCancelFree(CADCancel *token) { delete token; }
 
-namespace {
-struct Cancelled {};
-class ReadProgress : public Message_ProgressIndicator {
-public:
-    explicit ReadProgress(const CADCancel *token) : token_(token) {}
-    Standard_Boolean UserBreak() override { return token_ && token_->stopped.load(); }
-    void check() { if (UserBreak()) throw Cancelled(); }
-private:
-    const CADCancel *token_;
-    void Show(const Message_ProgressScope&, Standard_Boolean) override {}
-};
-
-enum Status { Read = 0, Unreadable = 1, Empty = 2, TooBig = 3, NoMemory = 4 };
-
-// Line segments from edges that aren't part of a surface; more than this isn't worth drawing on a phone.
-const long maxSegments = 2000000;
-
-// One file at a time: the readers share their settings.
-std::timed_mutex &gate() {
+// One file at a time: the readers and writers share OCCT's static settings.
+std::timed_mutex &CADGate() {
     static std::timed_mutex shared;
     return shared;
 }
 
 // The readers print progress and warnings, which an app has nowhere to show.
-void quiet() {
+void CADQuiet() {
     static bool done = false;
     if (done) return;
     done = true;
     Message::DefaultMessenger()->RemovePrinters(STANDARD_TYPE(Message_PrinterOStream));
 }
 
-// The file's shapes. readable is false when the file can't be read at all; a file read with nothing in it
-// gives a null shape.
-struct Part {
-    int parent;
-    std::string name;
-    TopoDS_Shape leaf;
-    int color;
-};
-struct Assembly {
-    std::vector<Part> parts;
-    std::vector<CADSpan> spans;
-};
+namespace {
+
+// Line segments from edges that aren't part of a surface; more than this isn't worth drawing on a phone.
+const long maxSegments = 2000000;
 
 std::string labelName(const TDF_Label &label) {
     Handle(TDataStd_Name) name;
@@ -113,15 +78,15 @@ std::string labelName(const TDF_Label &label) {
 int surfaceColor(const TopoDS_Shape &shape, const XCAFPrs_IndexedDataMapOfShapeStyle &styles, int fallback) {
     int index = styles.FindIndex(shape);
     if (!index || !styles.FindFromIndex(index).IsSetColorSurf()) return fallback;
-    double r,g,b;
-    styles.FindFromIndex(index).GetColorSurf().Values(r,g,b,Quantity_TOC_sRGB);
+    double r, g, b;
+    styles.FindFromIndex(index).GetColorSurf().Values(r, g, b, Quantity_TOC_sRGB);
     auto byte = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
-    return (byte(r)<<16) | (byte(g)<<8) | byte(b);
+    return (byte(r) << 16) | (byte(g) << 8) | byte(b);
 }
 
 void visit(const TDF_Label &occurrence, const TopLoc_Location &parentLocation, int parent,
-           int depth, Assembly &assembly, const XCAFPrs_IndexedDataMapOfShapeStyle &styles,
-           ReadProgress &progress) {
+           int depth, CADAssembly &assembly, const XCAFPrs_IndexedDataMapOfShapeStyle &styles,
+           CADReadProgress &progress) {
     progress.check();
     if (depth > 128 || assembly.parts.size() >= 100000) throw Standard_Failure("Assembly limit");
     TDF_Label definition = occurrence;
@@ -141,20 +106,20 @@ void visit(const TDF_Label &occurrence, const TopLoc_Location &parentLocation, i
         if (!product.empty()) name = product;
     }
     int id = static_cast<int>(assembly.parts.size());
-    if (name.empty()) name = "Component " + std::to_string(id+1);
+    if (name.empty()) name = "Component " + std::to_string(id + 1);
     int color = surfaceColor(shape, styles, parent < 0 ? -1 : assembly.parts[parent].color);
     assembly.parts.push_back({parent, name, {}, color});
     TDF_LabelSequence children;
     if (XCAFDoc_ShapeTool::GetComponents(definition, children) && children.Length()) {
-        for (int i=1; i<=children.Length(); ++i)
-            visit(children.Value(i), location, id, depth+1, assembly, styles, progress);
+        for (int i = 1; i <= children.Length(); ++i)
+            visit(children.Value(i), location, id, depth + 1, assembly, styles, progress);
     } else {
         assembly.parts[id].leaf = shape;
     }
 }
 
-TopoDS_Shape load(const char *path, int format, bool &readable, ReadProgress &progress,
-                  Assembly &assembly, XCAFPrs_IndexedDataMapOfShapeStyle &styles) {
+TopoDS_Shape load(const char *path, int format, bool &readable, CADReadProgress &progress,
+                  CADAssembly &assembly, XCAFPrs_IndexedDataMapOfShapeStyle &styles) {
     if (format == 1) {
         IGESControl_Reader reader;
         Interface_Static::SetIVal("read.iges.onlyvisible", 1);
@@ -177,7 +142,7 @@ TopoDS_Shape load(const char *path, int format, bool &readable, ReadProgress &pr
     BRep_Builder builder;
     TopoDS_Compound compound;
     builder.MakeCompound(compound);
-    for (int i=1; i<=roots.Length(); ++i) {
+    for (int i = 1; i <= roots.Length(); ++i) {
         progress.check();
         const auto &root = roots.Value(i);
         XCAFPrs::CollectStyleSettings(root, {}, styles);
@@ -188,10 +153,10 @@ TopoDS_Shape load(const char *path, int format, bool &readable, ReadProgress &pr
 }
 
 // Collect faces by inherited surface color, preserving occurrence locations.
-void coloredFaces(const TopoDS_Shape &shape, int inherited, const XCAFPrs_IndexedDataMapOfShapeStyle &styles,
-                  std::map<int, TopoDS_Compound> &groups, ReadProgress &progress) {
+void coloredFaces(const TopoDS_Shape &shape, int inherited, const XCAFPrs_IndexedDataMapOfShapeStyle *styles,
+                  std::map<int, TopoDS_Compound> &groups, CADReadProgress &progress) {
     progress.check();
-    int color = surfaceColor(shape, styles, inherited);
+    int color = styles ? surfaceColor(shape, *styles, inherited) : inherited;
     if (shape.ShapeType() == TopAbs_FACE) {
         BRep_Builder builder;
         auto &group = groups[color];
@@ -213,7 +178,7 @@ double diagonal(const TopoDS_Shape &shape) {
     return std::isfinite(size) && size < 1e7 ? size : 1000;
 }
 
-long triangleCount(const TopoDS_Shape &shape, ReadProgress &progress) {
+long triangleCount(const TopoDS_Shape &shape, CADReadProgress &progress) {
     long count = 0;
     for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
         progress.check();
@@ -225,7 +190,7 @@ long triangleCount(const TopoDS_Shape &shape, ReadProgress &progress) {
 }
 
 // Corners of every triangle, placed where each face sits in the model.
-long fillTriangles(const TopoDS_Shape &shape, float *out, long capacity, ReadProgress &progress) {
+long fillTriangles(const TopoDS_Shape &shape, float *out, long capacity, CADReadProgress &progress) {
     long written = 0;
     for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
         progress.check();
@@ -258,7 +223,7 @@ long fillTriangles(const TopoDS_Shape &shape, float *out, long capacity, ReadPro
 }
 
 // Edges that aren't part of a surface (wireframes and loose curves), as short straight segments.
-void freeEdges(const TopoDS_Shape &shape, double deflection, std::vector<float> &out, ReadProgress &progress) {
+void freeEdges(const TopoDS_Shape &shape, double deflection, std::vector<float> &out, CADReadProgress &progress) {
     for (TopExp_Explorer explorer(shape, TopAbs_EDGE, TopAbs_FACE); explorer.More(); explorer.Next()) {
         progress.check();
         const TopoDS_Edge &edge = TopoDS::Edge(explorer.Current());
@@ -268,7 +233,7 @@ void freeEdges(const TopoDS_Shape &shape, double deflection, std::vector<float> 
             GCPnts_TangentialDeflection points(curve, 0.2, deflection);
             for (Standard_Integer i = 1; i < points.NbPoints(); ++i) {
                 if ((i & 1023) == 0) progress.check();
-                if (out.size() / 6 >= maxSegments) return;
+                if (static_cast<long>(out.size() / 6) >= maxSegments) return;
                 const gp_Pnt a = points.Value(i);
                 const gp_Pnt b = points.Value(i + 1);
                 out.insert(out.end(), {static_cast<float>(a.X()), static_cast<float>(a.Y()), static_cast<float>(a.Z()),
@@ -281,18 +246,27 @@ void freeEdges(const TopoDS_Shape &shape, double deflection, std::vector<float> 
     }
 }
 
-int read(const char *path, int format, long maxTriangles, CADMesh *result, ReadProgress &progress) {
+int read(const char *path, int format, long maxTriangles, CADMesh *result, CADReadProgress &progress) {
     progress.check();
-    quiet();
+    CADQuiet();
     bool readable = false;
-    auto assembly = std::make_unique<Assembly>();
+    auto assembly = std::make_unique<CADAssembly>();
     XCAFPrs_IndexedDataMapOfShapeStyle styles;
     TopoDS_Shape shape = load(path, format, readable, progress, *assembly, styles);
     progress.check();
-    if (!readable) return Unreadable;
-    if (shape.IsNull()) return Empty;
+    if (!readable) return CADStatusUnreadable;
+    return CADTriangulateShape(shape, format == 1, maxTriangles, std::move(assembly), &styles, result, progress);
+}
+
+}  // namespace
+
+int CADTriangulateShape(const TopoDS_Shape &shape, bool singleGroupMode, long maxTriangles,
+                        std::unique_ptr<CADAssembly> assembly,
+                        const XCAFPrs_IndexedDataMapOfShapeStyle *styles,
+                        CADMesh *result, CADReadProgress &progress) {
+    if (shape.IsNull()) return CADStatusEmpty;
     const double size = diagonal(shape);
-    if (size <= 0) return Empty;
+    if (size <= 0) return CADStatusEmpty;
 
     // Curved faces become triangles no further than 0.1% of the model's size from the real surface.
     double deflection = size * 0.001;
@@ -313,21 +287,21 @@ int read(const char *path, int format, long maxTriangles, CADMesh *result, ReadP
         deflection *= 6;
         triangulate(0.9);
         count = triangleCount(shape, progress);
-        if (count > maxTriangles) return TooBig;
+        if (count > maxTriangles) return CADStatusTooBig;
     }
 
     if (count > 0) {
         const long capacity = count * 9;
         result->triangles = static_cast<float *>(std::malloc(static_cast<size_t>(capacity) * sizeof(float)));
-        if (!result->triangles) return NoMemory;
-        if (format == 1) result->triangleFloats = fillTriangles(shape, result->triangles, capacity, progress);
+        if (!result->triangles) return CADStatusNoMemory;
+        if (singleGroupMode) result->triangleFloats = fillTriangles(shape, result->triangles, capacity, progress);
     }
 
     std::vector<float> lines;
-    if (format == 1) {
+    if (singleGroupMode) {
         freeEdges(shape, deflection, lines, progress);
     } else {
-        for (int i=0; i<static_cast<int>(assembly->parts.size()); ++i) {
+        for (int i = 0; i < static_cast<int>(assembly->parts.size()); ++i) {
             const auto &part = assembly->parts[i];
             if (part.leaf.IsNull()) continue;
             std::map<int, TopoDS_Compound> groups;
@@ -335,53 +309,51 @@ int read(const char *path, int format, long maxTriangles, CADMesh *result, ReadP
             for (const auto &group : groups) {
                 long start = result->triangleFloats;
                 if (!result->triangles) continue;
-                long used = fillTriangles(group.second, result->triangles + start, count*9-start, progress);
+                long used = fillTriangles(group.second, result->triangles + start, count * 9 - start, progress);
                 if (used) assembly->spans.push_back({i, group.first, 0, start, used});
                 result->triangleFloats += used;
             }
             long start = static_cast<long>(lines.size());
-            if (start/6 < maxSegments) freeEdges(part.leaf, deflection, lines, progress);
-            long used = static_cast<long>(lines.size())-start;
+            if (start / 6 < maxSegments) freeEdges(part.leaf, deflection, lines, progress);
+            long used = static_cast<long>(lines.size()) - start;
             if (used) assembly->spans.push_back({i, part.color, 1, start, used});
         }
         result->assembly = assembly.release();
     }
     if (!lines.empty()) {
         result->lines = static_cast<float *>(std::malloc(lines.size() * sizeof(float)));
-        if (!result->lines) return NoMemory;
+        if (!result->lines) return CADStatusNoMemory;
         std::copy(lines.begin(), lines.end(), result->lines);
         result->lineFloats = static_cast<long>(lines.size());
     }
-    return result->triangleFloats > 0 || result->lineFloats > 0 ? Read : Empty;
+    return result->triangleFloats > 0 || result->lineFloats > 0 ? CADStatusRead : CADStatusEmpty;
 }
-
-}  // namespace
 
 extern "C" CADMesh *CADMeshRead(const char *path, int format, long maxTriangles, const CADCancel *token) {
     CADMesh *result = static_cast<CADMesh *>(std::calloc(1, sizeof(CADMesh)));
     if (!result) return nullptr;
-    int status = Unreadable;
+    int status = CADStatusUnreadable;
     try {
-        Handle(ReadProgress) progress = new ReadProgress(token);
-        std::unique_lock<std::timed_mutex> lock(gate(), std::defer_lock);
+        Handle(CADReadProgress) progress = new CADReadProgress(token);
+        std::unique_lock<std::timed_mutex> lock(CADGate(), std::defer_lock);
         while (!lock.try_lock_for(std::chrono::milliseconds(50))) progress->check();
         status = read(path, format, maxTriangles, result, *progress);
         progress->check();
-    } catch (const Cancelled &) {
-        status = 5;
+    } catch (const CADCancelled &) {
+        status = CADStatusCancelled;
     } catch (const std::bad_alloc &) {
-        status = NoMemory;
+        status = CADStatusNoMemory;
     } catch (const Standard_OutOfMemory &) {
-        status = NoMemory;
+        status = CADStatusNoMemory;
     } catch (const Standard_Failure &) {
-        status = Unreadable;
+        status = CADStatusUnreadable;
     } catch (...) {
-        status = Unreadable;
+        status = CADStatusUnreadable;
     }
-    if (status != Read) {
+    if (status != CADStatusRead) {
         std::free(result->triangles);
         std::free(result->lines);
-        delete static_cast<Assembly *>(result->assembly);
+        delete static_cast<CADAssembly *>(result->assembly);
         *result = CADMesh();
     }
     result->status = status;
@@ -392,11 +364,11 @@ extern "C" void CADMeshFree(CADMesh *mesh) {
     if (!mesh) return;
     std::free(mesh->triangles);
     std::free(mesh->lines);
-    delete static_cast<Assembly *>(mesh->assembly);
+    delete static_cast<CADAssembly *>(mesh->assembly);
     std::free(mesh);
 }
 
-static const Assembly *parts(const CADMesh *mesh) { return static_cast<const Assembly *>(mesh->assembly); }
+static const CADAssembly *parts(const CADMesh *mesh) { return static_cast<const CADAssembly *>(mesh->assembly); }
 int CADPartCount(const CADMesh *mesh) { return parts(mesh) ? static_cast<int>(parts(mesh)->parts.size()) : 0; }
 int CADPartParent(const CADMesh *mesh, int i) { return parts(mesh)->parts[i].parent; }
 const char *CADPartName(const CADMesh *mesh, int i) { return parts(mesh)->parts[i].name.c_str(); }

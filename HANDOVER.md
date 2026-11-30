@@ -8,8 +8,31 @@
 | 0.13.0 | Original STEP colors, assembly hierarchy, individual component selection, hide and isolate components, dimensions and measurement tools. |
 | 0.14.0 | 7z and encrypted archives, transfer queue, favorite locations, additional tabs, SFTP support. |
 | 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
+| 0.16.0 | OpenSCAD (`.scad`) 3D B-Rep viewer, **3D \| Code** switch, Customizer parameter controls, and export to `.step`, `.stp`, and `.stl`. |
 
 ## Current work
+
+### Build 23 (`0.16.23`) — OpenSCAD (`.scad`) 3D viewer, Customizer & STEP/STP/STL export (`dev/v0.16.0`)
+
+- **Approved scope**: Amine requested OpenSCAD (`.scad`) support with **3D rendering**, a **3D | Code** switch, in-place text editing, **Customizer parameter controls**, and **Export to `.stl`, `.step`, and `.stp`**. Implemented on stacked milestone branch `dev/v0.16.0` (based on `dev/v0.15.0` at `5945d06` so draft PR [#21](https://github.com/aminmigo88/Newexplorer/pull/21) stays untouched until merged).
+- **Architecture & changes**:
+  - **Open CASCADE B-Rep CSG & STEP/STP exporter (`App/SCADShape.h`, `App/SCADShape.cpp`, `App/CADInternal.h`, `App/CADMesh.cpp`, `App/Model3D.swift`)**:
+    - Reuses the existing cached `Vendor/occt` 7.9.3 static toolkits (`Scripts/build_occt.sh` unchanged — zero OCCT rebuild required) and shares `CADGate()` + `CADTriangulateShape()` with `CADMeshRead`.
+    - Builds analytical B-Rep solids (`BRepPrimAPI_MakeBox`, `MakeSphere`, `MakeCylinder`, `MakeCone`, `MakePrism`, `MakeRevol`, `GC_MakeCircle`) for smooth CAD surfaces and exact faceted solids when low-poly `$fn` (`3...24`, such as `$fn = 6` hex sockets) is specified.
+    - Supports multi-contour 2D polygons with holes, analytical circular/miter 2D `offset`, `projection(cut = true/false)`, twisted/scaled `linear_extrude`, multi-tool fuzzy CSG (`BRepAlgoAPI_Fuse` / `Cut` / `Common` + `ShapeUpgrade_UnifySameDomain`), 2D & 3D `hull`, `minkowski`, `polyhedron`, and `import` of sibling `.stl`/`.3mf`/`.step`/`.iges` files.
+    - Exports ISO-10303-21 AP214 `.step` and `.stp` files via `STEPCAFControl_Writer` preserving module part names (`TDataStd_Name`) and RGB surface colors (`XCAFDoc_ColorSurf`).
+  - **OpenSCAD parser, evaluator, CoreText `text()` & Customizer (`App/SCAD.swift`)**:
+    - Evaluates OpenSCAD expressions, list comprehensions (`for`, `if`, `let`, `each`), user `function` and `module` closures with `children()` and dynamic `$`-variables, CoreText glyph outlines for `text(...)`, sibling `include <...>` / `use <...>` (blocking `../` traversal outside the granted folder), `#`/`%`/`*`/`!` modifiers, and step/recursion cancellation guards.
+    - Discovers OpenSCAD Customizer parameters (`/* [Section] */`, `/* [Hidden] */`, `[min:step:max]` sliders, choice lists, toggles, numbers, strings and vectors), recomputes dependent top-level formulas on override, rewrites `.scad` parameter defaults on save, and streams binary `.stl` exports with error propagation and `.NX-` atomic staging.
+  - **Viewer & browser UI (`App/SCADView.swift`, `App/Viewer.swift`, `App/TextFile.swift`, `App/Thumbnails.swift`, `App/Browser.swift`)**:
+    - `SCADViewController` embeds `Model3DViewController` (including `CADInspector` assembly tree, dimensions and surface point measurement) and `TextPreviewController` beneath a dedicated control bar with **Parameters**, **Export** (`.step`, `.stp`, `.stl`) and **3D | Code**, plus row context-menu **Export 3D model** on local `.scad` files.
+  - **Regression coverage (`Tests/SCADTests.swift`)**: Added 5 end-to-end test suites covering `.scad` routing/icons, parametric booleans/extrusions/hull/Customizer overrides & source rewriting, `.step`/`.stp`/`.stl` round-trip verification + non-overwriting unique naming, `include`/`use` + path-traversal blocking, and `SCADViewController` 3D loading (**84 total tests**).
+- **Build 23 (`0.16.23`) verification**:
+  - **Native Linux OCCT C++ check**: `App/CADMesh.cpp` + `App/SCADShape.cpp` compiled cleanly under `g++ -std=c++17 -Wall -Wextra -Werror` against Linux OCCT 7.6; verified `Tests/ColoredAssembly.step`, filleted `offset` + `linear_extrude` + `difference` + `$fn=6` hex socket + `rotate_extrude` torus + `hull` + twisted extrusion (`3,340` triangles, `4` assembly parts, `3` RGB color spans), and verified byte-exact triangle/part/color round-trip through `.step` and `.stp` (`SCADSceneExportSTEP` → `CADMeshRead`).
+  - **Simulator & IPA packaging**: Pending GitHub Actions run on `dev/v0.16.0` (will be recorded here once complete).
+  - **Physical device check (next step)**: Install `Newexplorer-v0.16.23-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify `.scad` 3D preview, **3D | Code** toggle, **Parameters** sheet, and **Export STEP (`.step`) / STP (`.stp`) / STL (`.stl`)**.
+
+## Prior v0.15 work (`dev/v0.15.0`, draft PR #21)
 
 Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplorer/pull/18) (`0.12.0`), [#19](https://github.com/aminmigo88/Newexplorer/pull/19) (`0.13.0`) and [#20](https://github.com/aminmigo88/Newexplorer/pull/20) (`0.14.0` build 20) into `main` (`d468d68`) after confirming build 20 fixed the RAR issue on iPhone 17 Pro Max, and selected the **Everyday File-Manager Polish & Bug Sweep** scope for `v0.15.0` on `dev/v0.15.0`.
 

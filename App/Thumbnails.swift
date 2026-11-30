@@ -7,6 +7,7 @@ enum FileIcon {
     static func symbol(for name: String, isFolder: Bool) -> String {
         if isFolder { return "folder.fill" }
         if ArchiveTools.isBrowsable(name) || name.lowercased().hasSuffix(".7z") { return "archivebox" }
+        if SCADDocument.handles(name) || Model3DFile.handles(name) { return "cube.transparent" }
         if let type = UTType(filenameExtension: (name as NSString).pathExtension) {
             if type.conforms(to: .image) { return "photo" }
             if type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio) { return "film" }

@@ -605,6 +605,7 @@ struct ExplorerView: View {
                         compress: { compress($0, named: $1, pane: model) },
                         createFile: { createAndEditTextFile($0, pane: model) },
                         editText: { openTextEditor($0, at: $1) },
+                        exportSCAD: { exportSCAD($0, format: $1, pane: model) },
                         action: { edit($0, pane: model) })
     }
 
@@ -853,6 +854,25 @@ struct ExplorerView: View {
             } catch { notice = error.localizedDescription }
         }
     }
+    private func exportSCAD(_ row: Entry, format: SCADExportFormat, pane: Pane) {
+        guard !working else { return }
+        let location = pane.location
+        working = true
+        transferStatus = "Exporting \(row.name) as .\(format.fileExtension)…"
+        Task {
+            defer { working = false; transferStatus = nil }
+            guard let spot = container(of: row, in: location) else { return }
+            let (folder, keep) = spot
+            do {
+                let saved = try await Task.detached(priority: .userInitiated) {
+                    let item = folder.appendingPathComponent(row.name)
+                    return try SCADDocument.exportBeside(sourceURL: item, keep: keep, format: format)
+                }.value
+                await reloadPanes(showing: [location])
+                notice = "Exported “\(saved.lastPathComponent)”."
+            } catch { notice = error.localizedDescription }
+        }
+    }
 }
 
 struct PaneView: View {
@@ -873,6 +893,7 @@ struct PaneView: View {
     let compress: ([Entry], String) -> Void
     let createFile: (String) -> Void
     let editText: (Entry, Location) -> Void
+    let exportSCAD: (Entry, SCADExportFormat) -> Void
     let action: (FileAction) -> Void
     @ObservedObject var favorites = FavoriteLocations.shared
     @State private var connecting = false
@@ -1235,6 +1256,13 @@ struct PaneView: View {
                                 }
                             }
                             if writesNext(to: row) {
+                                if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
+                                    Menu("Export 3D model", systemImage: "cube.transparent") {
+                                        ForEach(SCADExportFormat.allCases) { format in
+                                            Button(format.menuTitle) { exportSCAD(row, format) }
+                                        }
+                                    }
+                                }
                                 if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
                                     Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
                                 }
