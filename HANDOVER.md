@@ -33,16 +33,20 @@ Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplor
   - **Non-destructive row `Delete…`**: Context-menu **Delete…** uses `Pane.deleteTargets(forContextRow:)` (`[row]`) without overwriting `pane.marked`, preserving active multi-selections across confirmation or cancellation.
   - **`DeepSearch` viewer grouping & same-SMB-folder `Send` guard**: `Pane.viewerSiblings(for:)` groups swipeable subfolder-search files by `Location.sameContainer(as:)` on `homes[id]` rather than `row.note`, and `SendRule.allows` skips offering **Send to** when both panes show the same SMB folder.
   - **1× SMB staging progress**: `Transfer.toShare` stages non-disk sources (archives, Photos, cross-share) with `hooks.meter.cancellationOnly()` so Cancel still aborts staging immediately without double-counting progress bytes before `upload`.
-- **Regression coverage (`Tests/DailyPolishTests.swift`)**: Added 8 unit/integration tests covering local & SMB case-only renames and disconnect recovery, multi-selection preservation on context delete, `DeepSearch` folder-identity viewer grouping, 1× staging progress + cancellation, multi-chunk `SHA-256`/`MD5` streaming + cancellation, `PlainTextFile` CRLF/BOM/Latin-1/binary/Inbox rules, `ScanReport` largest files & safe deletions, and `Incoming` preview / `SendRule` guards.
+- **Regression coverage (`Tests/DailyPolishTests.swift`)**: Added 8 unit/integration tests in `66b532e` and refined simulator container/disconnect handling in `a11eb92` (cleaning up any test-created `Documents/Inbox` directory so UI tests start with an empty `App files` pane, and exercising both transient single-drop in-line rollback and persistent disconnect + relaunched `ShareRecovery` reconciliation on SMB case-only renames).
 
-### Build 21 verification (pending CI & device check)
+### Build 21 verification
 
-- **Simulator & IPA packaging**: Pending GitHub Actions run on `dev/v0.15.0` (will be recorded here once complete).
-- **Physical device check (next step)**: Sign `Newexplorer-v0.15.0-unsigned.ipa` (build 21) with KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify:
-  1. Opening a file or archive from Safari/Files via *Open in Newexplorer* → **Preview now** / **Browse archive**.
-  2. Creating and editing `.txt` / `.cfg` / `.gcode` files via **New text file** and **Edit text**.
-  3. **Find duplicates and empty folders** → previewing largest/duplicate files and deleting an extra copy or empty folder.
-  4. **ⓘ Info** → **SHA-256** and **MD5** checksums (both auto `<= 64 MB` and on-demand `> 64 MB`), plus case-only rename (`readme.txt` → `README.txt`) and multi-selection preservation on long-press **Delete…**.
+- **Candidate source**: `a11eb92` on `dev/v0.15.0` ([draft PR #21](https://github.com/aminmigo88/Newexplorer/pull/21)).
+- **Simulator results**: Both the [branch simulator and packaging run](https://github.com/aminmigo88/Newexplorer/actions/runs/46307508860) and the [PR simulator run](https://github.com/aminmigo88/Newexplorer/actions/runs/46307514914) succeeded across all **76 tests** (0 skipped): **74 passed** (all 72 unit tests including all 8 `DailyPolishTests` plus the blocking empty-pane and external folder-picker/relaunch UI tests), **1 expected failure** (`LocationChoiceTests/testSystemFilesPickerDeliversSingleFile()`, where Simulator Files kept the single-file picker open after 3 attempts), and **1 reported non-blocking simulator warning** (`LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()`).
+- **Package validation**: Downloaded existing artifact **Newexplorer-v0.15.0-unsigned** ([artifact `15328399562`](https://github.com/aminmigo88/Newexplorer/actions/runs/46307508860/artifacts/15328399562) from [run 46307508860](https://github.com/aminmigo88/Newexplorer/actions/runs/46307508860)) and independently verified `Newexplorer-v0.15.0-unsigned.ipa` (`13,564,239` bytes): `SHA256.txt` matches actual SHA-256 `41009c21bca4718adfd8c87eb44e5ff5344665b7f714c019ffae3dc08d7d8506`, `zipfile.testzip() == None`, embedded `Payload/Newexplorer.app/Info.plist` has `CFBundleShortVersionString = 0.15.0`, `CFBundleVersion = 21`, configured repository `BUNDLE_ID`, `UIFileSharingEnabled = true`, `LSSupportsOpeningDocumentsInPlace = true`, `CFBundleSupportedPlatforms = ["iPhoneOS"]`, and embedded `AMSMB2.framework`, `Assets.car` and `ThirdPartyNotices.txt`.
+- **Physical device results**: Pending Amine’s test on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner). PR #21 remains in draft until physical-device verification is complete.
+- **Next check (on iPhone 17 Pro Max)**:
+  1. Download [Newexplorer-v0.15.0-unsigned](https://github.com/aminmigo88/Newexplorer/actions/runs/46307508860/artifacts/15328399562), sign with KravaSigner, and install build 21.
+  2. Open a file and a `.rar`/`.zip` archive from Safari/Files via *Open in Newexplorer* → **Preview now** / **Browse archive**.
+  3. Create and edit `.txt` / `.cfg` / `.gcode` files via **New text file** and **Edit text** (viewer and row menu).
+  4. Run **Find duplicates and empty folders** → preview largest/duplicate files and delete an extra copy or empty folder.
+  5. Open **ⓘ Info** → verify **SHA-256** and **MD5** checksums, test case-only rename (`readme.txt` → `README.txt`), and confirm long-press **Delete…** preserves existing multi-selection.
 
 ## Prior milestones
 
