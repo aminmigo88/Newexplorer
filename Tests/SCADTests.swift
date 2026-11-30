@@ -106,6 +106,25 @@ final class SCADTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("module mounting_plate()"))
     }
 
+    func testCustomizerSaveUpdatesGeometryAndPreservesExternalEdits() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("part.scad")
+        try Data("width = 10; // [1:1:50]\ncube([width, 2, 3]);\n".utf8).write(to: url)
+        let original = try PlainTextFile.load(url)
+        func rewritten(_ doc: PlainTextDocument, width: Double) -> String {
+            SCADDocument.rewriteSource(doc.text, parameters: SCADDocument.parseParameters(in: doc.text),
+                                       overrides: ["width": .number(width)])
+        }
+        let updated = try PlainTextFile.save(rewritten(original, width: 20), to: url, document: original)
+        let reopened = try SCADDocument.evaluate(url: url)
+        XCTAssertEqual(reopened.model.extent.high.x - reopened.model.extent.low.x, 20, accuracy: 0.01)
+        let external = Data("sphere(5);".utf8)
+        try external.write(to: url)
+        XCTAssertThrowsError(try PlainTextFile.save(rewritten(updated, width: 30), to: url, document: updated))
+        XCTAssertEqual(try Data(contentsOf: url), external)
+    }
+
     func testSCADExportsSTEPSTPAndBinarySTLBesideSourceWithoutOverwriting() throws {
         let dir = try Files.workspace()
         defer { try? Files.fm.removeItem(at: dir) }

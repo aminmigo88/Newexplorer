@@ -314,6 +314,10 @@ Notes:
 
 ## Version history
 
+### 0.16.26 (build 26)
+
+Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves check the opened revision before atomically publishing new contents.
+
 ### 0.16.24 (build 24)
 
 - **Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export**:
