@@ -15,6 +15,9 @@
 
 Based on PR #21. The editor checks a coordinated file revision and uses same-directory atomic rename. Regression cases cover stale bytes, a same-content replacement, removal, a folder, a symlink, cancellation and successive saves. Review independently before integrating into the OpenSCAD branch. Test build 25 on disposable local and iCloud files. Simulator and IPA results belong to the branch run. Physical verification is pending.
 
+Verification of source `4a302da` ([draft PR #23](https://github.com/aminmigo88/Newexplorer/pull/23)): [PR run 46517203721](https://github.com/aminmigo88/Newexplorer/actions/runs/46517203721) recorded 81 successes. The [branch run](https://github.com/aminmigo88/Newexplorer/actions/runs/46517169954) recorded 79 successes, one expected single-file picker failure and the allowed Photos UI failure. Both new editor tests and the existing encoding test passed in both result bundles. [IPA artifact](https://github.com/aminmigo88/Newexplorer/actions/runs/46517169954/artifacts/15426973099): 13,603,388 bytes, SHA-256 `93130688abbe0386d8f4ec8f187dc624b5045a7e30a03b209030aec3d83905b3`, checked against the packaged checksum and embedded version. Linux process interruption before and after same-directory rename preserved the original or complete new target, respectively. Device/provider validation and integration with #22 remain pending. Build 25 is from the 0.15 branch and does not contain #22’s OpenSCAD features.
+
+
 Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplorer/pull/18) (`0.12.0`), [#19](https://github.com/aminmigo88/Newexplorer/pull/19) (`0.13.0`) and [#20](https://github.com/aminmigo88/Newexplorer/pull/20) (`0.14.0` build 20) into `main` (`d468d68`) after confirming build 20 fixed the RAR issue on iPhone 17 Pro Max, and selected the **Everyday File-Manager Polish & Bug Sweep** scope for `v0.15.0` on `dev/v0.15.0`.
 
 ### Build 21 — Everyday file-manager polish & bug sweep (`dev/v0.15.0`)
