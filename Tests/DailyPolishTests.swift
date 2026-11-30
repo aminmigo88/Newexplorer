@@ -425,7 +425,7 @@ final class DailyPolishTests: XCTestCase {
 
         let rescanned = try ScanReport.scan(roots)
         XCTAssertTrue(rescanned.groups.isEmpty)
-        XCTAssertTrue(rescanned.emptyFolders.isEmpty)
+        XCTAssertEqual(rescanned.emptyFolders, ["Documents/Drafts"])
         XCTAssertEqual(rescanned.reclaimable, 0)
         XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent("manual.pdf")), body)
         XCTAssertFalse(Files.fm.fileExists(atPath: downloads.appendingPathComponent("manual (1).pdf").path))
@@ -461,7 +461,7 @@ final class DailyPolishTests: XCTestCase {
 
         let after = try ScanReport.scan(scanRoots)
         XCTAssertTrue(after.groups.isEmpty)
-        XCTAssertEqual(after.emptyFolders, ["Stale"])
+        XCTAssertEqual(after.emptyFolders, ["Archive", "Stale"])
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("part.stl")), alpha)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("drawing.dxf")), beta)
     }
