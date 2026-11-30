@@ -12,7 +12,27 @@
 
 ## Current work
 
-### Build 23 (`0.16.23`) — OpenSCAD (`.scad`) 3D viewer, Customizer & STEP/STP/STL export (`dev/v0.16.0`)
+### Build 24 (`0.16.24`) — Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export (`dev/v0.16.0`)
+
+- **Physical-device feedback on build 23 (`0.16.23`)**: Amine tested `0.16.23` on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner) and reported that opening a complex `.scad` file took ~1 minute, asking whether that was expected before approving a two-speed engine upgrade.
+- **Root cause & approved two-speed architecture**:
+  - In `0.16.23`, opening any `.scad` file evaluated full single-threaded Open CASCADE B-Rep booleans (`SetRunParallel(Standard_False)`), ran `ShapeUpgrade_UnifySameDomain` after every intermediate boolean, fused multi-part user `module`s and `union()` blocks eagerly before cutting, and built circular 2D `offset` profiles by fusing one `gp_Circ` face per boundary vertex.
+  - **1. Interactive 3D preview, Customizer updates & `.stl` export (`App/SCADManifold.h`, `App/SCADManifold.cpp`, `Scripts/prepare_manifold.sh`)**:
+    - Pinned **Manifold `v3.0.1`** (`98b8142519d35c13e0e25cfa9fd6e3a271403be6`, Apache-2.0) and **Clipper2 `1.5.2`** (`6901921c4be75126d1de60bfd24bd86a61319fd0`, Boost-1.0) compiled directly in Xcode (`-O2 -DMANIFOLD_CROSS_SECTION -DMANIFOLD_PAR=-1`).
+    - `SCADDocument.evaluate(...)` now runs exclusively on `SCADManifoldBackend` (`SCADFast*`), producing watertight `CADMesh*` buffers directly from `manifold::Manifold` / `manifold::CrossSection` with zero Open CASCADE calls when opening a `.scad` file, adjusting **Parameters** sliders, editing `.scad` code, or exporting binary `.stl`.
+  - **2. Lazy group nodes & on-demand multi-core Open CASCADE `.step` / `.stp` export (`App/SCAD.swift`, `App/SCADShape.cpp`)**:
+    - User `module`s and `union()` blocks now stay lazy group nodes (`shape: nil`) instead of eagerly fusing child shapes; `difference()`, `hull()` and `combineNodes` flatten leaf tool shapes directly into a single batch operation.
+    - `SCADDocument.export(..., format: .step / .stp)` evaluates `SCADBRepBackend` on demand with multi-threaded booleans/meshing (`SetRunParallel(Standard_True)`), `Clipper2`-accelerated complex 2D `offset`/`projection`/`minkowski` (while preserving exact analytical `gp_Circ` cylindrical fillet surfaces on simple `<= 12`-edge profiles), and `ShapeUpgrade_UnifySameDomain` deferred once per exported leaf inside `SCADSceneExportSTEP`.
+  - **Regression coverage (`Tests/SCADTests.swift`)**: Added `testComplexMultiHoleEnclosureEvaluatesFastViaManifoldAndExportsSTEPAndSTL` (**85 total tests**).
+- **Performance measurements (native Linux `g++ -O2` benchmark on scalloped `offset` + 48-vent + 8-hex-nut + 4-`hull` + `rotate_extrude` enclosure; separate from iPhone hardware)**:
+  - **Build 23 (`0.16.23`) OCCT 3D open/preview**: **`51,730.4 ms`** (`51.7 s`, matching Amine's ~1 minute observation on complex `.scad` models).
+  - **Build 24 (`0.16.24`) Manifold + Clipper2 3D open/preview**: **`118.23 ms`** (`0.118 s`, median of 5 runs, `9,276` triangles) — **`437.6×` faster** 3D open and slider updates.
+  - **Build 24 (`0.16.24`) on-demand optimized OCCT `.step` export**: **`2,038.9 ms`** (`2.04 s`, median of 3 runs, verified via `CADMeshRead` round-trip at `12,396` triangles) — **`25.4×` faster** `.step`/`.stp` export.
+- **Simulator results**: Pending GitHub Actions run on `dev/v0.16.0`.
+- **Package validation**: Pending `Newexplorer-v0.16.24-unsigned.ipa` artifact verification.
+- **Physical device check (next step)**: Install `Newexplorer-v0.16.24-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1) and verify `.scad` opening time on the same model tested on `0.16.23`, **Parameters** responsiveness, and **Export STEP (`.step`) / STP (`.stp`) / STL (`.stl`)**. Keep PRs #21 and #22 in draft until approved.
+
+### Build 23 (`0.16.23`, superseded by build 24) — OpenSCAD (`.scad`) 3D viewer, Customizer & STEP/STP/STL export (`dev/v0.16.0`)
 
 - **Approved scope**: Amine requested OpenSCAD (`.scad`) support with **3D rendering**, a **3D | Code** switch, in-place text editing, **Customizer parameter controls**, and **Export to `.stl`, `.step`, and `.stp`**. Implemented on stacked milestone branch `dev/v0.16.0` (based on `dev/v0.15.0` at `5945d06` so draft PR [#21](https://github.com/aminmigo88/Newexplorer/pull/21) stays untouched until merged).
 - **Architecture & changes**:

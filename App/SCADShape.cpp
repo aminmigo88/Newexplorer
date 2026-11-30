@@ -3,6 +3,8 @@
 #include "SCADShape.h"
 #include "CADInternal.h"
 
+#include "manifold/cross_section.h"
+
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -348,7 +350,7 @@ void ensureTriangulated(const TopoDS_Shape &shape, CADReadProgress &progress) {
     IMeshTools_Parameters params;
     params.Deflection = defl;
     params.Angle = 0.35;
-    params.InParallel = Standard_False;
+    params.InParallel = Standard_True;
     BRepMesh_IncrementalMesh mesher(shape, params, progress.Start());
     progress.check();
 }
@@ -413,6 +415,49 @@ Mesh2D extract2DMesh(const TopoDS_Shape &shape2D, CADReadProgress &progress) {
     return out;
 }
 
+manifold::CrossSection mesh2DToCrossSection(const Mesh2D &mesh) {
+    if (mesh.boundaryEdges.empty()) return {};
+    std::map<int, std::vector<int>> adj;
+    for (const auto &e : mesh.boundaryEdges) {
+        adj[e.first].push_back(e.second);
+    }
+    manifold::Polygons loops;
+    for (auto &kv : adj) {
+        while (!kv.second.empty()) {
+            int start = kv.first;
+            int curr = kv.second.back();
+            kv.second.pop_back();
+            manifold::SimplePolygon ring;
+            ring.push_back({mesh.vertices[start].x, mesh.vertices[start].y});
+            int guard = static_cast<int>(mesh.boundaryEdges.size()) + 4;
+            while (curr != start && guard-- > 0) {
+                ring.push_back({mesh.vertices[curr].x, mesh.vertices[curr].y});
+                auto it = adj.find(curr);
+                if (it == adj.end() || it->second.empty()) break;
+                int next = it->second.back();
+                it->second.pop_back();
+                curr = next;
+            }
+            if (ring.size() >= 3) loops.push_back(std::move(ring));
+        }
+    }
+    return manifold::CrossSection(loops, manifold::CrossSection::FillRule::Positive);
+}
+
+TopoDS_Shape crossSectionToShape2D(const manifold::CrossSection &cs) {
+    if (cs.IsEmpty()) return {};
+    manifold::Polygons polys = cs.ToPolygons();
+    std::vector<std::vector<Vec2>> rings;
+    rings.reserve(polys.size());
+    for (const auto &poly : polys) {
+        std::vector<Vec2> ring;
+        ring.reserve(poly.size());
+        for (const auto &pt : poly) ring.push_back({pt.x, pt.y});
+        rings.push_back(std::move(ring));
+    }
+    return buildPolygonsWithHoles2D(rings);
+}
+
 TopoDS_Shape booleanShapes(int op, const std::vector<TopoDS_Shape> &items, CADReadProgress &progress) {
     if (items.empty()) return {};
     if (items.size() == 1) return op == 0 || op == 1 || op == 2 ? items[0] : TopoDS_Shape();
@@ -425,19 +470,19 @@ TopoDS_Shape booleanShapes(int op, const std::vector<TopoDS_Shape> &items, CADRe
         BRepAlgoAPI_Fuse fuser;
         fuser.SetArguments(args);
         fuser.SetTools(tools);
-        fuser.SetRunParallel(Standard_False);
+        fuser.SetRunParallel(Standard_True);
         fuser.SetFuzzyValue(1e-5);
         fuser.Build(progress.Start());
         progress.check();
         if (fuser.IsDone() && !fuser.Shape().IsNull()) {
-            return unifyIfReasonable(fuser.Shape());
+            return fuser.Shape();
         }
         // Fallback: pairwise union or compound.
         TopoDS_Shape acc = items[0];
         for (size_t i = 1; i < items.size(); ++i) {
             progress.check();
             BRepAlgoAPI_Fuse step(acc, items[i]);
-            step.SetRunParallel(Standard_False);
+            step.SetRunParallel(Standard_True);
             step.SetFuzzyValue(1e-5);
             step.Build(progress.Start());
             if (step.IsDone() && !step.Shape().IsNull()) acc = step.Shape();
@@ -450,7 +495,7 @@ TopoDS_Shape booleanShapes(int op, const std::vector<TopoDS_Shape> &items, CADRe
                 acc = comp;
             }
         }
-        return unifyIfReasonable(acc);
+        return acc;
     }
 
     if (op == 1) {
@@ -461,23 +506,23 @@ TopoDS_Shape booleanShapes(int op, const std::vector<TopoDS_Shape> &items, CADRe
         BRepAlgoAPI_Cut cutter;
         cutter.SetArguments(args);
         cutter.SetTools(tools);
-        cutter.SetRunParallel(Standard_False);
+        cutter.SetRunParallel(Standard_True);
         cutter.SetFuzzyValue(1e-5);
         cutter.Build(progress.Start());
         progress.check();
         if (cutter.IsDone() && !cutter.Shape().IsNull()) {
-            return unifyIfReasonable(cutter.Shape());
+            return cutter.Shape();
         }
         TopoDS_Shape acc = items[0];
         for (size_t i = 1; i < items.size(); ++i) {
             progress.check();
             BRepAlgoAPI_Cut step(acc, items[i]);
-            step.SetRunParallel(Standard_False);
+            step.SetRunParallel(Standard_True);
             step.SetFuzzyValue(1e-5);
             step.Build(progress.Start());
             if (step.IsDone()) acc = step.Shape();
         }
-        return unifyIfReasonable(acc);
+        return acc;
     }
 
     // Intersection: sequential Common across items.
@@ -486,13 +531,13 @@ TopoDS_Shape booleanShapes(int op, const std::vector<TopoDS_Shape> &items, CADRe
         progress.check();
         if (acc.IsNull()) return {};
         BRepAlgoAPI_Common common(acc, items[i]);
-        common.SetRunParallel(Standard_False);
+        common.SetRunParallel(Standard_True);
         common.SetFuzzyValue(1e-5);
         common.Build(progress.Start());
         if (!common.IsDone()) return {};
         acc = common.Shape();
     }
-    return unifyIfReasonable(acc);
+    return acc;
 }
 
 // 2D Andrew monotone chain convex hull.
@@ -1022,7 +1067,7 @@ extern "C" SCADShape *SCADRotateExtrude(const SCADShape *shape2D, double angleDe
                 gp_Pnt(0, -pad, 0), gp_Pnt(pad, -pad, 0), gp_Pnt(pad, pad, 0), gp_Pnt(0, pad, 0)
             });
             BRepAlgoAPI_Common clip(profile, halfPlane);
-            clip.SetRunParallel(Standard_False);
+            clip.SetRunParallel(Standard_True);
             clip.SetFuzzyValue(1e-5);
             clip.Build(progress->Start());
             if (clip.IsDone() && !clip.Shape().IsNull()) profile = clip.Shape();
@@ -1125,7 +1170,7 @@ extern "C" SCADShape *SCADProjection2D(const SCADShape *shape3D, int cutAtZ0, co
                 gp_Pnt(xmin - pad, ymax + pad, 0)
             });
             BRepAlgoAPI_Common sec(cutPlane, shape3D->shape);
-            sec.SetRunParallel(Standard_False);
+            sec.SetRunParallel(Standard_True);
             sec.SetFuzzyValue(1e-5);
             sec.Build(progress->Start());
             if (!sec.IsDone() || sec.Shape().IsNull()) return emptyShape(true);
@@ -1133,7 +1178,7 @@ extern "C" SCADShape *SCADProjection2D(const SCADShape *shape3D, int cutAtZ0, co
         }
 
         ensureTriangulated(shape3D->shape, *progress);
-        std::vector<TopoDS_Shape> projected;
+        manifold::Polygons projTris;
         for (TopExp_Explorer ex(shape3D->shape, TopAbs_FACE); ex.More(); ex.Next()) {
             progress->check();
             TopLoc_Location loc;
@@ -1149,15 +1194,12 @@ extern "C" SCADShape *SCADProjection2D(const SCADShape *shape3D, int cutAtZ0, co
                 double area2 = (p1.X() - p0.X()) * (p2.Y() - p0.Y()) - (p2.X() - p0.X()) * (p1.Y() - p0.Y());
                 if (std::abs(area2) < 1e-8) continue;
                 if (area2 < 0) std::swap(p1, p2);
-                TopoDS_Face f = makePlanarPolygonFace({
-                    gp_Pnt(p0.X(), p0.Y(), 0),
-                    gp_Pnt(p1.X(), p1.Y(), 0),
-                    gp_Pnt(p2.X(), p2.Y(), 0)
-                });
-                if (!f.IsNull()) projected.push_back(f);
+                projTris.push_back({{p0.X(), p0.Y()}, {p1.X(), p1.Y()}, {p2.X(), p2.Y()}});
             }
         }
-        return wrapShape(booleanShapes(0, projected, *progress), true);
+        if (projTris.empty()) return emptyShape(true);
+        manifold::CrossSection merged(projTris, manifold::CrossSection::FillRule::Positive);
+        return wrapShape(crossSectionToShape2D(merged), true);
     } catch (...) {
         return emptyShape(true);
     }
@@ -1176,6 +1218,20 @@ extern "C" SCADShape *SCADOffset2D(const SCADShape *shape2D, double delta, int r
         Mesh2D mesh = extract2DMesh(shape2D->shape, *progress);
         if (mesh.boundaryEdges.empty()) return emptyShape(true);
 
+        // Use Clipper2 for miter offsets, explicit low-poly $fn, or contours with > 12 edges
+        // (avoiding hundreds of OCCT circular face fusions), while keeping exact gp_Circ analytic
+        // fillet arcs on simple <= 12-edge CAD profiles for smooth cylindrical STEP surfaces.
+        if (!roundJoin || (segments >= 3 && segments <= 24) || mesh.boundaryEdges.size() > 12) {
+            manifold::CrossSection cs = mesh2DToCrossSection(mesh);
+            if (cs.IsEmpty()) return emptyShape(true);
+            auto jt = roundJoin ? manifold::CrossSection::JoinType::Round : manifold::CrossSection::JoinType::Miter;
+            int segs = 0;
+            if (roundJoin) {
+                segs = (segments >= 3) ? segments : static_cast<int>(std::ceil(std::clamp(r * 6.0, 24.0, 96.0)));
+            }
+            return wrapShape(crossSectionToShape2D(cs.Offset(delta, jt, 2.0, segs)), true);
+        }
+
         std::vector<TopoDS_Shape> marginParts;
         std::set<int> boundaryVerts;
         for (const auto &e : mesh.boundaryEdges) {
@@ -1188,37 +1244,23 @@ extern "C" SCADShape *SCADOffset2D(const SCADShape *shape2D, double delta, int r
             double len = std::hypot(dx, dy);
             if (len <= kEps) continue;
             double nx = -dy / len * r, ny = dx / len * r;
-            double ex = (roundJoin ? 0.0 : (dx / len * r));
-            double ey = (roundJoin ? 0.0 : (dy / len * r));
             TopoDS_Face strip = makePlanarPolygonFace({
-                gp_Pnt(a.x - ex - nx, a.y - ey - ny, 0),
-                gp_Pnt(b.x + ex - nx, b.y + ey - ny, 0),
-                gp_Pnt(b.x + ex + nx, b.y + ey + ny, 0),
-                gp_Pnt(a.x - ex + nx, a.y - ey + ny, 0)
+                gp_Pnt(a.x - nx, a.y - ny, 0),
+                gp_Pnt(b.x - nx, b.y - ny, 0),
+                gp_Pnt(b.x + nx, b.y + ny, 0),
+                gp_Pnt(a.x + nx, a.y + ny, 0)
             });
             if (!strip.IsNull()) marginParts.push_back(strip);
         }
 
-        if (roundJoin) {
-            for (int vid : boundaryVerts) {
-                progress->check();
-                const Vec2 &v = mesh.vertices[vid];
-                if (segments >= 3 && segments <= 24) {
-                    std::vector<gp_Pnt> poly(segments);
-                    for (int i = 0; i < segments; ++i) {
-                        double th = 2.0 * kPi * static_cast<double>(i) / segments;
-                        poly[i] = gp_Pnt(v.x + r * std::cos(th), v.y + r * std::sin(th), 0);
-                    }
-                    TopoDS_Face disk = makePlanarPolygonFace(poly);
-                    if (!disk.IsNull()) marginParts.push_back(disk);
-                } else {
-                    gp_Circ circ(gp_Ax2(gp_Pnt(v.x, v.y, 0), gp_Dir(0, 0, 1)), r);
-                    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ).Edge();
-                    TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge).Wire();
-                    TopoDS_Face disk = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), wire, Standard_True).Face();
-                    if (!disk.IsNull()) marginParts.push_back(disk);
-                }
-            }
+        for (int vid : boundaryVerts) {
+            progress->check();
+            const Vec2 &v = mesh.vertices[vid];
+            gp_Circ circ(gp_Ax2(gp_Pnt(v.x, v.y, 0), gp_Dir(0, 0, 1)), r);
+            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ).Edge();
+            TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge).Wire();
+            TopoDS_Face disk = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), wire, Standard_True).Face();
+            if (!disk.IsNull()) marginParts.push_back(disk);
         }
 
         if (delta > 0) {
@@ -1226,13 +1268,13 @@ extern "C" SCADShape *SCADOffset2D(const SCADShape *shape2D, double delta, int r
             all.reserve(marginParts.size() + 1);
             all.push_back(shape2D->shape);
             for (const auto &m : marginParts) all.push_back(m);
-            return wrapShape(booleanShapes(0, all, *progress), true);
+            return wrapShape(unifyIfReasonable(booleanShapes(0, all, *progress)), true);
         } else {
             std::vector<TopoDS_Shape> cutList;
             cutList.reserve(marginParts.size() + 1);
             cutList.push_back(shape2D->shape);
             for (const auto &m : marginParts) cutList.push_back(m);
-            return wrapShape(booleanShapes(1, cutList, *progress), true);
+            return wrapShape(unifyIfReasonable(booleanShapes(1, cutList, *progress)), true);
         }
     } catch (...) {
         return emptyShape(true);
@@ -1431,11 +1473,12 @@ extern "C" SCADShape *SCADMinkowski(const SCADShape *a, const SCADShape *b, cons
             Mesh2D ma = extract2DMesh(a->shape, *progress);
             Mesh2D mb = extract2DMesh(b->shape, *progress);
             if (ma.triangles.empty() || mb.triangles.empty()) return emptyShape(true);
-            std::vector<TopoDS_Shape> parts;
+            std::vector<manifold::CrossSection> cells;
+            cells.reserve(ma.triangles.size() * mb.triangles.size());
             for (const auto &ta : ma.triangles) {
+                progress->check();
                 for (const auto &tb : mb.triangles) {
-                    progress->check();
-                    std::vector<Vec2> sumPts;
+                    manifold::SimplePolygon sumPts;
                     sumPts.reserve(9);
                     for (int i = 0; i < 3; ++i) {
                         for (int j = 0; j < 3; ++j) {
@@ -1445,14 +1488,12 @@ extern "C" SCADShape *SCADMinkowski(const SCADShape *a, const SCADShape *b, cons
                             });
                         }
                     }
-                    auto ring = convexHull2D(std::move(sumPts));
-                    if (ring.size() >= 3) {
-                        TopoDS_Shape cell = buildPolygonsWithHoles2D({ring});
-                        if (!cell.IsNull()) parts.push_back(cell);
-                    }
+                    cells.push_back(manifold::CrossSection::Hull(sumPts));
                 }
             }
-            return wrapShape(booleanShapes(0, parts, *progress), true);
+            if (cells.empty()) return emptyShape(true);
+            auto merged = manifold::CrossSection::BatchBoolean(cells, manifold::OpType::Add);
+            return wrapShape(crossSectionToShape2D(merged), true);
         }
 
         // 3D Minkowski sum over sampled vertex clouds (exact for convex operands such as rounded boxes/cylinders).
@@ -1605,8 +1646,9 @@ extern "C" int SCADSceneExportSTEP(const SCADScene *scene, const char *path, con
         for (int i = 0; i < count; ++i) {
             progress->check();
             const auto &part = scene->parts[i];
-            if (!part.leaf.IsNull()) {
-                labels[i] = shapeTool->AddShape(part.leaf, Standard_False);
+            TopoDS_Shape cleanLeaf = part.leaf.IsNull() ? TopoDS_Shape() : unifyIfReasonable(part.leaf, 200);
+            if (!cleanLeaf.IsNull()) {
+                labels[i] = shapeTool->AddShape(cleanLeaf, Standard_False);
                 ++exportedLeaves;
             } else if (hasChildren[i]) {
                 labels[i] = shapeTool->NewShape();
@@ -1620,8 +1662,8 @@ extern "C" int SCADSceneExportSTEP(const SCADScene *scene, const char *path, con
                 double b = (part.color & 0xFF) / 255.0;
                 Quantity_Color col(r, g, b, Quantity_TOC_sRGB);
                 colorTool->SetColor(labels[i], col, XCAFDoc_ColorSurf);
-                if (!part.leaf.IsNull()) {
-                    colorTool->SetColor(part.leaf, col, XCAFDoc_ColorSurf);
+                if (!cleanLeaf.IsNull()) {
+                    colorTool->SetColor(cleanLeaf, col, XCAFDoc_ColorSurf);
                 }
             }
         }

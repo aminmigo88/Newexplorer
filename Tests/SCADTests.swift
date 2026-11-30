@@ -223,4 +223,83 @@ final class SCADTests: XCTestCase {
         XCTAssertTrue(vc.children.first is Model3DViewController)
         _ = modified
     }
+
+    func testComplexMultiHoleEnclosureEvaluatesFastViaManifoldAndExportsSTEPAndSTL() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+
+        let scadURL = dir.appendingPathComponent("enclosure.scad")
+        let source = """
+        width = 72; // [40:120]
+        depth = 48; // [30:90]
+        wall = 2.4;
+
+        module scalloped_base() {
+            union() {
+                square([width - 8, depth - 8], center = true);
+                for (sx = [-1, 1], sy = [-1, 1])
+                    translate([sx * (width / 2 - 6), sy * (depth / 2 - 6)])
+                        circle(r = 6, $fn = 32);
+            }
+        }
+
+        module vent_grid() {
+            for (ix = [0:5], iy = [0:5])
+                translate([-20 + ix * 8, -15 + iy * 6, -1])
+                    cylinder(h = 6, r = 1.6, $fn = 24);
+            for (sx = [-1, 1], sy = [-1, 1])
+                translate([sx * (width / 2 - 6), sy * (depth / 2 - 6), 0.6])
+                    cylinder(h = 3, r = 2.8, $fn = 6);
+        }
+
+        module corner_standoffs() {
+            color("#44aa66")
+            for (sx = [-1, 1], sy = [-1, 1])
+                hull() {
+                    translate([sx * (width / 2 - 12), sy * (depth / 2 - 10), 2.5])
+                        cylinder(h = 8, r = 2.0, $fn = 20);
+                    translate([sx * (width / 2 - 9), sy * (depth / 2 - 8), 2.5])
+                        cylinder(h = 8, r = 2.0, $fn = 20);
+                }
+        }
+
+        color("#3377cc")
+        difference() {
+            linear_extrude(height = 14)
+                offset(r = 2.0)
+                    scalloped_base();
+            translate([0, 0, 2.5])
+                linear_extrude(height = 13)
+                    offset(r = -wall)
+                        offset(r = 2.0)
+                            scalloped_base();
+            vent_grid();
+        }
+        corner_standoffs();
+        """
+        try Data(source.utf8).write(to: scadURL)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let output = try SCADDocument.evaluate(url: scadURL)
+        let evalSeconds = CFAbsoluteTimeGetCurrent() - t0
+        XCTAssertLessThan(evalSeconds, 3.0, "Manifold 3D preview evaluation should finish in well under 3s (took \(evalSeconds)s)")
+        XCTAssertGreaterThan(output.model.triangleCount, 500)
+        let ext = output.model.extent
+        XCTAssertEqual(ext.high.x - ext.low.x, 76.0, accuracy: 0.4)
+        XCTAssertEqual(ext.high.y - ext.low.y, 52.0, accuracy: 0.4)
+        XCTAssertEqual(ext.high.z - ext.low.z, 14.0, accuracy: 0.1)
+
+        // Verify instant STL export from Manifold output AND on-demand B-Rep STEP/STP export preserve geometry & colors.
+        let stlURL = try SCADDocument.exportBeside(sourceURL: scadURL, keep: nil, output: output, format: .stl)
+        let stlFloats = try STLReader.read(try Data(contentsOf: stlURL))
+        XCTAssertEqual(stlFloats.count / 9, output.model.triangleCount)
+
+        let stepURL = try SCADDocument.exportBeside(sourceURL: scadURL, keep: nil, output: output, format: .step)
+        let roundTrip = try CADReader.read(stepURL)
+        XCTAssertGreaterThan(roundTrip.triangleCount, 500)
+        XCTAssertEqual(roundTrip.extent.high.x - roundTrip.extent.low.x, 76.0, accuracy: 0.5)
+        XCTAssertEqual(roundTrip.extent.high.z - roundTrip.extent.low.z, 14.0, accuracy: 0.15)
+        XCTAssertTrue(roundTrip.surfaces.contains { $0.ink == .rgb(0x33, 0x77, 0xCC) })
+        XCTAssertTrue(roundTrip.surfaces.contains { $0.ink == .rgb(0x44, 0xAA, 0x66) })
+    }
 }

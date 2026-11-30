@@ -36,6 +36,30 @@ bundle_id=os.environ.get('BUNDLE_ID') or 'com.example.newexplorer'
 # into Vendor/occt; the linker takes only the parts the reader uses.
 occt=['TKDESTEP','TKDEIGES','TKXCAF','TKVCAF','TKV3d','TKHLR','TKService','TKMesh','TKCAF','TKLCAF','TKCDF','TKBool','TKBO',
       'TKPrim','TKXSBase','TKShHealing','TKTopAlgo','TKGeomAlgo','TKDE','TKBRep','TKGeomBase','TKG3d','TKG2d','TKMath','TKernel']
+# Manifold + Clipper2 sources prepared by Scripts/prepare_manifold.sh for instant OpenSCAD 3D preview and 2D offsets.
+manifold_sources=[
+    'Vendor/manifold/src/boolean3.cpp',
+    'Vendor/manifold/src/boolean_result.cpp',
+    'Vendor/manifold/src/constructors.cpp',
+    'Vendor/manifold/src/cross_section/cross_section.cpp',
+    'Vendor/manifold/src/csg_tree.cpp',
+    'Vendor/manifold/src/edge_op.cpp',
+    'Vendor/manifold/src/face_op.cpp',
+    'Vendor/manifold/src/impl.cpp',
+    'Vendor/manifold/src/manifold.cpp',
+    'Vendor/manifold/src/polygon.cpp',
+    'Vendor/manifold/src/properties.cpp',
+    'Vendor/manifold/src/quickhull.cpp',
+    'Vendor/manifold/src/sdf.cpp',
+    'Vendor/manifold/src/smoothing.cpp',
+    'Vendor/manifold/src/sort.cpp',
+    'Vendor/manifold/src/subdivision.cpp',
+    'Vendor/Clipper2/CPP/Clipper2Lib/src/clipper.engine.cpp',
+    'Vendor/Clipper2/CPP/Clipper2Lib/src/clipper.offset.cpp',
+    'Vendor/Clipper2/CPP/Clipper2Lib/src/clipper.rectclip.cpp',
+]
+app_cxx_flags='-O2 -DMANIFOLD_CROSS_SECTION -DMANIFOLD_PAR=-1 -I$(SRCROOT)/Vendor/occt/include -I$(SRCROOT)/Vendor/manifold/include'
+vendor_cxx_flags='-O2 -DMANIFOLD_CROSS_SECTION -DMANIFOLD_PAR=-1 -Wno-shorten-64-to-32 -Wno-unused-parameter -I$(SRCROOT)/Vendor/manifold/include -I$(SRCROOT)/Vendor/manifold/src -I$(SRCROOT)/Vendor/Clipper2/CPP/Clipper2Lib/include'
 products=[]; groups=[]
 targets = [('Newexplorer','App','.app','application'),('NewexplorerTests','Tests','.xctest','bundle.unit-test'),
            ('NewexplorerUITests','UITests','.xctest','bundle.ui-testing')]
@@ -48,12 +72,18 @@ for target,folder,ext,typ in targets:
         files.append(obj(f.name,'PBXFileReference',lastKnownFileType='sourcecode.swift',path=f.name,sourceTree='<group>'))
         builds.append(obj(f.name+'build','PBXBuildFile',fileRef=files[-1]))
     if app:
-        # C++ files see the Open CASCADE headers; Swift and the rest of the app don't.
+        # C++ files see the Open CASCADE and Manifold headers; Swift and the rest of the app don't.
         for f in sorted((p/folder).glob('*.cpp')):
             files.append(obj(f.name,'PBXFileReference',lastKnownFileType='sourcecode.cpp.cpp',path=f.name,sourceTree='<group>'))
-            builds.append(obj(f.name+'build','PBXBuildFile',fileRef=files[-1],settings={'COMPILER_FLAGS':'-I$(SRCROOT)/Vendor/occt/include'}))
+            builds.append(obj(f.name+'build','PBXBuildFile',fileRef=files[-1],settings={'COMPILER_FLAGS':app_cxx_flags}))
         for f in sorted((p/folder).glob('*.h')):
             files.append(obj(f.name,'PBXFileReference',lastKnownFileType='sourcecode.c.h',path=f.name,sourceTree='<group>'))
+        vendor_files=[]
+        for rel in manifold_sources:
+            vref=obj('vendor:'+rel,'PBXFileReference',lastKnownFileType='sourcecode.cpp.cpp',name=Path(rel).name,path=rel,sourceTree='SOURCE_ROOT')
+            vendor_files.append(vref)
+            builds.append(obj('vendorbuild:'+rel,'PBXBuildFile',fileRef=vref,settings={'COMPILER_FLAGS':vendor_cxx_flags}))
+        groups.append(group('VendorManifold',vendor_files,name='Vendor'))
     resources = []
     if app:
         asset = obj("assets", "PBXFileReference", lastKnownFileType="folder.assetcatalog", path="Assets.xcassets", sourceTree="<group>")
@@ -69,7 +99,7 @@ for target,folder,ext,typ in targets:
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests'}[folder]
-    build_number = '23'
+    build_number = '24'
     marketing_version = f'0.16.{build_number}'
     cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':marketing_version,'CURRENT_PROJECT_VERSION':build_number}
     phases=[sources,fw,resourcePhase]

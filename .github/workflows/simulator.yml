@@ -11,6 +11,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Prepare SFTP client
         run: bash Scripts/prepare_citadel.sh
+      - name: Prepare Manifold CSG engine
+        run: bash Scripts/prepare_manifold.sh
       # Open CASCADE (the STEP and IGES reader's library) is built once per version of Scripts/build_occt.sh and kept
       # in the Actions cache. It's saved right after building, so a later failing step doesn't lose it.
       - name: Restore Open CASCADE
@@ -115,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/v0.16.0'
         with:
-          name: Newexplorer-v0.16.23-unsigned
+          name: Newexplorer-v0.16.24-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt

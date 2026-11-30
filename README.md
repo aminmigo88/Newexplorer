@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.16.23 (build 23)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.16.24 (build 24)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -129,8 +129,8 @@ What you can do in each:
 - One finger turns the model, two fingers move it, pinch zooms, and double-tap fits it back.
 - One finger turns the model, so swiping to the next file is off in the 3D view. The ‹ and › buttons at the sides go to the previous and next file.
 - Files up to 500 MB (STEP and IGES up to 200 MB) and 6 million triangles open. A STEP or IGES model that needs more triangles is shown coarser.
-- STEP, IGES and OpenSCAD B-Rep solids are evaluated and meshed with [Open CASCADE Technology](https://github.com/Open-Cascade-SAS/OCCT) 7.9.3. A big one takes a while to open.
-- **OpenSCAD (`.scad`)**: includes a **3D | Code** switch, in-place code editing (**Edit text**), interactive **Parameters** (OpenSCAD Customizer sliders, toggles, choices and vectors with optional **Save Parameter Values to `.scad` File**), **Inspect** (assembly tree, X/Y/Z dimensions and two-point surface measurement), and **Export** to **`.step`**, **`.stp`** (true ISO-10303-21 B-Rep CAD solids with colors and part names) and binary **`.stl`** — both inside the viewer and from a local file's long-press **Export 3D model** menu.
+- STEP and IGES models are read and meshed with [Open CASCADE Technology](https://github.com/Open-Cascade-SAS/OCCT) 7.9.3. A big one takes a while to open.
+- **OpenSCAD (`.scad`)**: renders 3D previews, Customizer slider updates and `.stl` exports interactively with [Manifold](https://github.com/elalish/manifold) + [Clipper2](https://github.com/AngusJohnson/Clipper2), and builds analytical ISO-10303-21 B-Rep CAD solids on demand via Open CASCADE 7.9.3 when exporting **`.step`** or **`.stp`**. Includes a **3D | Code** switch, in-place code editing (**Edit text**), interactive **Parameters** (OpenSCAD Customizer sliders, toggles, choices and vectors with optional **Save Parameter Values to `.scad` File**), **Inspect** (assembly tree, X/Y/Z dimensions and two-point surface measurement), and **Export** to **`.step`**, **`.stp`** and binary **`.stl`** — both inside the viewer and from a local file's long-press **Export 3D model** menu.
 
 | File | Shown |
 |---|---|
@@ -140,7 +140,7 @@ What you can do in each:
 | OBJ | ✅ with its materials and textures when their files are in the same folder |
 | STEP/STP and IGES/IGS solids and surfaces | ✅ STEP keeps original surface colors and assembly tree; curved faces are made of small flat triangles |
 | IGES wireframes and loose curves | ✅ as lines |
-| OpenSCAD (`.scad`) | ✅ 3D B-Rep & CSG solids, 2D extrusions/offsets, `hull()`, `text()`, colors, `include`/`use`, Customizer parameters, and export to `.step`, `.stp`, and `.stl` |
+| OpenSCAD (`.scad`) | ✅ fast Manifold 3D CSG preview, 2D extrusions/offsets, `hull()`, `text()`, colors, `include`/`use`, Customizer parameters, and export to `.step`, `.stp`, and `.stl` |
 
 ### Copy, Cut, Paste and Send
 
@@ -245,10 +245,10 @@ Keep the same bundle ID for every update. iOS treats a different bundle ID as a 
 
 The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
 
-1. It builds Open CASCADE 7.9.3 for iPhone and simulator with `Scripts/build_occt.sh`, or takes it from the Actions cache. The first build takes about an hour; the cache is used until that script changes.
+1. It prepares the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main` and `dev/v0.16.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.16.23-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+4. It uploads the artifact **Newexplorer-v0.16.24-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -256,7 +256,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_citadel.sh` to prepare the pinned SFTP client.
+1. Clone the repository and run `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -277,7 +277,8 @@ Notes:
   - LibArchive 0.1.6 for reading archives (BSD)
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
   - Citadel 0.12.1 for SSH and SFTP (MIT)
-- Open CASCADE Technology 7.9.3 reads STEP and IGES files (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
+- Manifold 3.0.1 (Apache-2.0) and Clipper2 1.5.2 (Boost-1.0) evaluate interactive OpenSCAD 3D CSG previews, 2D offsets and STL exports (`Scripts/prepare_manifold.sh`).
+- Open CASCADE Technology 7.9.3 reads STEP and IGES files and exports OpenSCAD B-Rep `.step`/`.stp` CAD solids (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
   Their licenses are in `App/ThirdPartyNotices.txt`, which ships inside the app.
 
@@ -312,6 +313,12 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.16.24 (build 24)
+
+- **Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export**:
+  - Opening `.scad` files, updating **Parameters** sliders, editing `.scad` code and exporting **`.stl`** now run on **Manifold 3.0.1 + Clipper2 1.5.2** with lazy module/union grouping instead of single-threaded Open CASCADE B-Rep booleans — cutting complex multi-hole/offset `.scad` 3D load times from ~1 minute to well under a second.
+  - **Export STEP (`.step`)** and **Export STP (`.stp`)** evaluate Open CASCADE 7.9.3 B-Rep solids on demand with multi-threaded booleans (`SetRunParallel`), Clipper2-accelerated complex 2D offsets/projections, lazy tool-list flattening and single-pass leaf face unification.
 
 ### 0.16.23 (build 23)
 

@@ -99,17 +99,13 @@ struct SCADParameter: Identifiable, Equatable, Sendable {
     fileprivate let valueUTF16Range: NSRange
 }
 
-final class SCADEvaluatedScene: @unchecked Sendable {
-    let rawScene: OpaquePointer
-    init(_ rawScene: OpaquePointer) { self.rawScene = rawScene }
-    deinit { SCADSceneFree(rawScene) }
-}
-
 struct SCADRenderOutput: @unchecked Sendable {
     let model: Model3D
-    let scene: SCADEvaluatedScene
     let parameters: [SCADParameter]
     let console: [String]
+    fileprivate let source: String
+    fileprivate let folder: URL?
+    fileprivate let overrides: [String: SCADValue]
 }
 
 enum SCADDocument {
@@ -153,30 +149,46 @@ enum SCADDocument {
                          cancellation: CADCancellation? = nil) throws -> SCADRenderOutput {
         let parameters = SCADCustomizerParser.parse(source)
         let program = try SCADParser.parse(source)
-        let evaluator = SCADEvaluator(folder: folder, overrides: overrides, cancellation: cancellation)
+        let evaluator = SCADEvaluator(backend: SCADManifoldBackend(), folder: folder, overrides: overrides, cancellation: cancellation)
         let builtScene = try evaluator.buildScene(program)
         let meshPtr = withExtendedLifetime((builtScene, cancellation)) {
-            SCADSceneToMesh(builtScene.rawScene, Model3D.maxTriangles, cancellation?.token)
+            SCADFastSceneToMesh(builtScene.rawScene, Model3D.maxTriangles, cancellation?.token)
         }
         let model = try CADReader.decode(meshPtr, unreadableMessage: "This OpenSCAD file could not be rendered.")
-        return SCADRenderOutput(model: model, scene: builtScene, parameters: parameters, console: evaluator.console)
+        return SCADRenderOutput(
+            model: model,
+            parameters: parameters,
+            console: evaluator.console,
+            source: source,
+            folder: folder,
+            overrides: overrides
+        )
     }
 
     static func export(_ output: SCADRenderOutput, format: SCADExportFormat, to destination: URL,
                        cancellation: CADCancellation? = nil) throws {
         switch format {
         case .step, .stp:
-            var errBuf = [CChar](repeating: 0, count: 512)
-            let code = withExtendedLifetime((output.scene, cancellation)) {
-                SCADSceneExportSTEP(output.scene.rawScene, destination.path, cancellation?.token, &errBuf, Int32(errBuf.count))
-            }
-            if code == 5 { throw CancellationError() }
-            if code != 0 {
-                let message = String(cString: errBuf)
-                throw ExplorerError(message.isEmpty ? "Could not export the STEP file." : message)
-            }
+            try exportSTEP(source: output.source, folder: output.folder, overrides: output.overrides,
+                           to: destination, cancellation: cancellation)
         case .stl:
             try writeBinarySTL(output.model, to: destination, cancellation: cancellation)
+        }
+    }
+
+    private static func exportSTEP(source: String, folder: URL?, overrides: [String: SCADValue],
+                                   to destination: URL, cancellation: CADCancellation?) throws {
+        let program = try SCADParser.parse(source)
+        let evaluator = SCADEvaluator(backend: SCADBRepBackend(), folder: folder, overrides: overrides, cancellation: cancellation)
+        let brepScene = try evaluator.buildScene(program)
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let code = withExtendedLifetime((brepScene, cancellation)) {
+            SCADSceneExportSTEP(brepScene.rawScene, destination.path, cancellation?.token, &errBuf, Int32(errBuf.count))
+        }
+        if code == 5 { throw CancellationError() }
+        if code != 0 {
+            let message = String(cString: errBuf)
+            throw ExplorerError(message.isEmpty ? "Could not export the STEP file." : message)
         }
     }
 
@@ -184,24 +196,33 @@ enum SCADDocument {
     static func exportBeside(sourceURL: URL, keep: AnyObject?, output: SCADRenderOutput? = nil,
                              overrides: [String: SCADValue] = [:], format: SCADExportFormat,
                              cancellation: CADCancellation? = nil) throws -> URL {
-        let rendered: SCADRenderOutput
-        if let output {
-            rendered = output
-        } else {
-            rendered = try withExtendedLifetime(keep) {
-                try evaluate(url: sourceURL, overrides: overrides, cancellation: cancellation)
-            }
-        }
         let folder = sourceURL.deletingLastPathComponent()
         let stem = sourceURL.deletingPathExtension().lastPathComponent
         let desired = "\(stem).\(format.fileExtension)"
         return try withExtendedLifetime(keep) {
-            try Files.write(folder) { dir in
+            let preparedSource: String?
+            let preparedOutput: SCADRenderOutput?
+            if let output {
+                preparedOutput = output
+                preparedSource = nil
+            } else if format == .stl {
+                preparedOutput = try evaluate(url: sourceURL, overrides: overrides, cancellation: cancellation)
+                preparedSource = nil
+            } else {
+                preparedOutput = nil
+                preparedSource = try PlainTextFile.load(sourceURL).text
+            }
+            return try Files.write(folder) { dir in
                 let existing = Set((try? Files.fm.contentsOfDirectory(atPath: dir.path)) ?? [])
                 let finalName = Files.uniqueName(desired) { existing.contains($0) }
                 let staging = dir.appendingPathComponent(".NX-scad-" + UUID().uuidString + "." + format.fileExtension)
                 defer { try? Files.fm.removeItem(at: staging) }
-                try export(rendered, format: format, to: staging, cancellation: cancellation)
+                if let preparedOutput {
+                    try export(preparedOutput, format: format, to: staging, cancellation: cancellation)
+                } else if let preparedSource {
+                    try exportSTEP(source: preparedSource, folder: folder, overrides: overrides,
+                                   to: staging, cancellation: cancellation)
+                }
                 let finalURL = dir.appendingPathComponent(finalName)
                 try Files.place(staging, at: finalURL, replacing: false)
                 return finalURL
@@ -1291,21 +1312,200 @@ private final class SCADParser {
     }
 }
 
-// MARK: - Evaluator & B-Rep Scene Builder
+// MARK: - Geometry Kernel Abstraction (Manifold Fast Preview/STL + OCCT B-Rep STEP/STP)
+
+private protocol SCADGeometryBackend: AnyObject {
+    var usesAnalyticalCurvedBRep: Bool { get }
+    func makeBox(dx: Double, dy: Double, dz: Double, centered: Bool) -> OpaquePointer?
+    func makeSphere(r: Double, segments: Int32) -> OpaquePointer?
+    func makeCylinder(h: Double, r1: Double, r2: Double, centered: Bool, segments: Int32) -> OpaquePointer?
+    func makePolyhedron(points: [Double], pointCount: Int32, indices: [Int32], counts: [Int32], faceCount: Int32) -> OpaquePointer?
+    func fromTriangles(_ positions: UnsafeBufferPointer<Float>) -> OpaquePointer?
+    func makeCircle2D(r: Double, segments: Int32) -> OpaquePointer?
+    func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer?
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer?
+    func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
+                       scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer?
+    func rotateExtrude(_ shape2D: OpaquePointer, angle: Double, segments: Int32, token: OpaquePointer?) -> OpaquePointer?
+    func projection2D(_ shape3D: OpaquePointer, cut: Bool, token: OpaquePointer?) -> OpaquePointer?
+    func offset2D(_ shape2D: OpaquePointer, delta: Double, roundJoin: Bool, segments: Int32, token: OpaquePointer?) -> OpaquePointer?
+    func transform(_ shape: OpaquePointer, matrix: [Double]) -> OpaquePointer?
+    func boolean(op: Int32, shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer?
+    func hull(shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer?
+    func minkowski(_ a: OpaquePointer, _ b: OpaquePointer, token: OpaquePointer?) -> OpaquePointer?
+    func shapeIsEmpty(_ shape: OpaquePointer) -> Bool
+    func shapeIs2D(_ shape: OpaquePointer) -> Bool
+    func freeShape(_ shape: OpaquePointer)
+    func sceneCreate() -> OpaquePointer?
+    func sceneAddPart(_ scene: OpaquePointer, parent: Int32, name: String, color: Int32, leaf: OpaquePointer?) -> Int32
+    func sceneFree(_ scene: OpaquePointer)
+}
+
+private final class SCADManifoldBackend: SCADGeometryBackend {
+    var usesAnalyticalCurvedBRep: Bool { false }
+    func makeBox(dx: Double, dy: Double, dz: Double, centered: Bool) -> OpaquePointer? {
+        SCADFastMakeBox(dx, dy, dz, centered ? 1 : 0)
+    }
+    func makeSphere(r: Double, segments: Int32) -> OpaquePointer? {
+        SCADFastMakeSphere(r, segments)
+    }
+    func makeCylinder(h: Double, r1: Double, r2: Double, centered: Bool, segments: Int32) -> OpaquePointer? {
+        SCADFastMakeCylinder(h, r1, r2, centered ? 1 : 0, segments)
+    }
+    func makePolyhedron(points: [Double], pointCount: Int32, indices: [Int32], counts: [Int32], faceCount: Int32) -> OpaquePointer? {
+        SCADFastMakePolyhedron(points, pointCount, indices, counts, faceCount)
+    }
+    func fromTriangles(_ positions: UnsafeBufferPointer<Float>) -> OpaquePointer? {
+        SCADFastFromTriangles(positions.baseAddress, positions.count)
+    }
+    func makeCircle2D(r: Double, segments: Int32) -> OpaquePointer? {
+        SCADFastMakeCircle2D(r, segments)
+    }
+    func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer? {
+        SCADFastMakeSquare2D(dx, dy, centered ? 1 : 0)
+    }
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer? {
+        if let indices, let counts {
+            return SCADFastMakePolygon2D(points, pointCount, indices, counts, ringCount)
+        }
+        return SCADFastMakePolygon2D(points, pointCount, nil, nil, 0)
+    }
+    func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
+                       scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADFastLinearExtrude(shape2D, height, centered ? 1 : 0, twist, scaleX, scaleY, slices, token)
+    }
+    func rotateExtrude(_ shape2D: OpaquePointer, angle: Double, segments: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADFastRotateExtrude(shape2D, angle, segments, token)
+    }
+    func projection2D(_ shape3D: OpaquePointer, cut: Bool, token: OpaquePointer?) -> OpaquePointer? {
+        SCADFastProjection2D(shape3D, cut ? 1 : 0, token)
+    }
+    func offset2D(_ shape2D: OpaquePointer, delta: Double, roundJoin: Bool, segments: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADFastOffset2D(shape2D, delta, roundJoin ? 1 : 0, segments, token)
+    }
+    func transform(_ shape: OpaquePointer, matrix: [Double]) -> OpaquePointer? {
+        SCADFastTransform(shape, matrix)
+    }
+    func boolean(op: Int32, shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer? {
+        guard let list = SCADFastListCreate() else { throw ExplorerError("Not enough memory for boolean operation.") }
+        defer { SCADFastListFree(list) }
+        for s in shapes { SCADFastListAdd(list, s.ptr) }
+        return withExtendedLifetime(shapes) { SCADFastBoolean(op, list, token) }
+    }
+    func hull(shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer? {
+        guard let list = SCADFastListCreate() else { throw ExplorerError("Not enough memory for hull.") }
+        defer { SCADFastListFree(list) }
+        for s in shapes { SCADFastListAdd(list, s.ptr) }
+        return withExtendedLifetime(shapes) { SCADFastHull(list, token) }
+    }
+    func minkowski(_ a: OpaquePointer, _ b: OpaquePointer, token: OpaquePointer?) -> OpaquePointer? {
+        SCADFastMinkowski(a, b, token)
+    }
+    func shapeIsEmpty(_ shape: OpaquePointer) -> Bool { SCADFastShapeIsEmpty(shape) != 0 }
+    func shapeIs2D(_ shape: OpaquePointer) -> Bool { SCADFastShapeIs2D(shape) != 0 }
+    func freeShape(_ shape: OpaquePointer) { SCADFastFreeShape(shape) }
+    func sceneCreate() -> OpaquePointer? { SCADFastSceneCreate() }
+    func sceneAddPart(_ scene: OpaquePointer, parent: Int32, name: String, color: Int32, leaf: OpaquePointer?) -> Int32 {
+        SCADFastSceneAddPart(scene, parent, name, color, leaf)
+    }
+    func sceneFree(_ scene: OpaquePointer) { SCADFastSceneFree(scene) }
+}
+
+private final class SCADBRepBackend: SCADGeometryBackend {
+    var usesAnalyticalCurvedBRep: Bool { true }
+    func makeBox(dx: Double, dy: Double, dz: Double, centered: Bool) -> OpaquePointer? {
+        SCADMakeBox(dx, dy, dz, centered ? 1 : 0)
+    }
+    func makeSphere(r: Double, segments: Int32) -> OpaquePointer? {
+        SCADMakeSphere(r, segments)
+    }
+    func makeCylinder(h: Double, r1: Double, r2: Double, centered: Bool, segments: Int32) -> OpaquePointer? {
+        SCADMakeCylinder(h, r1, r2, centered ? 1 : 0, segments)
+    }
+    func makePolyhedron(points: [Double], pointCount: Int32, indices: [Int32], counts: [Int32], faceCount: Int32) -> OpaquePointer? {
+        SCADMakePolyhedron(points, pointCount, indices, counts, faceCount)
+    }
+    func fromTriangles(_ positions: UnsafeBufferPointer<Float>) -> OpaquePointer? {
+        SCADFromTriangles(positions.baseAddress, positions.count)
+    }
+    func makeCircle2D(r: Double, segments: Int32) -> OpaquePointer? {
+        SCADMakeCircle2D(r, segments)
+    }
+    func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer? {
+        SCADMakeSquare2D(dx, dy, centered ? 1 : 0)
+    }
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer? {
+        if let indices, let counts {
+            return SCADMakePolygon2D(points, pointCount, indices, counts, ringCount)
+        }
+        return SCADMakePolygon2D(points, pointCount, nil, nil, 0)
+    }
+    func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
+                       scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADLinearExtrude(shape2D, height, centered ? 1 : 0, twist, scaleX, scaleY, slices, token)
+    }
+    func rotateExtrude(_ shape2D: OpaquePointer, angle: Double, segments: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADRotateExtrude(shape2D, angle, segments, token)
+    }
+    func projection2D(_ shape3D: OpaquePointer, cut: Bool, token: OpaquePointer?) -> OpaquePointer? {
+        SCADProjection2D(shape3D, cut ? 1 : 0, token)
+    }
+    func offset2D(_ shape2D: OpaquePointer, delta: Double, roundJoin: Bool, segments: Int32, token: OpaquePointer?) -> OpaquePointer? {
+        SCADOffset2D(shape2D, delta, roundJoin ? 1 : 0, segments, token)
+    }
+    func transform(_ shape: OpaquePointer, matrix: [Double]) -> OpaquePointer? {
+        SCADTransform(shape, matrix)
+    }
+    func boolean(op: Int32, shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer? {
+        guard let list = SCADListCreate() else { throw ExplorerError("Not enough memory for boolean operation.") }
+        defer { SCADListFree(list) }
+        for s in shapes { SCADListAdd(list, s.ptr) }
+        return withExtendedLifetime(shapes) { SCADBoolean(op, list, token) }
+    }
+    func hull(shapes: [SCADShapeBox], token: OpaquePointer?) throws -> OpaquePointer? {
+        guard let list = SCADListCreate() else { throw ExplorerError("Not enough memory for hull.") }
+        defer { SCADListFree(list) }
+        for s in shapes { SCADListAdd(list, s.ptr) }
+        return withExtendedLifetime(shapes) { SCADHull(list, token) }
+    }
+    func minkowski(_ a: OpaquePointer, _ b: OpaquePointer, token: OpaquePointer?) -> OpaquePointer? {
+        SCADMinkowski(a, b, token)
+    }
+    func shapeIsEmpty(_ shape: OpaquePointer) -> Bool { SCADShapeIsEmpty(shape) != 0 }
+    func shapeIs2D(_ shape: OpaquePointer) -> Bool { SCADShapeIs2D(shape) != 0 }
+    func freeShape(_ shape: OpaquePointer) { SCADFreeShape(shape) }
+    func sceneCreate() -> OpaquePointer? { SCADSceneCreate() }
+    func sceneAddPart(_ scene: OpaquePointer, parent: Int32, name: String, color: Int32, leaf: OpaquePointer?) -> Int32 {
+        SCADSceneAddPart(scene, parent, name, color, leaf)
+    }
+    func sceneFree(_ scene: OpaquePointer) { SCADSceneFree(scene) }
+}
+
+private final class SCADEvaluatedScene {
+    let rawScene: OpaquePointer
+    private let backend: any SCADGeometryBackend
+    init(_ rawScene: OpaquePointer, backend: any SCADGeometryBackend) {
+        self.rawScene = rawScene
+        self.backend = backend
+    }
+    deinit { backend.sceneFree(rawScene) }
+}
 
 private final class SCADShapeBox {
     let ptr: OpaquePointer
-    init(_ ptr: OpaquePointer?) throws {
+    private let backend: any SCADGeometryBackend
+    init(_ ptr: OpaquePointer?, backend: any SCADGeometryBackend) throws {
         guard let ptr else { throw ExplorerError("Not enough memory to build OpenSCAD geometry.") }
         self.ptr = ptr
+        self.backend = backend
     }
-    var isEmpty: Bool { SCADShapeIsEmpty(ptr) != 0 }
-    var is2D: Bool { SCADShapeIs2D(ptr) != 0 }
-    deinit { SCADFreeShape(ptr) }
+    var isEmpty: Bool { backend.shapeIsEmpty(ptr) }
+    var is2D: Bool { backend.shapeIs2D(ptr) }
+    deinit { backend.freeShape(ptr) }
 }
 
 private struct SCADNodeResult {
-    let shape: SCADShapeBox
+    let shape: SCADShapeBox?
     let color: Int?
     let name: String
     let isRoot: Bool
@@ -1360,6 +1560,7 @@ private final class SCADEnv {
 }
 
 private final class SCADEvaluator {
+    private let backend: any SCADGeometryBackend
     private let folder: URL?
     private let overrides: [String: SCADValue]
     private let cancellation: CADCancellation?
@@ -1371,7 +1572,8 @@ private final class SCADEvaluator {
     private(set) var console: [String] = []
     private var rngState: UInt64 = 0x9E37_79B9_7F4A_7C15
 
-    init(folder: URL?, overrides: [String: SCADValue], cancellation: CADCancellation?) {
+    init(backend: any SCADGeometryBackend, folder: URL?, overrides: [String: SCADValue], cancellation: CADCancellation?) {
+        self.backend = backend
         self.folder = folder
         self.overrides = overrides
         self.cancellation = cancellation
@@ -1394,7 +1596,7 @@ private final class SCADEvaluator {
             "$fa": .number(12),
             "$fs": .number(2),
             "$t": .number(0),
-            "$preview": .bool(true),
+            "$preview": .bool(!backend.usesAnalyticalCurvedBRep),
             "$children": .number(0)
         ])
         let expanded = try expandIncludes(stmts, in: folder, into: rootEnv, isTopLevel: true)
@@ -1404,10 +1606,10 @@ private final class SCADEvaluator {
         let rootsOnly = collectRootMarked(nodes)
         let finalNodes = rootsOnly.isEmpty ? nodes : rootsOnly
 
-        guard let rawScene = SCADSceneCreate() else {
+        guard let rawScene = backend.sceneCreate() else {
             throw ExplorerError("Not enough memory to assemble the OpenSCAD scene.")
         }
-        let wrapped = SCADEvaluatedScene(rawScene)
+        let wrapped = SCADEvaluatedScene(rawScene, backend: backend)
         for node in finalNodes {
             emitSceneParts(node, parent: -1, inheritedColor: nil, into: rawScene)
         }
@@ -1426,15 +1628,21 @@ private final class SCADEvaluator {
         return found
     }
 
+    private func hasRenderableGeometry(_ node: SCADNodeResult) -> Bool {
+        if let shape = node.shape, !shape.isEmpty { return true }
+        return node.children.contains(where: hasRenderableGeometry)
+    }
+
     private func emitSceneParts(_ node: SCADNodeResult, parent: Int32, inheritedColor: Int?, into rawScene: OpaquePointer) {
         let color = node.color ?? inheritedColor
         if !node.children.isEmpty {
-            let groupID = SCADSceneAddPart(rawScene, parent, node.name, Int32(color ?? -1), nil)
+            guard hasRenderableGeometry(node) else { return }
+            let groupID = backend.sceneAddPart(rawScene, parent: parent, name: node.name, color: Int32(color ?? -1), leaf: nil)
             for child in node.children {
                 emitSceneParts(child, parent: groupID, inheritedColor: color, into: rawScene)
             }
-        } else if !node.shape.isEmpty {
-            _ = SCADSceneAddPart(rawScene, parent, node.name, Int32(color ?? -1), node.shape.ptr)
+        } else if let shape = node.shape, !shape.isEmpty {
+            _ = backend.sceneAddPart(rawScene, parent: parent, name: node.name, color: Int32(color ?? -1), leaf: shape.ptr)
         }
     }
 
@@ -1684,6 +1892,21 @@ private final class SCADEvaluator {
         return 0
     }
 
+    private func curvedSegments(radius: Double, env: SCADEnv) -> Int32 {
+        let explicit = explicitSegments(env)
+        if explicit > 0 || backend.usesAnalyticalCurvedBRep {
+            return explicit
+        }
+        let r = abs(radius)
+        guard r > 1e-8, r.isFinite else { return 24 }
+        let fa = max(env.vars["$fa"]?.numberValue ?? 12.0, 0.5)
+        let fs = max(env.vars["$fs"]?.numberValue ?? 2.0, 0.05)
+        let byAngle = 360.0 / fa
+        let bySize = (r * 2.0 * .pi) / fs
+        let segs = Int(ceil(min(byAngle, bySize)))
+        return Int32(min(max(segs, 24), 256))
+    }
+
     // MARK: Module Evaluation
 
     private func evalModuleCall(name: String, args: [SCADArg], children: [SCADStmt],
@@ -1718,8 +1941,8 @@ private final class SCADEvaluator {
                 return [SCADNodeResult(shape: single.shape, color: single.color, name: name,
                                        isRoot: single.isRoot, isBackground: single.isBackground, children: [])]
             }
-            let combined = try combineNodes(innerNodes, op: 0)
-            return [SCADNodeResult(shape: combined, color: nil, name: name,
+            // Keep multi-part module results as a lazy group node without eager boolean fusion.
+            return [SCADNodeResult(shape: nil, color: nil, name: name,
                                    isRoot: innerNodes.contains(where: \.isRoot),
                                    isBackground: innerNodes.allSatisfy(\.isBackground),
                                    children: innerNodes)]
@@ -1772,14 +1995,14 @@ private final class SCADEvaluator {
                     dz = v.indices.contains(2) ? (v[2].numberValue ?? 1) : 1
                 }
             }
-            let box = try SCADShapeBox(SCADMakeBox(dx, dy, dz, centered ? 1 : 0))
+            let box = try SCADShapeBox(backend.makeBox(dx: dx, dy: dy, dz: dz, centered: centered), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "cube")]
 
         case "sphere":
             let r: Double
             if let d = bound.named["d"]?.numberValue { r = d * 0.5 }
             else { r = bound.double(0, "r", default: 1.0) }
-            let box = try SCADShapeBox(SCADMakeSphere(r, explicitSegments(callScope)))
+            let box = try SCADShapeBox(backend.makeSphere(r: r, segments: curvedSegments(radius: r, env: callScope)), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "sphere")]
 
         case "cylinder":
@@ -1803,7 +2026,8 @@ private final class SCADEvaluator {
                 return baseR
             }()
             let centered = bound.named["center"]?.isTruthy ?? (bound.positional.count >= 4 ? bound.positional[3].isTruthy : false)
-            let box = try SCADShapeBox(SCADMakeCylinder(h, r1, r2, centered ? 1 : 0, explicitSegments(callScope)))
+            let segs = curvedSegments(radius: max(r1, r2), env: callScope)
+            let box = try SCADShapeBox(backend.makeCylinder(h: h, r1: r1, r2: r2, centered: centered, segments: segs), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "cylinder")]
 
         case "polyhedron":
@@ -1824,7 +2048,10 @@ private final class SCADEvaluator {
                 counts.append(Int32(ring.count))
                 for v in ring { indices.append(Int32((v.numberValue ?? 0).rounded())) }
             }
-            let box = try SCADShapeBox(SCADMakePolyhedron(pts, Int32(rawPts.count), indices, counts, Int32(counts.count)))
+            let box = try SCADShapeBox(
+                backend.makePolyhedron(points: pts, pointCount: Int32(rawPts.count), indices: indices, counts: counts, faceCount: Int32(counts.count)),
+                backend: backend
+            )
             return box.isEmpty ? [] : [leafNode(box, name: "polyhedron")]
 
         // 2D Primitives
@@ -1832,7 +2059,7 @@ private final class SCADEvaluator {
             let r: Double
             if let d = bound.named["d"]?.numberValue { r = d * 0.5 }
             else { r = bound.double(0, "r", default: 1.0) }
-            let box = try SCADShapeBox(SCADMakeCircle2D(r, explicitSegments(callScope)))
+            let box = try SCADShapeBox(backend.makeCircle2D(r: r, segments: curvedSegments(radius: r, env: callScope)), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "circle")]
 
         case "square":
@@ -1845,7 +2072,7 @@ private final class SCADEvaluator {
                     dy = v.indices.contains(1) ? (v[1].numberValue ?? 1) : 1
                 }
             }
-            let box = try SCADShapeBox(SCADMakeSquare2D(dx, dy, centered ? 1 : 0))
+            let box = try SCADShapeBox(backend.makeSquare2D(dx: dx, dy: dy, centered: centered), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "square")]
 
         case "polygon":
@@ -1870,10 +2097,16 @@ private final class SCADEvaluator {
                     counts.append(Int32(rawPaths.count))
                     for v in rawPaths { indices.append(Int32((v.numberValue ?? 0).rounded())) }
                 }
-                let box = try SCADShapeBox(SCADMakePolygon2D(pts, Int32(rawPts.count), indices, counts, Int32(counts.count)))
+                let box = try SCADShapeBox(
+                    backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: indices, counts: counts, ringCount: Int32(counts.count)),
+                    backend: backend
+                )
                 return box.isEmpty ? [] : [leafNode(box, name: "polygon")]
             }
-            let box = try SCADShapeBox(SCADMakePolygon2D(pts, Int32(rawPts.count), nil, nil, 0))
+            let box = try SCADShapeBox(
+                backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: nil, counts: nil, ringCount: 0),
+                backend: backend
+            )
             return box.isEmpty ? [] : [leafNode(box, name: "polygon")]
 
         case "text":
@@ -1923,9 +2156,10 @@ private final class SCADEvaluator {
                 }
             }
             let ptr = withExtendedLifetime((base2D, cancellation)) {
-                SCADLinearExtrude(base2D.ptr, h, centered ? 1 : 0, twist, sx, sy, slices, cancellation?.token)
+                backend.linearExtrude(base2D.ptr, height: h, centered: centered, twist: twist,
+                                      scaleX: sx, scaleY: sy, slices: slices, token: cancellation?.token)
             }
-            let box = try SCADShapeBox(ptr)
+            let box = try SCADShapeBox(ptr, backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "linear_extrude", color: firstColor(childNodes))]
 
         case "rotate_extrude":
@@ -1934,9 +2168,9 @@ private final class SCADEvaluator {
             let base2D = try combineNodes(childNodes, op: 0)
             let angle = bound.double(0, "angle", default: 360.0)
             let ptr = withExtendedLifetime((base2D, cancellation)) {
-                SCADRotateExtrude(base2D.ptr, angle, explicitSegments(callScope), cancellation?.token)
+                backend.rotateExtrude(base2D.ptr, angle: angle, segments: explicitSegments(callScope), token: cancellation?.token)
             }
-            let box = try SCADShapeBox(ptr)
+            let box = try SCADShapeBox(ptr, backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "rotate_extrude", color: firstColor(childNodes))]
 
         case "offset":
@@ -1955,10 +2189,11 @@ private final class SCADEvaluator {
                 delta = bound.double(0, "r", default: 0)
                 roundJoin = true
             }
+            let segs = roundJoin ? curvedSegments(radius: abs(delta), env: callScope) : 0
             let ptr = withExtendedLifetime((base2D, cancellation)) {
-                SCADOffset2D(base2D.ptr, delta, roundJoin ? 1 : 0, explicitSegments(callScope), cancellation?.token)
+                backend.offset2D(base2D.ptr, delta: delta, roundJoin: roundJoin, segments: segs, token: cancellation?.token)
             }
-            let box = try SCADShapeBox(ptr)
+            let box = try SCADShapeBox(ptr, backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "offset", color: firstColor(childNodes))]
 
         case "projection":
@@ -1967,9 +2202,9 @@ private final class SCADEvaluator {
             let base3D = try combineNodes(childNodes, op: 0)
             let cut = bound.bool(0, "cut", default: false)
             let ptr = withExtendedLifetime((base3D, cancellation)) {
-                SCADProjection2D(base3D.ptr, cut ? 1 : 0, cancellation?.token)
+                backend.projection2D(base3D.ptr, cut: cut, token: cancellation?.token)
             }
-            let box = try SCADShapeBox(ptr)
+            let box = try SCADShapeBox(ptr, backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "projection", color: firstColor(childNodes))]
 
         // Transforms & Color
@@ -2039,39 +2274,58 @@ private final class SCADEvaluator {
             return childNodes.map { applyColor(parsedColor, to: $0) }
 
         // CSG Booleans, Hull & Minkowski
-        case "union", "render":
+        case "union":
             let childNodes = try evalChildren(children, env: callScope)
             let active = childNodes.filter { !$0.isBackground }
             let bg = childNodes.filter(\.isBackground)
             guard !active.isEmpty else { return bg }
             if active.count == 1 { return active + bg }
-            // Preserve per-color groups if children have distinct colors and this is a plain grouping union.
+            let group = SCADNodeResult(
+                shape: nil,
+                color: nil,
+                name: "union",
+                isRoot: active.contains(where: \.isRoot),
+                isBackground: false,
+                children: active
+            )
+            return [group] + bg
+
+        case "render":
+            let childNodes = try evalChildren(children, env: callScope)
+            let active = childNodes.filter { !$0.isBackground }
+            let bg = childNodes.filter(\.isBackground)
+            guard !active.isEmpty else { return bg }
             let box = try combineNodes(active, op: 0)
-            let out = box.isEmpty ? [] : [leafNode(box, name: name, color: firstColor(active))]
+            let out = box.isEmpty ? [] : [leafNode(box, name: "render", color: firstColor(active))]
             return out + bg
 
         case "difference":
             let childNodes = try evalChildren(children, env: callScope)
             let active = childNodes.filter { !$0.isBackground }
-            let bg = childNodes.filter(\.isBackground)
+            let bg = collectBackgroundNodes(childNodes)
             guard let first = active.first else { return bg }
             if active.count == 1 { return [first] + bg }
-            let base = try flattenNodeShape(first)
-            var shapes = [base]
-            for tool in active.dropFirst() {
-                shapes.append(try flattenNodeShape(tool))
+            let base = try combineNodes([first], op: 0)
+            guard !base.isEmpty else { return bg }
+            let tools = collectLeafShapes(Array(active.dropFirst()))
+            if tools.isEmpty {
+                return [leafNode(base, name: "difference", color: first.color ?? firstColor([first]))] + bg
             }
-            let box = try booleanBox(op: 1, shapes: shapes)
+            let box = try booleanBox(op: 1, shapes: [base] + tools)
             let out = box.isEmpty ? [] : [leafNode(box, name: "difference", color: first.color ?? firstColor([first]))]
             return out + bg
 
         case "intersection":
             let childNodes = try evalChildren(children, env: callScope)
             let active = childNodes.filter { !$0.isBackground }
-            let bg = childNodes.filter(\.isBackground)
+            let bg = collectBackgroundNodes(childNodes)
             guard !active.isEmpty else { return bg }
             var shapes: [SCADShapeBox] = []
-            for n in active { shapes.append(try flattenNodeShape(n)) }
+            for n in active {
+                let s = try combineNodes([n], op: 0)
+                if s.isEmpty { return bg }
+                shapes.append(s)
+            }
             let box = try booleanBox(op: 2, shapes: shapes)
             let out = box.isEmpty ? [] : [leafNode(box, name: "intersection", color: firstColor(active))]
             return out + bg
@@ -2079,31 +2333,24 @@ private final class SCADEvaluator {
         case "hull":
             let childNodes = try evalChildren(children, env: callScope)
             let active = childNodes.filter { !$0.isBackground }
-            guard !active.isEmpty else { return [] }
-            guard let list = SCADListCreate() else { throw ExplorerError("Not enough memory for hull.") }
-            defer { SCADListFree(list) }
-            var keepAlive: [SCADShapeBox] = []
-            for n in active {
-                let s = try flattenNodeShape(n)
-                keepAlive.append(s)
-                SCADListAdd(list, s.ptr)
+            let leaves = collectLeafShapes(active)
+            guard !leaves.isEmpty else { return [] }
+            let ptr = try withExtendedLifetime(cancellation) {
+                try backend.hull(shapes: leaves, token: cancellation?.token)
             }
-            let ptr = withExtendedLifetime((keepAlive, cancellation)) {
-                SCADHull(list, cancellation?.token)
-            }
-            let box = try SCADShapeBox(ptr)
+            let box = try SCADShapeBox(ptr, backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "hull", color: firstColor(active))]
 
         case "minkowski":
             let childNodes = try evalChildren(children, env: callScope).filter { !$0.isBackground }
             guard let first = childNodes.first else { return [] }
-            var acc = try flattenNodeShape(first)
+            var acc = try combineNodes([first], op: 0)
             for next in childNodes.dropFirst() {
-                let rhs = try flattenNodeShape(next)
+                let rhs = try combineNodes([next], op: 0)
                 let ptr = withExtendedLifetime((acc, rhs, cancellation)) {
-                    SCADMinkowski(acc.ptr, rhs.ptr, cancellation?.token)
+                    backend.minkowski(acc.ptr, rhs.ptr, token: cancellation?.token)
                 }
-                acc = try SCADShapeBox(ptr)
+                acc = try SCADShapeBox(ptr, backend: backend)
             }
             return acc.isEmpty ? [] : [leafNode(acc, name: "minkowski", color: firstColor(childNodes))]
 
@@ -2144,30 +2391,47 @@ private final class SCADEvaluator {
         )
     }
 
-    private func flattenNodeShape(_ node: SCADNodeResult) throws -> SCADShapeBox {
-        if !node.shape.isEmpty || node.children.isEmpty { return node.shape }
-        return try combineNodes(node.children, op: 0)
+    private func collectLeafShapes(_ nodes: [SCADNodeResult]) -> [SCADShapeBox] {
+        var out: [SCADShapeBox] = []
+        func visit(_ node: SCADNodeResult) {
+            if node.isBackground { return }
+            if !node.children.isEmpty {
+                for c in node.children { visit(c) }
+            } else if let s = node.shape, !s.isEmpty {
+                out.append(s)
+            }
+        }
+        for n in nodes { visit(n) }
+        return out
+    }
+
+    private func collectBackgroundNodes(_ nodes: [SCADNodeResult]) -> [SCADNodeResult] {
+        var out: [SCADNodeResult] = []
+        func visit(_ node: SCADNodeResult) {
+            if node.isBackground {
+                out.append(node)
+            } else {
+                for c in node.children { visit(c) }
+            }
+        }
+        for n in nodes { visit(n) }
+        return out
     }
 
     private func combineNodes(_ nodes: [SCADNodeResult], op: Int32) throws -> SCADShapeBox {
-        var shapes: [SCADShapeBox] = []
-        for n in nodes {
-            let s = try flattenNodeShape(n)
-            if !s.isEmpty { shapes.append(s) }
-        }
+        let shapes = collectLeafShapes(nodes)
         if shapes.count == 1 && op == 0 { return shapes[0] }
         return try booleanBox(op: op, shapes: shapes)
     }
 
     private func booleanBox(op: Int32, shapes: [SCADShapeBox]) throws -> SCADShapeBox {
-        guard !shapes.isEmpty else { return try SCADShapeBox(SCADMakeBox(0, 0, 0, 0)) }
-        guard let list = SCADListCreate() else { throw ExplorerError("Not enough memory for boolean operation.") }
-        defer { SCADListFree(list) }
-        for s in shapes { SCADListAdd(list, s.ptr) }
-        let ptr = withExtendedLifetime((shapes, cancellation)) {
-            SCADBoolean(op, list, cancellation?.token)
+        guard !shapes.isEmpty else {
+            return try SCADShapeBox(backend.makeBox(dx: 0, dy: 0, dz: 0, centered: false), backend: backend)
         }
-        return try SCADShapeBox(ptr)
+        let ptr = try withExtendedLifetime(cancellation) {
+            try backend.boolean(op: op, shapes: shapes, token: cancellation?.token)
+        }
+        return try SCADShapeBox(ptr, backend: backend)
     }
 
     private func transformNodes(_ nodes: [SCADNodeResult], matrix: [Double]) throws -> [SCADNodeResult] {
@@ -2175,12 +2439,12 @@ private final class SCADEvaluator {
     }
 
     private func transformSingle(_ node: SCADNodeResult, matrix: [Double]) throws -> SCADNodeResult {
-        let transformedShape: SCADShapeBox
-        if node.shape.isEmpty {
-            transformedShape = node.shape
+        let transformedShape: SCADShapeBox?
+        if let s = node.shape, !s.isEmpty {
+            let ptr = withExtendedLifetime(s) { backend.transform(s.ptr, matrix: matrix) }
+            transformedShape = try SCADShapeBox(ptr, backend: backend)
         } else {
-            let ptr = withExtendedLifetime(node.shape) { SCADTransform(node.shape.ptr, matrix) }
-            transformedShape = try SCADShapeBox(ptr)
+            transformedShape = nil
         }
         let transformedChildren = try node.children.map { try transformSingle($0, matrix: matrix) }
         return SCADNodeResult(
@@ -2284,10 +2548,8 @@ private final class SCADEvaluator {
         if ext == "stl" {
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             let positions = try STLReader.read(data)
-            let ptr = positions.withUnsafeBufferPointer { buf in
-                SCADFromTriangles(buf.baseAddress, buf.count)
-            }
-            return try SCADShapeBox(ptr)
+            let ptr = positions.withUnsafeBufferPointer { backend.fromTriangles($0) }
+            return try SCADShapeBox(ptr, backend: backend)
         }
         if ext == "3mf" {
             let surfaces = try ThreeMFReader.read(url)
@@ -2295,10 +2557,8 @@ private final class SCADEvaluator {
             for s in surfaces {
                 s.positions.withFloats { all.append(contentsOf: $0) }
             }
-            let ptr = all.withUnsafeBufferPointer { buf in
-                SCADFromTriangles(buf.baseAddress, buf.count)
-            }
-            return try SCADShapeBox(ptr)
+            let ptr = all.withUnsafeBufferPointer { backend.fromTriangles($0) }
+            return try SCADShapeBox(ptr, backend: backend)
         }
         if CADReader.handles(url.lastPathComponent) {
             let cad = try CADReader.read(url, cancellation: cancellation)
@@ -2306,10 +2566,8 @@ private final class SCADEvaluator {
             for s in cad.surfaces {
                 s.positions.withFloats { all.append(contentsOf: $0) }
             }
-            let ptr = all.withUnsafeBufferPointer { buf in
-                SCADFromTriangles(buf.baseAddress, buf.count)
-            }
-            return try SCADShapeBox(ptr)
+            let ptr = all.withUnsafeBufferPointer { backend.fromTriangles($0) }
+            return try SCADShapeBox(ptr, backend: backend)
         }
         throw ExplorerError("OpenSCAD import() supports STL, 3MF, STEP and IGES files (“\(url.lastPathComponent)”).")
     }
@@ -2444,7 +2702,8 @@ private final class SCADEvaluator {
                 totalPts += 1
             }
         }
-        return try SCADShapeBox(SCADMakePolygon2D(flatPts, Int32(totalPts), indices, counts, Int32(counts.count)))
+        let ptr = backend.makePolygon2D(points: flatPts, pointCount: Int32(totalPts), indices: indices, counts: counts, ringCount: Int32(counts.count))
+        return try SCADShapeBox(ptr, backend: backend)
     }
 
     // MARK: Expression Evaluation
