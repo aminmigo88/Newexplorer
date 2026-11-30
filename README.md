@@ -312,6 +312,10 @@ Notes:
 
 ## Version history
 
+### 0.15.25 (build 25)
+
+Text editor saves verify the opened file identity and original bytes before publishing. A conflicting edit stays open. A single rename publishes the complete edit.
+
 ### 0.15.22 (build 22)
 
 - **Preview now & Browse archive** when opening files from other apps: inspect incoming STEP, DXF, 3D, text, PDF or media files in the viewer — or browse inside an incoming ZIP, RAR, TAR, TGZ or ISO — without saving a copy to a folder first.

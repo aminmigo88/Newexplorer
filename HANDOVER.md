@@ -11,6 +11,10 @@
 
 ## Current work
 
+### Editor save safety · 0.15.25 (25)
+
+Based on PR #21. The editor checks a coordinated file revision and uses same-directory atomic rename. Regression cases cover stale bytes, a same-content replacement, removal, a folder, a symlink, cancellation and successive saves. Review independently before integrating into the OpenSCAD branch. Test build 25 on disposable local and iCloud files. Simulator and IPA results belong to the branch run. Physical verification is pending.
+
 Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplorer/pull/18) (`0.12.0`), [#19](https://github.com/aminmigo88/Newexplorer/pull/19) (`0.13.0`) and [#20](https://github.com/aminmigo88/Newexplorer/pull/20) (`0.14.0` build 20) into `main` (`d468d68`) after confirming build 20 fixed the RAR issue on iPhone 17 Pro Max, and selected the **Everyday File-Manager Polish & Bug Sweep** scope for `v0.15.0` on `dev/v0.15.0`.
 
 ### Build 21 — Everyday file-manager polish & bug sweep (`dev/v0.15.0`)

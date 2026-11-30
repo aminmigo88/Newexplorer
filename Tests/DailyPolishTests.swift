@@ -222,6 +222,58 @@ final class DailyPolishTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testEditorRejectsStaleBytesRecreatedFilesFoldersAndLinks() throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let target = root.appendingPathComponent("original.cfg")
+        let original = Data("abc".utf8)
+        try original.write(to: target)
+        let doc = try PlainTextFile.load(target)
+        let changed = Data("xyz".utf8)
+        try changed.write(to: target)
+        XCTAssertThrowsError(try PlainTextFile.save("draft", to: target, document: doc))
+        XCTAssertEqual(try Data(contentsOf: target), changed)
+
+        let moved = root.appendingPathComponent("moved")
+        try Files.fm.moveItem(at: target, to: moved)
+        XCTAssertThrowsError(try PlainTextFile.save("draft", to: target, document: doc))
+        XCTAssertFalse(Files.fm.fileExists(atPath: target.path))
+        try original.write(to: target)
+        XCTAssertThrowsError(try PlainTextFile.save("draft", to: target, document: doc))
+        XCTAssertEqual(try Data(contentsOf: target), original)
+
+        try Files.fm.removeItem(at: target)
+        try Files.fm.createDirectory(at: target, withIntermediateDirectories: false)
+        let child = target.appendingPathComponent("keep")
+        try changed.write(to: child)
+        XCTAssertThrowsError(try PlainTextFile.save("draft", to: target, document: doc))
+        XCTAssertEqual(try Data(contentsOf: child), changed)
+        try Files.fm.removeItem(at: target)
+        try Files.fm.createSymbolicLink(at: target, withDestinationURL: moved)
+        XCTAssertThrowsError(try PlainTextFile.save("draft", to: target, document: doc))
+        XCTAssertEqual(try Data(contentsOf: moved), changed)
+    }
+
+    func testCancelledSavePreservesOriginalAndSubsequentSavesUseNewVersion() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let file = root.appendingPathComponent("test.cfg")
+        try Data("one".utf8).write(to: file)
+        let doc = try PlainTextFile.load(file)
+        let cancelled = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try PlainTextFile.save("cancelled", to: file, document: doc)
+        }
+        do { _ = try await cancelled.value; XCTFail("Expected cancellation") }
+        catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: file), Data("one".utf8))
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: root.path), ["test.cfg"])
+        let next = try PlainTextFile.save("two", to: file, document: doc)
+        try PlainTextFile.save("three", to: file, document: next)
+        XCTAssertThrowsError(try PlainTextFile.save("old draft", to: file, document: doc))
+        XCTAssertEqual(try PlainTextFile.load(file).text, "three")
+    }
+
     @MainActor func testPlainTextEditorPreservesEncodingLineEndingsAndOriginalOnFailure() async throws {
         let base = try Files.workspace()
         defer { try? Files.fm.removeItem(at: base) }
