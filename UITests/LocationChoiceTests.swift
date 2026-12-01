@@ -19,10 +19,16 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.buttons["list-shares"].exists, app.debugDescription)
         app.buttons["Cancel"].tap()
 
-        photos.tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let alert = springboard.alerts.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        for _ in 1...3 {
+            if !photos.isHittable {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            }
+            if photos.isHittable { photos.tap() }
+            if alert.waitForExistence(timeout: 8) { break }
+        }
+        XCTAssertTrue(alert.exists)
         let deny = alert.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Allow"))
             .matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Don")).firstMatch
         XCTAssertTrue(deny.exists)

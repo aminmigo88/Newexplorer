@@ -26,13 +26,22 @@ struct TransferStopped: Error {}
 // Shared with a running transfer: bytes finished so far and the Cancel flag.
 final class TransferMeter: @unchecked Sendable {
     private let lock = NSLock()
+    private let parent: TransferMeter?
     private var done: Int64 = 0
     private var stopped = false
+    init(parent: TransferMeter? = nil) { self.parent = parent }
     func add(_ bytes: Int64) { lock.lock(); done += bytes; lock.unlock() }
     var bytes: Int64 { lock.lock(); defer { lock.unlock() }; return done }
     func cancel() { lock.lock(); stopped = true; lock.unlock() }
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    var isCancelled: Bool {
+        lock.lock()
+        let local = stopped
+        lock.unlock()
+        return local || (parent?.isCancelled == true)
+    }
     func check() throws { if isCancelled { throw CancellationError() } }
+    // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
+    func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
 }
 
 // Turns the running total a transfer callback reports into the bytes added since the last call.
@@ -240,7 +249,7 @@ enum Transfer {
             if entry.inCloud { try await download(source, keep: origin) }
             local = source
         } else {
-            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter)
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
         }
         try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: true, replacing: replacing) { stage in
             try await withExtendedLifetimeAsync(origin) {

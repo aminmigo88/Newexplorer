@@ -1,8 +1,10 @@
+import Darwin
 import Foundation
 import Photos
 
 enum FileAction {
     case createFolder(String)
+    case createFile(String)
     case rename(Entry, String)
     case delete([Entry])
 }
@@ -17,7 +19,7 @@ enum FileActions {
             guard let root = await Places.shared.root(place) else { throw ExplorerError("Open the top of \(place.title) first.") }
             let appFolders = "App folders can’t be renamed or deleted here. Long-press one to rename or remove it from the list."
             switch action {
-            case .createFolder:
+            case .createFolder, .createFile:
                 break
             case let .rename(entry, _):
                 guard entry.placeRole == .rootItem else { throw ExplorerError(appFolders) }
@@ -38,12 +40,15 @@ enum FileActions {
                         switch action {
                         case let .createFolder(name):
                             try Files.fm.createDirectory(at: parent.appendingPathComponent(try safeName(name)), withIntermediateDirectories: false)
+                        case let .createFile(name):
+                            let normalized = try PlainTextFile.normalizedNewName(name)
+                            let target = parent.appendingPathComponent(normalized)
+                            guard !Files.fm.fileExists(atPath: target.path) else { throw ExplorerError("That name already exists.") }
+                            try Data().write(to: target, options: .atomic)
                         case let .rename(entry, name):
                             let old = parent.appendingPathComponent(try safeName(entry.name))
                             let new = parent.appendingPathComponent(try safeName(name))
-                            if old.path == new.path { return }
-                            guard !Files.fm.fileExists(atPath: new.path) else { throw ExplorerError("That name already exists.") }
-                            try Files.fm.moveItem(at: old, to: new)
+                            try renameLocal(from: old, to: new)
                         case let .delete(entries):
                             for entry in entries {
                                 let url = parent.appendingPathComponent(try safeName(entry.name))
@@ -58,13 +63,12 @@ enum FileActions {
             switch action {
             case let .createFolder(name):
                 try await server.client.createDirectory(atPath: server.child(path, try Transfer.windowsName(name)))
+            case .createFile:
+                throw ExplorerError("Create the text file in a folder on this iPhone, then copy it to the share.")
             case let .rename(entry, name):
-                _ = try Transfer.windowsName(name)
-                if entry.name == name { return nil }
-                if try await server.entries(path).contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
-                    throw ExplorerError("That name already exists.")
-                }
-                try await server.client.moveItem(atPath: server.child(path, entry.name), toPath: server.child(path, name))
+                let siblings = try await server.entries(path).map(\.name)
+                try await renameOnShare(entry, to: name, siblings: siblings,
+                                        remote: SMBDirectory(server: server, path: path), in: ShareFolder(server, path))
             case let .delete(entries):
                 for entry in entries { try await server.client.removeItem(atPath: server.child(path, try safeName(entry.name))) }
             }
@@ -80,6 +84,61 @@ enum FileActions {
                 PHAssetChangeRequest.deleteAssets(assets)
             }
             return nil
+        }
+    }
+
+    static func createTextFile(named requested: String, at location: Location) async throws -> (url: URL, keep: AnyObject) {
+        switch location {
+        case let .folder(grant, folder):
+            let url = try await Task.detached {
+                try withExtendedLifetime(grant) { try PlainTextFile.create(named: requested, in: folder) }
+            }.value
+            return (url, grant)
+        case let .place(place):
+            guard let root = await Places.shared.root(place) else { throw ExplorerError("Open the top of \(place.title) first.") }
+            let url = try await Task.detached {
+                try withExtendedLifetime(root) { try PlainTextFile.create(named: requested, in: root.url) }
+            }.value
+            return (url, root)
+        default:
+            throw ExplorerError("Open a folder on this iPhone to create a text file.")
+        }
+    }
+
+    static func renameLocal(from old: URL, to new: URL) throws {
+        if old.path == new.path { return }
+        if Files.fm.fileExists(atPath: new.path) {
+            guard sameFile(old, new) else { throw ExplorerError("That name already exists.") }
+            if Darwin.rename(old.path, new.path) == 0 { return }
+            let temp = old.deletingLastPathComponent().appendingPathComponent(".NX-rename-" + UUID().uuidString)
+            try Files.fm.moveItem(at: old, to: temp)
+            do { try Files.fm.moveItem(at: temp, to: new) } catch {
+                try? Files.fm.moveItem(at: temp, to: old)
+                throw error
+            }
+            return
+        }
+        try Files.fm.moveItem(at: old, to: new)
+    }
+
+    private static func sameFile(_ a: URL, _ b: URL) -> Bool {
+        guard let first = (try? a.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier,
+              let second = (try? b.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier else { return false }
+        return first.isEqual(second)
+    }
+
+    static func renameOnShare(_ entry: Entry, to name: String, siblings: [String], remote: RecoveryDirectory,
+                              in folder: ShareFolder, recovery: ShareRecovery = .shared) async throws {
+        _ = try Transfer.windowsName(name)
+        let current = try safeName(entry.name)
+        if current == name { return }
+        if siblings.contains(where: { $0 != current && $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            throw ExplorerError("That name already exists.")
+        }
+        if current.caseInsensitiveCompare(name) == .orderedSame {
+            try await recovery.renameCaseOnly(in: folder, remote: remote, from: current, to: name)
+        } else {
+            try await remote.rename(current, to: name)
         }
     }
 

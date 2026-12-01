@@ -240,6 +240,24 @@ enum Location {
         default: return nil
         }
     }
+    func sameContainer(as other: Location) -> Bool {
+        switch (self, other) {
+        case let (.folder(_, a), .folder(_, b)):
+            return Files.samePath(a, b)
+        case let (.share(sa, pa), .share(sb, pb)):
+            return (sa === sb || (sa.host.caseInsensitiveCompare(sb.host) == .orderedSame
+                                  && sa.name.caseInsensitiveCompare(sb.name) == .orderedSame))
+                && Share.samePath(pa, pb)
+        case let (.archive(ra, ia), .archive(rb, ib)):
+            return Files.samePath(ra.url, rb.url) && ia == ib
+        case let (.place(a), .place(b)):
+            return a == b
+        case let (.photos(a), .photos(b)):
+            return a == b
+        default:
+            return false
+        }
+    }
 }
 
 struct Entry: Identifiable {
@@ -375,7 +393,10 @@ struct ListOrder: Equatable {
 // Send drops a copy into the other pane only where a paste makes sense:
 // not into Photos, iCloud Drive, a file selection, or the folder the file is already in.
 enum SendRule {
-    @MainActor static func allows(_ destination: Location, sourceFolder: URL?) -> Bool {
+    @MainActor static func allows(_ destination: Location, sourceFolder: URL?, origin: Location? = nil) -> Bool {
+        if let origin, case .share = origin, case .share = destination, destination.sameContainer(as: origin) {
+            return false
+        }
         switch destination {
         case .photos, .selectedFiles, .archive: return false
         case .share: return true

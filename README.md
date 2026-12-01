@@ -1,8 +1,8 @@
 # Newexplorer
 
-A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP and IGES models open in a 3D view, and a storage review finds duplicate files and empty folders.
+A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.14.0 (build 20)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.16.27 (build 27)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -88,10 +88,11 @@ What you can do in each:
 
 ### Viewer and Info
 
-- Tap a file, photo or video to open it. Photos fit the screen and zoom with two fingers or a double tap. Videos play in the system player, and other files open in Quick Look.
+- Tap a file, photo or video to open it. Photos fit the screen and zoom with two fingers or a double tap. Videos play in the system player, plain-text, config, code and G-code files open in a built-in text viewer with Find, and other files open in Quick Look.
+- For editable local text, config, G-code or HTML/SVG files up to 10 MB, tap the pencil button in the viewer (or long-press the row and choose **Edit text**) to edit and save atomically while preserving encoding and line endings.
 - Swipe left or right for the next or previous file in the list, in the order shown. In the 3D view, use the ‹ › buttons instead.
 - **Send to** *(the other pane's address)* copies the item there in one tap, the same as Copy and Paste. **Share** opens the share sheet.
-- **ⓘ Info** shows the name, kind, size, dates and where the item is.
+- **ⓘ Info** shows the name, kind, size, dates, where the item is, and **SHA-256** and **MD5** checksums (calculated automatically up to 64 MB and on demand for larger files).
   - Photos add dimensions, camera, lens, focal length, aperture, shutter speed, ISO, date taken and location.
   - Videos add duration, resolution and frame rate.
   - For a folder (long-press, then **Info**), it shows the total size and how many files and folders it holds.
@@ -124,11 +125,12 @@ What you can do in each:
 
 ### 3D models
 
-- Tap a `.stl`, `.obj`, `.3mf`, `.step`/`.stp` or `.iges`/`.igs` file anywhere: on the iPhone, in a Files folder, on a Windows share or inside an archive. It opens in Newexplorer's 3D view, fitted to the screen and seen from the front, a little from above.
+- Tap a `.stl`, `.obj`, `.3mf`, `.step`/`.stp`, `.iges`/`.igs` or `.scad` file anywhere: on the iPhone, in a Files folder, on a Windows share or inside an archive. It opens in Newexplorer's 3D view, fitted to the screen and seen from the front, a little from above.
 - One finger turns the model, two fingers move it, pinch zooms, and double-tap fits it back.
 - One finger turns the model, so swiping to the next file is off in the 3D view. The ‹ and › buttons at the sides go to the previous and next file.
 - Files up to 500 MB (STEP and IGES up to 200 MB) and 6 million triangles open. A STEP or IGES model that needs more triangles is shown coarser.
-- STEP and IGES files are read with [Open CASCADE Technology](https://github.com/Open-Cascade-SAS/OCCT) 7.9.3. A big one takes a while to open.
+- STEP and IGES models are read and meshed with [Open CASCADE Technology](https://github.com/Open-Cascade-SAS/OCCT) 7.9.3. A big one takes a while to open.
+- **OpenSCAD (`.scad`)**: renders 3D previews, Customizer slider updates and `.stl` exports interactively with [Manifold](https://github.com/elalish/manifold) + [Clipper2](https://github.com/AngusJohnson/Clipper2), and builds analytical ISO-10303-21 B-Rep CAD solids on demand via Open CASCADE 7.9.3 when exporting **`.step`** or **`.stp`**. Includes a **3D | Code** switch, in-place code editing (**Edit text**), interactive **Parameters** (OpenSCAD Customizer sliders, toggles, choices and vectors with optional **Save Parameter Values to `.scad` File**), **Inspect** (assembly tree, X/Y/Z dimensions and two-point surface measurement), and **Export** to **`.step`**, **`.stp`** and binary **`.stl`** — both inside the viewer and from a local file's long-press **Export 3D model** menu.
 
 | File | Shown |
 |---|---|
@@ -136,9 +138,9 @@ What you can do in each:
 | 3MF, including objects made of parts in other files (as slicers save them) | ✅ |
 | 3MF colors | ⚠️ the colors stored in the model; filament colors a slicer keeps in its own settings aren't used, so those parts show in light gray-blue |
 | OBJ | ✅ with its materials and textures when their files are in the same folder |
-| STEP/STP and IGES/IGS solids and surfaces | ✅ in light gray-blue; curved faces are made of small flat triangles |
+| STEP/STP and IGES/IGS solids and surfaces | ✅ STEP keeps original surface colors and assembly tree; curved faces are made of small flat triangles |
 | IGES wireframes and loose curves | ✅ as lines |
-| STEP and IGES colors | ⚠️ not used, so everything shows in light gray-blue |
+| OpenSCAD (`.scad`) | ✅ fast Manifold 3D CSG preview, 2D extrusions/offsets, `hull()`, `text()`, colors, `include`/`use`, Customizer parameters, and export to `.step`, `.stp`, and `.stl` |
 
 ### Copy, Cut, Paste and Send
 
@@ -166,7 +168,7 @@ What you can do in each:
 
 ### Saving files from other apps
 
-- In another app's share sheet, choose Newexplorer (Open in or Copy to). A sheet asks where to save: **App files**, or the location shown in pane A or B when it can take the files. Photos takes only images and videos.
+- In another app's share sheet, choose Newexplorer (Open in or Copy to). Choose **Preview now** (or **Browse archive** for a single ZIP, RAR, TAR, TGZ or ISO) to inspect the file immediately without saving a copy first, or save to **App files** or an open pane location that accepts it. Photos takes only images and videos.
 - iOS's temporary Inbox copy is removed afterwards.
 
 ### Reopening where you were
@@ -183,16 +185,16 @@ What you can do in each:
   - **Refresh** and **Show hidden files**
   - **Sort by** Name, Date, Size or Kind. Pick the current order again to reverse it.
   - **Select visible items** and **Clear selection**
-  - **Compress selected items…**, **New folder** and **Delete selected…** (asks first)
+  - **Compress selected items…**, **New folder**, **New text file** and **Delete selected…** (asks first)
   - **Find duplicates and empty folders**
 - Folders stay on top, and each pane keeps its own order. Photos keeps its own order: newest first by default, and no Size.
-- Long-press an item to rename or delete it.
+- Long-press an item to edit text, rename or delete it.
 - The ⚙︎ menu shows the version and has **Clear temporary transfer files**.
 
 ### Storage review
 
-- **Find duplicates and empty folders** (in App files and Files folders) lists files with identical contents (same size and SHA-256), the space their extra copies take, and empty folders.
-- It only reports. Delete the copies you don't want in the browser. Identical contents alone don't tell you which copy is safe to delete, and a scan can download cloud files.
+- **Find duplicates and empty folders** works in **On My iPhone** and **iCloud Drive** roots (scanning their top-level items plus added app folders while skipping undownloaded iCloud stubs) as well as **App files** and **Files folders**. It lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files**, and **Empty folders**.
+- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass.
 
 ## Permissions
 
@@ -243,10 +245,10 @@ Keep the same bundle ID for every update. iOS treats a different bundle ID as a 
 
 The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
 
-1. It builds Open CASCADE 7.9.3 for iPhone and simulator with `Scripts/build_occt.sh`, or takes it from the Actions cache. The first build takes about an hour; the cache is used until that script changes.
+1. It prepares the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.14.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.14.0-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/v0.16.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.16.24-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -254,7 +256,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_citadel.sh` to prepare the pinned SFTP client.
+1. Clone the repository and run `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -275,7 +277,8 @@ Notes:
   - LibArchive 0.1.6 for reading archives (BSD)
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
   - Citadel 0.12.1 for SSH and SFTP (MIT)
-- Open CASCADE Technology 7.9.3 reads STEP and IGES files (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
+- Manifold 3.0.1 (Apache-2.0) and Clipper2 1.5.2 (Boost-1.0) evaluate interactive OpenSCAD 3D CSG previews, 2D offsets and STL exports (`Scripts/prepare_manifold.sh`).
+- Open CASCADE Technology 7.9.3 reads STEP and IGES files and exports OpenSCAD B-Rep `.step`/`.stp` CAD solids (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
   Their licenses are in `App/ThirdPartyNotices.txt`, which ships inside the app.
 
@@ -283,15 +286,16 @@ Notes:
 
 - **Unit tests** cover:
   - copying, streaming and cancelling, name conflicts, moves and unique names
-  - folder Info, ZIPs, archive browsing and extraction
+  - folder Info, SHA-256 and MD5 checksums, ZIPs, archive browsing and extraction
+  - plain-text, config and G-code viewing, creating and atomic editing
   - the On My iPhone and iCloud Drive lists and their deletes, and picked files
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
-  - share paths, and two connections to the same share
+  - share paths, case-only renames, and two connections to the same share
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
-  - STEP and IGES: a box from each, an IGES wireframe, and files that aren't CAD
-  - subfolder search, reopening the exact folder, receiving files, file icons and the storage scan
+  - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
+  - subfolder search, reopening the exact folder, receiving files, file icons and interactive storage review
 - **UI tests** cover:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
@@ -306,9 +310,42 @@ Notes:
 - iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
 - Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
 - Drag and drop between panes isn't included. With it, taps, long presses and the Files picker failed in every simulator test run.
-- In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and STEP and IGES colors aren't used.
+- In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.16.27 (build 27)
+
+OpenSCAD previews accept grouped arithmetic in polygon coordinates and allow larger finite coordinate calculations. Loop and geometry limits still apply, and cancellation interrupts expression evaluation.
+
+### 0.16.26 (build 26)
+
+Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves check the opened revision before atomically publishing new contents.
+
+### 0.16.24 (build 24)
+
+- **Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export**:
+  - Opening `.scad` files, updating **Parameters** sliders, editing `.scad` code and exporting **`.stl`** now run on **Manifold 3.0.1 + Clipper2 1.5.2** with lazy module/union grouping instead of single-threaded Open CASCADE B-Rep booleans — cutting complex multi-hole/offset `.scad` 3D load times from ~1 minute to well under a second.
+  - **Export STEP (`.step`)** and **Export STP (`.stp`)** evaluate Open CASCADE 7.9.3 B-Rep solids on demand with multi-threaded booleans (`SetRunParallel`), Clipper2-accelerated complex 2D offsets/projections, lazy tool-list flattening and single-pass leaf face unification.
+
+### 0.16.23 (build 23)
+
+- **OpenSCAD (`.scad`) 3D viewer, Customizer & CAD export**:
+  - `.scad` files now open in a dedicated 3D B-Rep viewer powered by Open CASCADE Technology 7.9.3 with a **3D | Code** switch, in-place **Edit text** with live re-rendering, and **Inspect** (module assembly tree, X/Y/Z dimensions and two-point surface distance).
+  - Supports OpenSCAD expressions, variables, list comprehensions, user `function` and `module` definitions with `children()`, `include <...>` / `use <...>` from the same folder, 3D primitives (`cube`, `sphere`, `cylinder`, `polyhedron`, `import` of STL/3MF/STEP/IGES), 2D primitives (`circle`, `square`, `polygon`, `text` via CoreText outlines), `linear_extrude` (including twist and scale), `rotate_extrude`, `offset` (analytic circular fillets and miters), `projection`, transforms (`translate`, `rotate`, `scale`, `mirror`, `multmatrix`), CSG (`union`, `difference`, `intersection`, `hull`, `minkowski`), colors, and `#`/`%`/`*`/`!` modifiers.
+  - **Parameters (OpenSCAD Customizer)**: discovers top-level parameters (`/* [Section] */`, slider ranges `[min:step:max]`, dropdown choices, toggles, numbers, strings and vectors), updates the 3D model live, and optionally writes updated parameter defaults back into the `.scad` file.
+  - **Export to `.step`, `.stp`, and `.stl`**: exports ISO-10303-21 AP214 B-Rep `.step`/`.stp` solids (preserving analytic surfaces, part names and colors) and binary `.stl` meshes either next to local `.scad` files (from the viewer **Export** menu or long-press **Export 3D model**) or via the iOS Share sheet for read-only sources.
+
+### 0.15.22 (build 22)
+
+- **Preview now & Browse archive** when opening files from other apps: inspect incoming STEP, DXF, 3D, text, PDF or media files in the viewer — or browse inside an incoming ZIP, RAR, TAR, TGZ or ISO — without saving a copy to a folder first.
+- **Built-in plain-text, config and G-code viewer and editor**: view and edit `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini`, `.toml`, `.yaml`, `.json`, `.xml`, `.csv`, `.gcode`, `.nc` and source files up to 10 MB with Find, **New text file** in the ⋯ menu, **Edit text** in the viewer and row menu, line-ending and BOM/encoding preservation, and staged atomic saves.
+- **Multi-root & batch-delete Storage review**: **Find duplicates and empty folders** now runs directly on **On My iPhone** and **iCloud Drive** roots (including added app folders, deduplicating overlapping grants and skipping undownloaded iCloud stubs) as well as local folders, lists the top 25 **Largest files**, supports **Select extra copies** (keeping one clean original per group) and **Select all empty folders**, previews files on tap, and removes all ticked items in a single **Delete selected…** pass.
+- **SHA-256 and MD5 checksums in ⓘ Info**: single-pass streaming checksums with copyable hex digests (calculated automatically up to 64 MB and on demand for larger files).
+- **Bug fixes**:
+  - Case-only renames (`readme.txt` → `README.txt`) now work on local case-insensitive APFS volumes and Windows SMB shares (with crash-safe recovery on SMB disconnect).
+  - Long-pressing a row and choosing **Delete…** targets only that row without overwriting existing multi-selection ticks.
+  - Subfolder search (**Subfolders**) groups swipeable viewer neighbours by actual folder identity instead of display note text, **Send to** skips the same SMB folder when open in both panes, and archive/Photos → SMB copies count transfer progress bytes once instead of twice.
 
 ### 0.14.0 (build 20)
 
