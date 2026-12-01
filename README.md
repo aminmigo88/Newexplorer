@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.17.28 (build 28)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.29 (build 29)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -262,7 +262,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
+1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -319,6 +319,11 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.29 (build 29)
+- Ordinary file and folder Rename now uses a sheet. Both rename editors give the text room above and below its baseline and wrap long names.
+- SMB speed test reports transfer call counts, session settings, local stream time, SMB call time and final flush. Request counts describe application calls. Wire-level limits may reduce a request.
+- To compare raw TCP throughput on the same LAN, run `py -3 Scripts/lan_peer.py` on the Windows share host, then select **Test LAN connection** in the SMB speed test. The peer listens on TCP 49729 until Ctrl+C. It transfers memory buffers and accepts no file paths. Repeat at 32 and 128 MiB and compare whole-run speeds in each direction.
 
 ### 0.17.28 (build 28)
 

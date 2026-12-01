@@ -364,7 +364,7 @@ enum Transfer {
         }
         return name
     }
-    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter) async throws {
+    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil) async throws {
         try meter.check()
         let path = server.child(parent, try safeName(entry.name))
         if entry.isFolder {
@@ -376,7 +376,7 @@ enum Transfer {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
             let counter = ByteCounter()
             do {
-                try await server.client.downloadItem(atPath: path, to: output, progress: { bytes, _ in
+                try await server.client.downloadItem(atPath: path, to: output, trace: trace, progress: { bytes, _ in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -394,6 +394,7 @@ enum Transfer {
         let bytes: Int64
         let uploadSeconds: TimeInterval
         let downloadSeconds: TimeInterval
+        var diagnostics = ""
         var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
         var downloadRate: Double { Double(bytes) / max(downloadSeconds, 0.001) }
     }
@@ -446,24 +447,25 @@ enum Transfer {
         return try await ShareRecovery.shared.withBenchmarkStage(in: ShareFolder(server, path), remote: remote) { stage in
             try meter.check()
             await phase("Uploading to Windows…")
+            let log = BenchmarkLog()
             let start = ProcessInfo.processInfo.systemUptime
-            try await upload(source, server: server, path: server.child(path, stage), meter: meter)
+            try await upload(source, server: server, path: server.child(path, stage), meter: meter, trace: { log.append("Upload", $0) })
             let uploadSeconds = ProcessInfo.processInfo.systemUptime - start
             try meter.check()
             await phase("Downloading from Windows…")
             let entry = Entry(id: stage, name: stage, isFolder: false, bytes: bytes, date: nil)
             let downloadStart = ProcessInfo.processInfo.systemUptime
-            try await download(entry, server: server, from: path, to: target, meter: meter)
+            try await download(entry, server: server, from: path, to: target, meter: meter, trace: { log.append("Download", $0) })
             let downloadSeconds = ProcessInfo.processInfo.systemUptime - downloadStart
             await phase("Verifying data and cleaning up…")
             let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
             guard expected == actual else { throw ExplorerError("The downloaded test data did not match its SHA-256 checksum.") }
             try meter.check()
-            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, downloadSeconds: downloadSeconds)
+            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, downloadSeconds: downloadSeconds, diagnostics: log.text)
         }
     }
 
-    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter) async throws {
+    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil) async throws {
         try meter.check()
         let info = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
         if info.isDirectory == true {
@@ -474,7 +476,7 @@ enum Transfer {
         } else {
             let counter = ByteCounter()
             do {
-                try await server.client.uploadItem(at: url, toPath: path, progress: { bytes in
+                try await server.client.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -488,5 +490,20 @@ enum Transfer {
                 throw ExplorerError("The uploaded file size could not be verified.")
             }
         }
+    }
+}
+
+private final class BenchmarkLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ direction: String, _ summary: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(direction + "\n" + summary)
+    }
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.joined(separator: "\n\n")
     }
 }

@@ -1,0 +1,161 @@
+diff --git a/AMSMB2/AMSMB2.swift b/AMSMB2/AMSMB2.swift
+index 63a7126..9fe4c29 100644
+--- a/AMSMB2/AMSMB2.swift
++++ b/AMSMB2/AMSMB2.swift
+@@ -1272,7 +1272,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+        - completionHandler: closure will be run after uploading is completed.
+      */
+     open func uploadItem(
+-        at url: URL, toPath: String, progress: WriteProgressHandler,
++        at url: URL, toPath: String, trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler,
+         completionHandler: SimpleCompletionHandler
+     ) {
+         with(completionHandler: completionHandler) { client in
+@@ -1286,7 +1286,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+                 )
+             }
+ 
+-            try self.write(client: client, from: stream, toPath: toPath, progress: progress)
++            try self.write(client: client, from: stream, toPath: toPath, trace: trace, progress: progress)
+         }
+     }
+ 
+@@ -1302,11 +1302,11 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+            User must return `true` if they want to continuing or `false` to abort copying.
+      */
+     open func uploadItem(
+-        at url: URL, toPath: String, progress: WriteProgressHandler
++        at url: URL, toPath: String, trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler
+     ) async throws {
+         try await withCheckedThrowingContinuation { continuation in
+             uploadItem(
+-                at: url, toPath: toPath, progress: progress,
++                at: url, toPath: toPath, trace: trace, progress: progress,
+                 completionHandler: asyncHandler(continuation)
+             )
+         }
+@@ -1327,7 +1327,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+        - completionHandler: closure will be run after uploading is completed.
+      */
+     open func downloadItem(
+-        atPath path: String, to url: URL, progress: ReadProgressHandler,
++        atPath path: String, to url: URL, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler,
+         completionHandler: SimpleCompletionHandler
+     ) {
+         with(completionHandler: completionHandler) { client in
+@@ -1338,7 +1338,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+                     "Could not create Stream from given URL, or given URL is not a local file."
+                 )
+             }
+-            try self.read(client: client, path: path, to: stream, progress: progress)
++            try self.read(client: client, path: path, to: stream, trace: trace, progress: progress)
+         }
+     }
+ 
+@@ -1356,11 +1356,11 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+            User must return `true` if they want to continuing or `false` to abort copying.
+      */
+     open func downloadItem(
+-        atPath path: String, to url: URL, progress: ReadProgressHandler
++        atPath path: String, to url: URL, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler
+     ) async throws {
+         try await withCheckedThrowingContinuation { continuation in
+             downloadItem(
+-                atPath: path, to: url, progress: progress,
++                atPath: path, to: url, trace: trace, progress: progress,
+                 completionHandler: asyncHandler(continuation)
+             )
+         }
+@@ -1660,8 +1660,15 @@ extension SMB2Manager {
+ 
+     private func read(
+         client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
+-        to stream: OutputStream, progress: ReadProgressHandler
++        to stream: OutputStream, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler
+     ) throws {
++        let clock = { trace == nil ? 0.0 : ProcessInfo.processInfo.systemUptime }
++        var timings = TransferTimings()
++        let session = trace == nil ? "" : (try client.withThreadSafeContext { context in
++            let s = context.pointee
++            return String(format: "Dialect 0x%04X · read/write max %u/%u B · initial credits %d · sign %d · seal %d", s.dialect, s.max_read_size, s.max_write_size, s.credits, Int(s.sign), Int(s.seal))
++        })
++        defer { trace?(session + "\n" + timings.summary) }
+         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+         let filesize = try Int64(file.fstat().smb2_size)
+         let length = range.upperBound - range.lowerBound
+@@ -1677,7 +1684,9 @@ extension SMB2Manager {
+                     break
+                 }
+ 
++                let begin = clock()
+                 let data = try file.read(length: prefCount)
++                let received = clock()
+                 if data.isEmpty {
+                     break
+                 }
+@@ -1687,6 +1696,7 @@ extension SMB2Manager {
+                         .EIO, description: "Inconsistency in reading from SMB file handle."
+                     )
+                 }
++                if trace != nil { timings.record(requested: prefCount, actual: written, remote: received - begin, local: clock() - received) }
+                 sent += Int64(written)
+                 shouldContinue = progress?(sent, size) ?? true
+             }
+@@ -1695,8 +1705,15 @@ extension SMB2Manager {
+ 
+     private func write(
+         client: SMB2Client, from stream: InputStream, toPath: String,
+-        offset: Int64? = nil, chunkSize: Int = 0, progress: WriteProgressHandler
++        offset: Int64? = nil, chunkSize: Int = 0, trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler
+     ) throws {
++        let clock = { trace == nil ? 0.0 : ProcessInfo.processInfo.systemUptime }
++        var timings = TransferTimings()
++        let session = trace == nil ? "" : (try client.withThreadSafeContext { context in
++            let s = context.pointee
++            return String(format: "Dialect 0x%04X · read/write max %u/%u B · initial credits %d · sign %d · seal %d", s.dialect, s.max_read_size, s.max_write_size, s.credits, Int(s.sign), Int(s.seal))
++        })
++        defer { trace?(session + "\n" + timings.summary) }
+         let file: SMB2FileHandle
+         if let offset {
+             try client.truncate(toPath, toLength: .init(offset))
+@@ -1710,11 +1727,14 @@ extension SMB2Manager {
+ 
+         try stream.withOpenStream {
+             while true {
++                let begin = clock()
+                 let segment = try stream.readData(maxLength: chunkSize)
+                 if segment.isEmpty {
+                     break
+                 }
++                let loaded = clock()
+                 let written = try file.pwrite(data: segment, offset: UInt64(offset ?? 0) + totalWritten)
++                if trace != nil { timings.record(requested: segment.count, actual: written, remote: clock() - loaded, local: loaded - begin) }
+                 if written != segment.count {
+                     throw POSIXError(
+                         .EIO, description: "Inconsistency in writing to SMB file handle."
+@@ -1732,6 +1752,25 @@ extension SMB2Manager {
+             }
+         }
+ 
++        let begin = clock()
+         try file.fsync()
++        timings.flush = clock() - begin
++    }
++}
++
++private struct TransferTimings {
++    var count = 0, requested = 0, actual = 0
++    var smb = 0.0, localIO = 0.0, longest = 0.0, flush = 0.0
++    mutating func record(requested: Int, actual: Int, remote: Double, local: Double) {
++        count += 1
++        self.requested += requested
++        self.actual += actual
++        smb += remote
++        localIO += local
++        longest = max(longest, remote)
++    }
++    var summary: String {
++        String(format: "%d data calls · requested/returned %lld/%lld B\nSMB %.3f s (longest %.3f s) · local stream %.3f s · flush %.3f s",
++               count, Int64(requested), Int64(actual), smb, longest, localIO, flush)
+     }
+ }

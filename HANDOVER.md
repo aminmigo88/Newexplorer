@@ -14,6 +14,12 @@
 
 ## Current work
 
+### Build 29 (0.17.29) · Rename layout and transfer diagnostics
+
+Branched from Build 28 a99d83a. Amine tested build 28 on iPhone 17 Pro Max. The two SMB benchmark directions, speed/ETA, Delta and Brave automatic names and persistent folder permissions passed. File/folder Rename showed clipped tops and bottoms of letters with the keyboard open. A regular item previously used a system alert while shortcut aliases used a sheet. Check accented capitals and descenders in both editors on device.
+
+Build 28 branch CI passed. The independent PR attempt had two unexpected UI failures (Files picker and photo viewer) and its retry was cancelled. Keep existing assertions. The device baseline was 32 MiB in 35.33/35.34 s with verified digest and cleanup. The ISO meter advanced from 16.8 to 25.2 MB. Build 29 keeps transfer scheduling and recovery intact; benchmark tracing separates file reads/writes from SMB request time and the final upload flush. Compare three runs per size and direction against the raw LAN peer and a normal copy. Record physical results before choosing any optimization or merging #26.
+
 ### Build 28 (0.17.28) · Transfer diagnostics and app-folder names
 
 Owner approved this milestone on 2026-12-01. Separate development branch `dev/v0.17.0` from consolidated main `0d15de3`. Changes split into rolling ETA, recoverable SMB speed test, and app-folder aliases; version, build, package and tests updated together.

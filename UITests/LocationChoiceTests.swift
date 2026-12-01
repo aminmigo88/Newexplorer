@@ -73,6 +73,19 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["item-A-Downloads"].tap()
         XCTAssertTrue(app.buttons["item-A-inside.txt"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["item-A-inside.txt"].press(forDuration: 1)
+        app.buttons["Rename"].tap()
+        let field = app.descendants(matching: .any).matching(identifier: "item-rename-name").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        field.typeText("gyp")
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Rename with keyboard and descenders"
+        capture.lifetime = .keepAlways
+        add(capture)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["item-A-inside.txt"].exists)
         let up = app.buttons.matching(identifier: "arrow.up").firstMatch
         up.tap()
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
