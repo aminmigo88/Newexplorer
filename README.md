@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.16.27 (build 27)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.28 (build 28)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -56,7 +56,7 @@ What you can do in each:
 
 - Choose **On My iPhone** or **iCloud Drive** in a pane's location menu. The first time, tap **Open the top of On My iPhone** (or iCloud Drive) and press **Open** at the top level in Files.
 - iOS gives an app only the items stored directly at that top level. Each app's folder (in iCloud Drive, for example Pages) is a separate grant, so tap **Add app folders** and tick the ones you want, several at a time when the picker allows.
-- Both panes share the list, and it stays after a relaunch. Long-press an added folder for **Rename in list** or **Remove from list**. Neither changes the folder itself.
+- Both panes share the list, and it stays after a relaunch. If iOS supplies only the name `Documents`, NewExplorer offers an optional friendly display name with a small contents preview. Long-press an added folder for **Rename in list** or **Remove from list**. The larger rename sheet changes only the saved shortcut name, not the folder or its permissions.
 - iCloud files that aren't downloaded show a cloud icon and download when you open or copy them.
 
 ### Files folders and single files
@@ -150,8 +150,14 @@ What you can do in each:
 - Copies go straight into the destination under a hidden `.NX-` name and get their real name when complete. On the same drive, files are cloned instantly; elsewhere they're copied in 4 MB chunks.
 - When a name is taken, choose **Replace**, **Keep both** (adds a number) or **Skip**, the same for all remaining items, or **Stop**. Replace keeps the old item as a hidden backup until the new one has its name, so a dropped connection doesn't lose it.
 - If a paste fails, or you cancel or stop it, the clipboard keeps only the items that weren't finished, and **Paste here** carries on from there.
-- The bar under the panes shows MB and percent and has **Cancel**. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
+- The bar under the panes shows MB, percent, rolling effective transfer speed and estimated time remaining when the byte total is known. It has **Cancel** and suppresses the ETA during a conflict, stall or unknown-size operation. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
 - Long-press an item for **Send to** *(the other pane's address)*, **Share**, **Info**, **Rename**, **Delete…**, **Extract here** and **Create ZIP**. Send isn't offered when the other pane shows Photos, iCloud Drive, Selected files, an archive or the item's own folder.
+
+### SMB speed test
+
+- Connect to a writable Windows share in either pane, open the pane's ⋯ menu and select **SMB speed test…**. Choose 16, 32, 64 or 128 MiB and start.
+- The benchmark uploads and downloads random data through the existing SMB connection, verifies the round-trip SHA-256 and deletes its own temporary file. Cancel is available; if cleanup is interrupted, reopen the same shared folder with the same account to reconcile the journal.
+- Results report each direction in MB/s and Mbps. This measures effective SMB throughput, including storage/cache and protocol overhead, not raw Wi-Fi or internet speed. Compare with a separate LAN benchmark under the same conditions.
 
 ### Archives
 
@@ -247,7 +253,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 
 1. It prepares the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.16.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+3. On `main` and `dev/v0.17.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
 4. It uploads the artifact **Newexplorer-v0.16.24-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
@@ -313,6 +319,12 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.28 (build 28)
+
+- Live effective transfer rate and rolling countdown for known-size copy/move operations; conflict, stall and finalization states.
+- Bidirectional SMB benchmark using the same upload/download implementation, random temporary payload, SHA-256 verification and durable cleanup journal.
+- Improved app-folder name lookup, optional aliases for unidentified Documents folders, larger rename sheet with contents preview and independent saved shortcut identities.
 
 ### 0.16.27 (build 27)
 

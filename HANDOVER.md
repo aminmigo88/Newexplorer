@@ -10,7 +10,21 @@
 | 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
 | 0.16.0 | OpenSCAD (`.scad`) 3D B-Rep viewer, **3D \| Code** switch, Customizer parameter controls, and export to `.step`, `.stp`, and `.stl`. |
 
+| 0.17.0 | Live transfer speed and ETA; bidirectional SMB throughput test; app-folder alias detection and rename UI. |
+
 ## Current work
+
+### Build 28 (0.17.28) · Transfer diagnostics and app-folder names
+
+Owner approved this milestone on 2026-12-01. Separate development branch `dev/v0.17.0` from consolidated main `0d15de3`. Changes split into rolling ETA, recoverable SMB speed test, and app-folder aliases; version, build, package and tests updated together.
+
+- Transfer ETA: rolling 5-second rate from existing byte meter; minimum measurement window; unknown-size, stalled, conflict, cancellation and finishing states; adjust expected byte budget when skipped or metadata-only items complete. Effective rate is not raw link speed, and clones/renames may not yield a meaningful speed.
+- SMB speed test: pane ⋯ menu on a writable share; 16/32/64/128 MiB random data, existing upload/download routines, elapsed times, SHA-256 round trip, cancellation and recoverable journal cleanup. No existing file is overwritten or published. A disconnect can leave a journaled .NX staging file until the same folder is reopened. Compare against a separate raw LAN benchmark; SFTP benchmark not implemented.
+- App folders: public URL metadata, filesystem display name and conservative provider identifier inference. Unresolved Documents names prompt for a friendly shortcut alias after picker dismissal, with per-folder contents examples. Existing names/grants are preserved. Separate UUIDs/bookmarks remain independent. Larger rename sheet changes only the alias.
+- Regression coverage: rate/ETA and stall recovery; random payload and digest; benchmark cleanup on success, cancellation and reconnect; independent Documents aliases and bookmark persistence; conservative identifier parsing. Existing picker UI test accepts the new optional naming step without suppressing assertions.
+- Validation: candidate not yet compiled or verified on physical iPhone. CI must pass and package the unsigned IPA before installation. On device test both SMB directions, cancellation and cleanup, large-file ETA, Delta/Brave aliases, rename and access after relaunch. No direct Windows throughput or iOS metadata measurements on candidate. Hold merge until owner approval.
+
+
 
 ### Build 27 (0.16.27) · OpenSCAD preview fixes
 
@@ -22,9 +36,9 @@ Based on build 26. Fixed grouped coordinates after commas and separated the 300,
 
 **Physical Files picker regression check (2026-12-01, owner-reported, installed Build 27, iPhone 17 Pro Max / iOS 27.2.1):** PASS — picker opens normally; On My iPhone root opens; adding external app folders works; external folder opens in pane B; folder access survives app restart. All five checks passed. The separate single-file picker test was not explicitly exercised in this manual checklist.
 
-**Main CI:** [Run 46635968319](https://github.com/aminmigo88/Newexplorer/actions/runs/46635968319), attempt 1: 90 passed, one failed, zero skipped. `LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()` failed in `showOnMyIPhone(in:)` while searching for the simulator fixture; the diagnostic hierarchy showed the app's own panes rather than the system picker. Attempt 2 requested and running when recorded. Device results support a simulator/UI automation reliability issue; precise cause remains unconfirmed. Keep the test enabled and investigate its picker navigation/presentation if repeated; do not change production file access solely to silence this failure.
+**Main CI:** [Run 46635968319](https://github.com/aminmigo88/Newexplorer/actions/runs/46635968319), attempt 1: 90 passed, one failed, zero skipped. `LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()` failed in `showOnMyIPhone(in:)` while searching for the simulator fixture; the diagnostic hierarchy showed the app's own panes rather than the system picker. Attempt 2 subsequently completed successfully. Device results support a simulator/UI automation reliability issue; precise cause remains unconfirmed. Keep the test enabled and investigate its picker navigation/presentation if repeated; do not change production file access solely to silence this failure.
 
-**Additional device feedback (2026-12-01, Build 27):** Adding GarageBand shows its app name, while Delta and Brave appear as `Documents`; both third-party folders open, and changing one saved display name does not change the other. The native `Name in list` alert text field is too cramped for comfortable editing. `Places.displayName(for:)` currently checks container/localized metadata and a `#`-prefixed provider identifier, otherwise uses the last path component; the precise metadata returned for these apps is not yet measured. `Places.rename` uses the individual saved UUID and leaves the bookmark unchanged. Proposed follow-up, pending approval: improve public-API name resolution with diagnostic evidence, prompt for a friendly alias only when unresolved (support multiple independent folders), and replace the rename alert with a roomy focused editor; preserve existing manually assigned names and grants. Add regressions for separate Documents folders and name persistence.
+**Additional device feedback (2026-12-01, Build 27):** Adding GarageBand shows its app name, while Delta and Brave appear as `Documents`; both third-party folders open, and changing one saved display name does not change the other. The native `Name in list` alert text field is too cramped for comfortable editing. `Places.displayName(for:)` currently checks container/localized metadata and a `#`-prefixed provider identifier, otherwise uses the last path component; the precise metadata returned for these apps is not yet measured. `Places.rename` uses the individual saved UUID and leaves the bookmark unchanged. Approved Build 28 follow-up: improve public-API name resolution with diagnostic evidence, prompt for a friendly alias only when unresolved (support multiple independent folders), and replace the rename alert with a roomy focused editor; preserve existing manually assigned names and grants. Add regressions for separate Documents folders and name persistence.
 
 ### Build 26 (0.16.26) · Editor safety on the OpenSCAD branch
 

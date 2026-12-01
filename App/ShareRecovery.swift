@@ -106,6 +106,32 @@ actor ShareRecovery {
         } catch { /* The durable record is reconciled on the next successful listing. */ }
     }
 
+    // A benchmark only ever owns its unique staging file; nothing is published or replaced.
+    // The durable upload record also allows recovery after cancellation, disconnection or app termination.
+    func withBenchmarkStage<T>(in folder: ShareFolder, remote: RecoveryDirectory,
+                               run: (String) async throws -> T) async throws -> T {
+        try await recover(in: folder, remote: remote)
+        let id = UUID()
+        let record = Record(id: id, folder: folder, name: "Benchmark-" + id.uuidString,
+                            upload: true, replacing: false)
+        // Fail before writing if an unexpected existing path matches our staging name.
+        let existing = try await remote.names()
+        guard !existing.contains(where: {
+            $0.caseInsensitiveCompare(record.stage) == .orderedSame
+        }) else { throw ExplorerError("The temporary speed-test filename already exists.") }
+        try save(record)
+        active.insert(record.id)
+        defer { active.remove(record.id) }
+        let result: Result<T, Error>
+        do { result = .success(try await run(record.stage)) }
+        catch { result = .failure(error) }
+        do { try await reconcile(record, remote) }
+        catch {
+            throw ExplorerError("Speed-test cleanup is pending. Reopen this shared folder to recover the temporary file. " + error.localizedDescription)
+        }
+        return try result.get()
+    }
+
     func renameCaseOnly(in folder: ShareFolder, remote: RecoveryDirectory, from original: String, to name: String) async throws {
         try await recover(in: folder, remote: remote)
         let source = try safeName(original)

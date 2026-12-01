@@ -46,6 +46,11 @@ final class Pane: ObservableObject {
     @Published private(set) var savedFolderName: String?
     @Published var bookmarkWarning: String?
     @Published var info: String?
+    private var newFolderAliases: [FolderAliasRequest] = []
+    func takeFolderAliases() -> [FolderAliasRequest] {
+        defer { newFolderAliases = [] }
+        return newFolderAliases
+    }
     @Published var selecting = false
     // Photos keep their own order, newest first unless changed.
     @Published private(set) var fileSort: ListOrder
@@ -319,6 +324,7 @@ final class Pane: ObservableObject {
     }
     func addToPlace(_ place: Place, _ urls: [URL]) async {
         let result = await Places.shared.add(urls, to: place)
+        newFolderAliases.append(contentsOf: result.aliases)
         await open(.place(place))
         var parts: [String] = []
         if result.added > 0 { parts.append(result.added == 1 ? "Added 1 folder." : "Added \(result.added) folders.") }
@@ -447,6 +453,10 @@ struct ExplorerView: View {
     @State private var incomingPreview: IncomingPreview?
     @State private var incomingPreviewDiscard: [URL]?
     @State private var editingFile: TextEditorRequest?
+    @State private var shareSpeed: ShareSpeedRequest?
+    @State private var folderAliasSession: FolderAliasSession?
+    @State private var pendingFolderAliases: [FolderAliasRequest] = []
+    @State private var pickerShowing = false
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
@@ -542,10 +552,19 @@ struct ExplorerView: View {
             for tab in tabs.entries { await tab.pane.start() }
         }
         .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
-        .sheet(item: $picker) { request in
+        .sheet(item: $picker, onDismiss: {
+            pickerShowing = false
+            presentFolderAliases()
+        }) { request in
             FilesPicker(mode: request.mode) { urls in
                 picker = nil
-                request.pane.finishPicking(urls, mode: request.mode)
+                if let task = request.pane.finishPicking(urls, mode: request.mode) {
+                    Task {
+                        await task.value
+                        pendingFolderAliases.append(contentsOf: request.pane.takeFolderAliases())
+                        presentFolderAliases()
+                    }
+                }
             }
         }
         .conflictQuestion(transfers)
@@ -580,6 +599,15 @@ struct ExplorerView: View {
             }
         }
         .sheet(item: $editingFile) { TextEditorSheet(request: $0) }
+        .sheet(item: $shareSpeed) { ShareSpeedSheet(request: $0) }
+        .sheet(item: $folderAliasSession, onDismiss: { presentFolderAliases() }) { FolderAliasSheet(session: $0) }
+    }
+
+    private func presentFolderAliases() {
+        guard !pickerShowing, picker == nil, folderAliasSession == nil, !pendingFolderAliases.isEmpty else { return }
+        let requests = pendingFolderAliases
+        pendingFolderAliases = []
+        folderAliasSession = FolderAliasSession(requests: requests)
     }
 
     private var currentActivePane: Pane {
@@ -592,7 +620,16 @@ struct ExplorerView: View {
     private func pane(_ model: Pane, label: String) -> some View {
         let other = model === first ? second : first
         return PaneView(pane: model, other: other, label: label, canPaste: shelf != nil,
-                        pick: { picker = FilesPickerRequest(mode: $0, pane: model) },
+                        canTestSpeed: !transfers.running && !working && shareSpeed == nil,
+                        testSpeed: { server, path in
+                            guard !transfers.running, !working, shareSpeed == nil else { return }
+                            shareSpeed = ShareSpeedRequest(server: server, path: path)
+                        },
+                        renameAlias: { request in
+                            pendingFolderAliases.append(request)
+                            presentFolderAliases()
+                        },
+                        pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
                             shelf = Shelf(from: model.location, items: model.listed.filter { model.marked.contains($0.id) }, move: move,
                                           homes: model.found == nil ? [:] : model.homes)
@@ -665,7 +702,7 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard !transfers.running else { return }
+        guard !transfers.running, shareSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil
@@ -705,7 +742,7 @@ struct ExplorerView: View {
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
-        guard let selection = shelf else { return }
+        guard shareSpeed == nil, let selection = shelf else { return }
         shelf = nil
         let destination = pane.location
         transferStatus = nil
@@ -721,7 +758,7 @@ struct ExplorerView: View {
         }
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
-        guard !items.isEmpty else { return }
+        guard shareSpeed == nil, !items.isEmpty else { return }
         let origin = source.location, destination = target.location
         transferStatus = nil
         transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
@@ -884,6 +921,9 @@ struct PaneView: View {
     @ObservedObject var other: Pane
     let label: String
     let canPaste: Bool
+    let canTestSpeed: Bool
+    let testSpeed: (Share, String) -> Void
+    let renameAlias: (FolderAliasRequest) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
     let copy: (Bool) -> Void
@@ -913,8 +953,6 @@ struct PaneView: View {
     @State private var creatingFile = false
     @State private var newFileName = ""
     @State private var deleteTargets: [Entry] = []
-    @State private var listNaming: Entry?
-    @State private var listName = ""
     @State private var downloading: String?
 
     private var local: Bool { if case .folder = pane.location { return true }; return false }
@@ -1107,6 +1145,10 @@ struct PaneView: View {
                 } label: { Image(systemName: "arrow.up") }.disabled(pane.location.parent == nil).accessibilityLabel("Parent folder")
                 Menu {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
+                    if case let .share(server, path) = pane.location {
+                        Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
+                            .disabled(!canTestSpeed || pane.busy)
+                    }
                     Toggle("Show hidden files", isOn: $pane.showHidden)
                     if !photosTop {
                         Menu {
@@ -1236,8 +1278,7 @@ struct PaneView: View {
                             } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
                                 if role == .savedFolder || role == .unavailable {
                                     Button("Rename in list", systemImage: "pencil") {
-                                        listName = row.name
-                                        listNaming = row
+                                        if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
                                     }
                                     Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
                                         places.remove(row, from: place)
@@ -1349,13 +1390,6 @@ struct PaneView: View {
                 .disabled(newFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
             Text("Adds .txt when no file extension is entered.")
-        }
-        .alert("Name in list", isPresented: Binding(get: { listNaming != nil }, set: { if !$0 { listNaming = nil } })) {
-            TextField("Name", text: $listName)
-            Button("Cancel", role: .cancel) { }
-            Button("Save") {
-                if let row = listNaming, let place = currentPlace { places.rename(row, in: place, to: listName) }
-            }.disabled(listName.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         .onChange(of: places.revision) { _, _ in
             if currentPlace != nil { Task { await pane.reload() } }

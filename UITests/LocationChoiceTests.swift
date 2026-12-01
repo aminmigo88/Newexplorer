@@ -64,6 +64,10 @@ final class LocationChoiceTests: XCTestCase {
             XCTContext.runActivity(named: "Tapping a folder while adding opened it") { _ in }
         }
         open(confirm, until: addedFolder, in: app)
+        // If iOS returned an unidentified Documents folder, keep the default shortcut name.
+        let keepName = app.buttons["alias-keep-name"]
+        if keepName.waitForExistence(timeout: 5) && keepName.isHittable { keepName.tap() }
+        XCTAssertTrue(addedFolder.waitForExistence(timeout: 10))
         XCTContext.runActivity(named: "Added folder shows as \(addedFolder.identifier)") { _ in }
         addedFolder.tap()
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
@@ -292,6 +296,12 @@ final class LocationChoiceTests: XCTestCase {
         for attempt in 1...3 {
             if confirm.exists && confirm.isEnabled { confirm.tap() }
             if target.waitForExistence(timeout: 6) { return }
+            // The optional alias sheet may hide the row until the user chooses its name.
+            let keep = app.buttons["alias-keep-name"]
+            if keep.exists && keep.isHittable {
+                keep.tap()
+                if target.waitForExistence(timeout: 6) { return }
+            }
             XCTContext.runActivity(named: "Pick not delivered on attempt \(attempt)") { _ in }
         }
         XCTFail("The pick never reached the pane. " + app.debugDescription)
