@@ -1236,10 +1236,10 @@ private final class SCADParser {
         return .list(items)
     }
 
-    private func isComprehensionStarter() -> Bool {
-        if case let .ident(w) = current {
+    private func isComprehensionStarter(at offset: Int = 0) -> Bool {
+        if case let .ident(w) = peek(offset) {
             if w == "each" { return true }
-            if (w == "for" || w == "if" || w == "let") && peek() == .lparen { return true }
+            if (w == "for" || w == "if" || w == "let") && peek(offset + 1) == .lparen { return true }
         }
         return false
     }
@@ -1295,7 +1295,8 @@ private final class SCADParser {
                 return .forLoop(bindings: initBinds, body: try parseListItem())
             }
         }
-        if match(.lparen), isComprehensionStarter() {
+        if current == .lparen && isComprehensionStarter(at: 1) {
+            advance()
             let inner = try parseListItem()
             try expect(.rparen, "‘)’")
             return inner

@@ -2,6 +2,20 @@ import XCTest
 @testable import Newexplorer
 
 final class SCADTests: XCTestCase {
+    func testGroupedCoordinatesInPolygon() throws {
+        let source = """
+        radius = 3;
+        linear_extrude(height = 2)
+            polygon(points = [[0, 0], [(radius + 1) * 2, (radius - 1) * 3], [0, 6]]);
+        """
+        let result = try SCADDocument.evaluate(source: source, folder: nil)
+        XCTAssertGreaterThan(result.model.triangleCount, 0)
+        let bounds = result.model.extent
+        XCTAssertEqual(bounds.high.x - bounds.low.x, 8, accuracy: 0.01)
+        XCTAssertEqual(bounds.high.y - bounds.low.y, 6, accuracy: 0.01)
+        XCTAssertEqual(bounds.high.z - bounds.low.z, 2, accuracy: 0.01)
+    }
+
     func testSCADRoutingAndIcons() {
         XCTAssertTrue(SCADDocument.handles("enclosure.scad"))
         XCTAssertTrue(SCADDocument.handles("MOUNT.SCAD"))
