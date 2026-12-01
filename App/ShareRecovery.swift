@@ -115,7 +115,8 @@ actor ShareRecovery {
         let record = Record(id: id, folder: folder, name: "Benchmark-" + id.uuidString,
                             upload: true, replacing: false)
         // Fail before writing if an unexpected existing path matches our staging name.
-        guard try await !remote.names().contains(where: {
+        let existing = try await remote.names()
+        guard !existing.contains(where: {
             $0.caseInsensitiveCompare(record.stage) == .orderedSame
         }) else { throw ExplorerError("The temporary speed-test filename already exists.") }
         try save(record)

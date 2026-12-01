@@ -1,6 +1,19 @@
 import Foundation
 import FileProvider
 
+struct FolderAliasRequest: Identifiable {
+    let id: String
+    let place: Place
+    let name: String
+    let original: String
+    let suggested: Bool
+}
+
+struct FolderAliasSession: Identifiable {
+    let id = UUID()
+    let requests: [FolderAliasRequest]
+}
+
 // The On My iPhone and iCloud Drive lists that both panes share. Files returns only
 // the top-level folder of each location, and every app folder shown inside it is a
 // separate grant, so the list combines the saved top level with the app folders the
@@ -20,13 +33,15 @@ final class Places: ObservableObject {
     struct AddResult {
         var added = 0, already = 0, failed = 0
         var roots: [Place] = []
+        var aliases: [FolderAliasRequest] = []
     }
 
     @Published private(set) var revision = 0
     private var roots: [Place: Saved] = [:]
     private var folders: [Place: [Saved]] = [:]
 
-    private init() { load() }
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults; load() }
 
     func root(_ place: Place) -> FolderGrant? { roots[place]?.grant }
     func hasRoot(_ place: Place) -> Bool { root(place) != nil }
@@ -55,17 +70,34 @@ final class Places: ObservableObject {
             }
             let grant = FolderGrant(url, place: place, isPlaceRoot: false)
             guard let bookmark = try? grant.bookmark() else { result.failed += 1; continue }
-            grant.title = await Self.displayName(for: url)
-            folders[place, default: []].append(Saved(id: UUID().uuidString, name: grant.title ?? url.lastPathComponent, bookmark: bookmark, grant: grant))
+            let title = await Self.displayName(for: url)
+            grant.title = title
+            let id = UUID().uuidString
+            folders[place, default: []].append(Saved(id: id, name: title, bookmark: bookmark, grant: grant))
+            if Self.needsAlias(title) {
+                result.aliases.append(FolderAliasRequest(id: id, place: place, name: title,
+                                                         original: url.lastPathComponent, suggested: true))
+            }
             result.added += 1
         }
         save()
         return result
     }
 
+    func aliasRequest(for row: Entry, in place: Place) -> FolderAliasRequest? {
+        guard let saved = folders[place]?.first(where: { "saved:" + $0.id == row.id }) else { return nil }
+        return FolderAliasRequest(id: saved.id, place: place, name: saved.name,
+                                  original: saved.grant?.url.lastPathComponent ?? "Unavailable", suggested: false)
+    }
+
     func rename(_ row: Entry, in place: Place, to name: String) {
+        guard let request = aliasRequest(for: row, in: place) else { return }
+        rename(id: request.id, in: place, to: name)
+    }
+
+    func rename(id: String, in place: Place, to name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, let index = folders[place]?.firstIndex(where: { "saved:" + $0.id == row.id }) else { return }
+        guard !name.isEmpty, let index = folders[place]?.firstIndex(where: { $0.id == id }) else { return }
         folders[place]?[index].name = name
         folders[place]?[index].grant?.title = name
         save()
@@ -163,15 +195,35 @@ final class Places: ObservableObject {
     }
 
     // App folders come back as their "Documents" folder, so look for the name Files shows.
+    nonisolated static func needsAlias(_ name: String) -> Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Documents") == .orderedSame
+    }
+
     static func displayName(for url: URL) async -> String {
         let name = url.lastPathComponent
-        let values = try? url.resourceValues(forKeys: [.localizedNameKey, .ubiquitousItemContainerDisplayNameKey])
-        if name == "Documents", let container = values?.ubiquitousItemContainerDisplayName, !container.isEmpty { return container }
-        if let localized = values?.localizedName, !localized.isEmpty, localized != name { return localized }
-        if name == "Documents", let identifier = await providerItemIdentifier(for: url), identifier.hasPrefix("#") {
-            return readableName(bundleID: String(identifier.dropFirst()))
+        let values = try? url.resourceValues(forKeys: [.localizedNameKey, .ubiquitousItemContainerDisplayNameKey, .nameKey])
+        let metadata = [values?.ubiquitousItemContainerDisplayName, values?.localizedName,
+                        values?.name, FileManager.default.displayName(atPath: url.path)]
+        for value in metadata.compactMap({ $0 }) {
+            let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty, candidate != name, !needsAlias(candidate) else { continue }
+            // Container names describe the app, not an arbitrary subfolder in its Documents.
+            if needsAlias(name) || candidate == values?.localizedName { return candidate }
         }
+        if needsAlias(name), let identifier = await providerItemIdentifier(for: url),
+           let resolved = nameFromProviderIdentifier(identifier) { return resolved }
         return name
+    }
+
+    // Only interpret the documented local-app style identifier; opaque IDs and UUID paths are not names.
+    nonisolated static func nameFromProviderIdentifier(_ identifier: String) -> String? {
+        guard identifier.hasPrefix("#") else { return nil }
+        let bundle = String(identifier.dropFirst())
+        let parts = bundle.split(separator: ".", omittingEmptySubsequences: false)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
+        guard parts.count >= 3, parts.allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
+        let name = readableName(bundleID: bundle)
+        return needsAlias(name) ? nil : name
     }
 
     // On My iPhone identifies an app's folder as "#" followed by the app's bundle ID.
@@ -192,7 +244,7 @@ final class Places: ObservableObject {
     }
 
     private func load() {
-        let store = UserDefaults.standard.dictionary(forKey: Self.storeKey) ?? [:]
+        let store = defaults.dictionary(forKey: Self.storeKey) ?? [:]
         for place in Place.allCases {
             let entry = store[place.rawValue] as? [String: Any] ?? [:]
             if let data = entry["root"] as? Data {
@@ -228,7 +280,7 @@ final class Places: ObservableObject {
             entry["folders"] = (folders[place] ?? []).map { ["id": $0.id, "name": $0.name, "bookmark": $0.bookmark] as [String: Any] }
             store[place.rawValue] = entry
         }
-        UserDefaults.standard.set(store, forKey: Self.storeKey)
+        defaults.set(store, forKey: Self.storeKey)
     }
 }
 

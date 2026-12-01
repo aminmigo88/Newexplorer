@@ -351,3 +351,52 @@ extension TransferTests {
         XCTAssertEqual(sections[1].rows.first { $0.label == "Dimensions" }?.value, "3 × 2")
     }
 }
+
+
+extension TransferTests {
+    @MainActor func testIndependentDocumentAliasesKeepTheirBookmarksAcrossRestore() async throws {
+        let base = try Files.workspace()
+        let suite = "NX-Alias-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? Files.fm.removeItem(at: base)
+        }
+        let a = base.appendingPathComponent("A/Documents")
+        let b = base.appendingPathComponent("B/Documents")
+        for folder in [a, b] {
+            try Files.fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try Data([1]).write(to: a.appendingPathComponent("one.bin"))
+        try Data([2]).write(to: b.appendingPathComponent("two.bin"))
+        let places = Places(defaults: defaults)
+        let result = await places.add([a, b], to: .onMyIPhone)
+        XCTAssertEqual(result.added, 2)
+        XCTAssertEqual(result.aliases.count, 2)
+        let first = try XCTUnwrap(result.aliases.first)
+        let second = try XCTUnwrap(result.aliases.last)
+        XCTAssertNotEqual(first.id, second.id)
+        places.rename(id: first.id, in: first.place, to: "Delta")
+        let afterFirst = try await places.entries(for: .onMyIPhone)
+        XCTAssertEqual(afterFirst.first { $0.id == "saved:" + second.id }?.name, "Documents")
+        places.rename(id: second.id, in: second.place, to: "Brave")
+        let restored = Places(defaults: defaults)
+        let rows = try await restored.entries(for: .onMyIPhone)
+        XCTAssertEqual(rows.first { $0.id == "saved:" + first.id }?.name, "Delta")
+        XCTAssertEqual(rows.first { $0.id == "saved:" + second.id }?.name, "Brave")
+        let firstGrant = try XCTUnwrap(restored.folderGrant(id: first.id, in: .onMyIPhone))
+        let secondGrant = try XCTUnwrap(restored.folderGrant(id: second.id, in: .onMyIPhone))
+        XCTAssertTrue(Files.samePath(firstGrant.url, a))
+        XCTAssertTrue(Files.samePath(secondGrant.url, b))
+        XCTAssertEqual(try Data(contentsOf: firstGrant.url.appendingPathComponent("one.bin")), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: secondGrant.url.appendingPathComponent("two.bin")), Data([2]))
+    }
+
+    func testProviderIdentifierDoesNotGuessOpaqueOrPathNames() {
+        XCTAssertEqual(Places.nameFromProviderIdentifier("#com.rileytestut.delta"), "Delta")
+        XCTAssertNil(Places.nameFromProviderIdentifier("12345678"))
+        XCTAssertNil(Places.nameFromProviderIdentifier("#com.example.app/Documents"))
+        XCTAssertTrue(Places.needsAlias("Documents"))
+        XCTAssertFalse(Places.needsAlias("GarageBand"))
+    }
+}

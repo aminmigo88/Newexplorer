@@ -692,3 +692,96 @@ struct ShareSpeedSheet: View {
         }
     }
 }
+
+
+// Editing a saved name never changes the actual folder or its access grant.
+struct FolderAliasSheet: View {
+    let session: FolderAliasSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var index = 0
+    @State private var name = ""
+    @State private var examples: [String] = []
+    @FocusState private var focused: Bool
+    private var request: FolderAliasRequest { session.requests[index] }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Folder display name", text: $name, axis: .vertical)
+                        .font(.title2)
+                        .lineLimit(2...4)
+                        .focused($focused)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("alias-editor-name")
+                } header: {
+                    Text("Display name")
+                } footer: {
+                    Text("Only changes the name in NewExplorer. Files, folders and permissions stay unchanged.")
+                }
+                Section("Selected folder") {
+                    LabeledContent("Original name", value: request.original)
+                    LabeledContent("Location", value: request.place.title)
+                    if !examples.isEmpty {
+                        Text("Contains: " + examples.joined(separator: ", ")).font(.callout)
+                    }
+                    if request.suggested {
+                        Text("iOS did not supply an identifiable app name. Give this folder a friendly name, or keep its current name.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if session.requests.count > 1 {
+                        Text("Folder \(index + 1) of \(session.requests.count)").font(.caption)
+                    }
+                }
+            }
+            .navigationTitle(request.suggested ? "Name folder shortcut" : "Rename shortcut")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(request.suggested ? "Keep name" : "Cancel") { advance() }
+                        .accessibilityIdentifier("alias-keep-name")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Places.shared.rename(id: request.id, in: request.place, to: name)
+                        advance()
+                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("alias-save")
+                }
+            }
+        }
+        .task(id: request.id) {
+            let current = request
+            name = current.name
+            examples = []
+            focused = true
+            guard let grant = Places.shared.folderGrant(id: current.id, in: current.place) else { return }
+            let url = grant.url
+            let result = await Task.detached { () -> [String] in
+                (try? withExtendedLifetime(grant) {
+                    try Files.read(url) { folder in
+                        guard let listing = Files.fm.enumerator(at: folder, includingPropertiesForKeys: nil,
+                                                                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return [String]() }
+                        var names: [String] = []
+                        for case let item as URL in listing {
+                            names.append(item.lastPathComponent)
+                            if names.count == 3 { break }
+                        }
+                        return names
+                    }
+                }) ?? []
+            }.value
+            if !Task.isCancelled, request.id == current.id { examples = result }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func advance() {
+        if index + 1 < session.requests.count {
+            index += 1
+            name = request.name
+            examples = []
+        } else { dismiss() }
+    }
+}
