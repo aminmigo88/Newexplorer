@@ -593,3 +593,102 @@ struct ReportView: View {
         selectedFolders.formIntersection(updated.emptyFolders)
     }
 }
+
+
+// A writable SMB folder is required; this measures the actual SMB path, not Wi-Fi PHY rate.
+struct ShareSpeedRequest: Identifiable {
+    let id = UUID()
+    let server: Share
+    let path: String
+}
+
+struct ShareSpeedSheet: View {
+    let request: ShareSpeedRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var size = 32
+    @State private var running = false
+    @State private var meter = TransferMeter()
+    @State private var phase = ""
+    @State private var error: String?
+    @State private var result: Transfer.BenchmarkResult?
+    @State private var cancelling = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Connected share") {
+                    LabeledContent("Computer", value: request.server.displayName)
+                    LabeledContent("Folder", value: request.server.name + request.path)
+                }
+                Section {
+                    Picker("Test size", selection: $size) {
+                        ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
+                    }.disabled(running)
+                    Text("Uploads and downloads random data through the existing SMB connection. Requires write access and temporarily uses this much space on Windows and twice as much on iPhone.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if running {
+                    Section {
+                        Text(cancelling ? "Cancelling and cleaning up…" : phase)
+                        TimelineView(.periodic(from: .now, by: 0.3)) { _ in
+                            ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * 2 * 1024 * 1024)))
+                        }
+                        Button("Cancel test", role: .destructive) {
+                            cancelling = true
+                            meter.cancel()
+                        }.disabled(cancelling)
+                    }
+                }
+                if let result {
+                    Section("Measured SMB throughput") {
+                        metric("iPhone → Windows", rate: result.uploadRate, seconds: result.uploadSeconds)
+                        metric("Windows → iPhone", rate: result.downloadRate, seconds: result.downloadSeconds)
+                        Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
+                            .foregroundStyle(.green).font(.footnote)
+                    }
+                    Section("Interpretation") {
+                        Text("This includes SMB, both devices' storage/cache and network overhead. Compare each direction with a separate local LAN speed test to distinguish an SMB bottleneck from Wi-Fi or Ethernet. It is not an internet speed test.")
+                            .font(.footnote)
+                    }
+                }
+                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if !running {
+                    Section { Button("Start speed test", systemImage: "speedometer") { start() } }
+                }
+            }
+            .navigationTitle("SMB speed test")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(running) } }
+        }
+        .interactiveDismissDisabled(running)
+    }
+
+    private func metric(_ title: String, rate: Double, seconds: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline)
+            Text(TransferRate.speedText(rate)).font(.title3.bold()).monospacedDigit()
+            Text(String(format: "%.2f seconds", seconds)).font(.caption).foregroundStyle(.secondary)
+        }.padding(.vertical, 4)
+    }
+
+    private func start() {
+        guard !running else { return }
+        result = nil
+        error = nil
+        cancelling = false
+        running = true
+        meter = TransferMeter()
+        let current = meter
+        let bytes = Int64(size) * 1024 * 1024
+        Task {
+            defer { running = false; cancelling = false }
+            do {
+                result = try await Transfer.benchmark(server: request.server, path: request.path, bytes: bytes, meter: current) { phase = $0 }
+            } catch is CancellationError {
+                self.error = "Test cancelled."
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}

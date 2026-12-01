@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Security
 
 struct Shelf {
     let id = UUID()
@@ -388,6 +390,79 @@ enum Transfer {
             }
         }
     }
+    struct BenchmarkResult {
+        let bytes: Int64
+        let uploadSeconds: TimeInterval
+        let downloadSeconds: TimeInterval
+        var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
+        var downloadRate: Double { Double(bytes) / max(downloadSeconds, 0.001) }
+    }
+
+    // Generate genuinely random bytes so compression does not inflate measured throughput.
+    static func benchmarkPayload(at url: URL, bytes: Int64, meter: TransferMeter) throws -> SHA256.Digest {
+        guard bytes > 0, bytes <= 128 * 1024 * 1024 else { throw ExplorerError("Invalid speed-test size.") }
+        guard Files.fm.createFile(atPath: url.path, contents: nil) else { throw ExplorerError("Cannot create speed-test file.") }
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        var remaining = bytes
+        while remaining > 0 {
+            try meter.check()
+            let count = Int(min(remaining, 1024 * 1024))
+            var buffer = Data(count: count)
+            let status = buffer.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, count, base)
+            }
+            guard status == errSecSuccess else { throw ExplorerError("Cannot generate random test data.") }
+            try file.write(contentsOf: buffer)
+            digest.update(data: buffer)
+            remaining -= Int64(count)
+        }
+        return digest.finalize()
+    }
+
+    static func benchmarkDigest(at url: URL, meter: TransferMeter) throws -> SHA256.Digest {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            try meter.check()
+            digest.update(data: chunk)
+        }
+        return digest.finalize()
+    }
+
+    static func benchmark(server: Share, path: String, bytes: Int64, meter: TransferMeter,
+                          phase: @escaping @MainActor (String) -> Void) async throws -> BenchmarkResult {
+        let directory = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("upload.bin")
+        let target = directory.appendingPathComponent("download.bin")
+        await phase("Preparing random test data…")
+        let expected = try await Task.detached { try benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
+        try meter.check()
+        let remote = SMBDirectory(server: server, path: path)
+        return try await ShareRecovery.shared.withBenchmarkStage(in: ShareFolder(server, path), remote: remote) { stage in
+            try meter.check()
+            await phase("Uploading to Windows…")
+            let start = ProcessInfo.processInfo.systemUptime
+            try await upload(source, server: server, path: server.child(path, stage), meter: meter)
+            let uploadSeconds = ProcessInfo.processInfo.systemUptime - start
+            try meter.check()
+            await phase("Downloading from Windows…")
+            let entry = Entry(id: stage, name: stage, isFolder: false, bytes: bytes, date: nil)
+            let downloadStart = ProcessInfo.processInfo.systemUptime
+            try await download(entry, server: server, from: path, to: target, meter: meter)
+            let downloadSeconds = ProcessInfo.processInfo.systemUptime - downloadStart
+            await phase("Verifying data and cleaning up…")
+            let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
+            guard expected == actual else { throw ExplorerError("The downloaded test data did not match its SHA-256 checksum.") }
+            try meter.check()
+            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, downloadSeconds: downloadSeconds)
+        }
+    }
+
     private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter) async throws {
         try meter.check()
         let info = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])

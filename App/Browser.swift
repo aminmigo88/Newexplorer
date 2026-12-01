@@ -447,6 +447,7 @@ struct ExplorerView: View {
     @State private var incomingPreview: IncomingPreview?
     @State private var incomingPreviewDiscard: [URL]?
     @State private var editingFile: TextEditorRequest?
+    @State private var shareSpeed: ShareSpeedRequest?
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
@@ -580,6 +581,7 @@ struct ExplorerView: View {
             }
         }
         .sheet(item: $editingFile) { TextEditorSheet(request: $0) }
+        .sheet(item: $shareSpeed) { ShareSpeedSheet(request: $0) }
     }
 
     private var currentActivePane: Pane {
@@ -592,6 +594,11 @@ struct ExplorerView: View {
     private func pane(_ model: Pane, label: String) -> some View {
         let other = model === first ? second : first
         return PaneView(pane: model, other: other, label: label, canPaste: shelf != nil,
+                        canTestSpeed: !transfers.running && !working && shareSpeed == nil,
+                        testSpeed: { server, path in
+                            guard !transfers.running, !working, shareSpeed == nil else { return }
+                            shareSpeed = ShareSpeedRequest(server: server, path: path)
+                        },
                         pick: { picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
                             shelf = Shelf(from: model.location, items: model.listed.filter { model.marked.contains($0.id) }, move: move,
@@ -665,7 +672,7 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard !transfers.running else { return }
+        guard !transfers.running, shareSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil
@@ -705,7 +712,7 @@ struct ExplorerView: View {
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
-        guard let selection = shelf else { return }
+        guard shareSpeed == nil, let selection = shelf else { return }
         shelf = nil
         let destination = pane.location
         transferStatus = nil
@@ -721,7 +728,7 @@ struct ExplorerView: View {
         }
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
-        guard !items.isEmpty else { return }
+        guard shareSpeed == nil, !items.isEmpty else { return }
         let origin = source.location, destination = target.location
         transferStatus = nil
         transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
@@ -884,6 +891,8 @@ struct PaneView: View {
     @ObservedObject var other: Pane
     let label: String
     let canPaste: Bool
+    let canTestSpeed: Bool
+    let testSpeed: (Share, String) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
     let copy: (Bool) -> Void
@@ -1107,6 +1116,10 @@ struct PaneView: View {
                 } label: { Image(systemName: "arrow.up") }.disabled(pane.location.parent == nil).accessibilityLabel("Parent folder")
                 Menu {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
+                    if case let .share(server, path) = pane.location {
+                        Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
+                            .disabled(!canTestSpeed || pane.busy)
+                    }
                     Toggle("Show hidden files", isOn: $pane.showHidden)
                     if !photosTop {
                         Menu {
