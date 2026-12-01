@@ -215,7 +215,7 @@ final class Places: ObservableObject {
         return name
     }
 
-    // Only interpret the documented local-app style identifier; opaque IDs and UUID paths are not names.
+    // Recognize the local-app identifier convention already used by this app; opaque IDs and UUID paths are not names.
     nonisolated static func nameFromProviderIdentifier(_ identifier: String) -> String? {
         guard identifier.hasPrefix("#") else { return nil }
         let bundle = String(identifier.dropFirst())
