@@ -12,6 +12,20 @@
 
 ## Current work
 
+### Build 27 (0.16.27) · OpenSCAD preview fixes
+
+Based on build 26. Fixed grouped coordinates after commas and separated the 300,000 statement/iteration budget from a two-million-expression budget. The laptop stand default assembly required 1,258,493 expressions and 209,651 other steps in the instrumented evaluator. The model sources were kept outside the repository.
+
+**Release approval (2026-12-01):** The owner reported “Build 27 works fine” on the physical iPhone and explicitly approved repository consolidation. This is overall device feedback, not a separately documented test of every export, Customizer, iCloud or SMB path. Both [branch CI and IPA packaging](https://github.com/aminmigo88/Newexplorer/actions/runs/46610702249) and [PR CI](https://github.com/aminmigo88/Newexplorer/actions/runs/46611317899) passed for source `1f6a5ad`. [Unsigned Build 27 artifact](https://github.com/aminmigo88/Newexplorer/actions/runs/46610702249/artifacts/15470772310).
+
+**Integration:** Consolidate #25 → #24 → #22 → #21 into main, preserving commit history and the tested Build 27 implementation. #23 is superseded by #24: the editor regression tests are identical, and the editor implementation differs only in SCAD routing for the 0.16 branch. Do not merge the old 0.15 packaging. Next planned assignment: network link speed test between iPhone and Windows, followed by transfer ETA; start on a separate branch from consolidated main. Specific Windows/SMB and iCloud checks remain pending where not individually reported.
+
+### Build 26 (0.16.26) · Editor safety on the OpenSCAD branch
+
+Based on build 24 at fd9808b. Carries the editor changes and regression tests from PR #23 without its 0.15 packaging. The Customizer regression saves a parameter, reopens the model to verify its dimension and checks that a subsequent stale save preserves external edits. Existing build 24 findings remain tracked. Physical validation is pending.
+
+Source c8dd6e9, [PR #24](https://github.com/aminmigo88/Newexplorer/pull/24). All 88 tests succeeded independently in the [branch](https://github.com/aminmigo88/Newexplorer/actions/runs/46536460857) and [PR](https://github.com/aminmigo88/Newexplorer/actions/runs/46536475205) simulator results. The downloaded [build 26 IPA](https://github.com/aminmigo88/Newexplorer/actions/runs/46536460857/artifacts/15436075398) passed archive integrity, embedded version, SMB framework, Manifold/Clipper2 notices and SHA-256 verification (79c3f6b5a8304d78d3ae96ecadcfb38382d769e0021da9ffdd09651b58a76197). Amine’s physical iPhone and iCloud tests remain pending.
+
 ### Build 24 (`0.16.24`) — Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export (`dev/v0.16.0`)
 
 - **Physical-device feedback on build 23 (`0.16.23`)**: Amine tested `0.16.23` on iPhone 17 Pro Max (iOS 27.2.1, signed with KravaSigner) and reported that opening a complex `.scad` file took ~1 minute, asking whether that was expected before approving a two-speed engine upgrade.
