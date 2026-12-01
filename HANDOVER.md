@@ -12,6 +12,10 @@
 
 ## Current work
 
+### Build 27 (0.16.27) · OpenSCAD preview fixes
+
+Based on build 26. Fixed grouped coordinates after commas and separated the 300,000 statement/iteration budget from a two-million-expression budget. The laptop stand default assembly required 1,258,493 expressions and 209,651 other steps in the instrumented evaluator. Verify the stand and both microscope previews on the physical iPhone before merging. The model sources were kept outside the repository.
+
 ### Build 26 (0.16.26) · Editor safety on the OpenSCAD branch
 
 Based on build 24 at fd9808b. Carries the editor changes and regression tests from PR #23 without its 0.15 packaging. The Customizer regression saves a parameter, reopens the model to verify its dimension and checks that a subsequent stale save preserves external edits. Existing build 24 findings remain tracked. Physical validation is pending.

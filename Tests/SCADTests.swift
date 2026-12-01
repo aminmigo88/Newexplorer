@@ -16,6 +16,29 @@ final class SCADTests: XCTestCase {
         XCTAssertEqual(bounds.high.z - bounds.low.z, 2, accuracy: 0.01)
     }
 
+    func testCoordinateHeavyLoopProducesExpectedGeometry() throws {
+        let source = """
+        function sample(i) = sin(i)*cos(i) + sin(i+1)*cos(i+1) + sin(i+2)*cos(i+2);
+        samples = [for (row=[0:9], col=[0:999]) sample(row*1000+col)];
+        cube([len(samples)/1000, 2, 3]);
+        """
+        let model = try SCADDocument.evaluate(source: source, folder: nil).model
+        XCTAssertGreaterThan(model.triangleCount, 0)
+        XCTAssertEqual(model.extent.high.x - model.extent.low.x, 10, accuracy: 0.01)
+    }
+
+    func testLargeLoopStillStopsAndCancelledPreviewThrows() throws {
+        let source = "for (i=[0:999], j=[0:999]) if (false) cube(1); cube(1);"
+        XCTAssertThrowsError(try SCADDocument.evaluate(source: source, folder: nil)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("step limit"))
+        }
+        let token = try CADCancellation()
+        token.cancel()
+        XCTAssertThrowsError(try SCADDocument.evaluate(source: "cube(1);", folder: nil, cancellation: token)) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
     func testSCADRoutingAndIcons() {
         XCTAssertTrue(SCADDocument.handles("enclosure.scad"))
         XCTAssertTrue(SCADDocument.handles("MOUNT.SCAD"))

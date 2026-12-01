@@ -1567,8 +1567,11 @@ private final class SCADEvaluator {
     private let cancellation: CADCancellation?
     private var includedPaths = Set<String>()
     private var steps = 0
+    private var expressionSteps = 0
     private var depth = 0
+    // Keep geometry, statement and iteration work bounded independently of coordinate arithmetic.
     private let maxSteps = 300_000
+    private let maxExpressionSteps = 2_000_000
     private let maxDepth = 80
     private(set) var console: [String] = []
     private var rngState: UInt64 = 0x9E37_79B9_7F4A_7C15
@@ -1583,14 +1586,21 @@ private final class SCADEvaluator {
     private func tick() throws {
         steps += 1
         if (steps & 255) == 0 {
-            if Task.isCancelled { throw CancellationError() }
+            try checkCancellation()
         }
         if steps > maxSteps {
             throw ExplorerError("This OpenSCAD script exceeded the evaluation step limit (possible infinite loop).")
         }
     }
 
+    private func checkCancellation() throws {
+        if Task.isCancelled || CADCancelIsRequested(cancellation?.token) != 0 {
+            throw CancellationError()
+        }
+    }
+
     func buildScene(_ stmts: [SCADStmt]) throws -> SCADEvaluatedScene {
+        try checkCancellation()
         let rootEnv = SCADEnv(vars: [
             "PI": .number(.pi),
             "$fn": .number(0),
@@ -1685,7 +1695,7 @@ private final class SCADEvaluator {
                 let parsed = try SCADParser.parse(doc.text)
                 let useEnv = SCADEnv(vars: env.vars)
                 let sub = try expandIncludes(parsed, in: fileURL.deletingLastPathComponent(), into: useEnv, isTopLevel: false)
-                registerDefinitionsAndVars(sub, env: useEnv, applyOverrides: false)
+                try registerDefinitionsAndVars(sub, env: useEnv, applyOverrides: false)
                 for (k, fn) in useEnv.functions { env.functions[k] = fn }
                 for (k, mod) in useEnv.modules { env.modules[k] = mod }
             default:
@@ -1696,7 +1706,7 @@ private final class SCADEvaluator {
         return result
     }
 
-    private func registerDefinitionsAndVars(_ stmts: [SCADStmt], env: SCADEnv, applyOverrides: Bool) {
+    private func registerDefinitionsAndVars(_ stmts: [SCADStmt], env: SCADEnv, applyOverrides: Bool) throws {
         // Pre-register functions and modules so forward references inside the same scope work.
         for stmt in stmts {
             switch stmt {
@@ -1713,8 +1723,8 @@ private final class SCADEvaluator {
             if case let .assignment(name, expr) = stmt {
                 if applyOverrides, let forced = overrides[name] {
                     env.vars[name] = forced
-                } else if let val = try? evalExpr(expr, env: env) {
-                    env.vars[name] = val
+                } else {
+                    env.vars[name] = try evalExpr(expr, env: env)
                 }
             }
         }
@@ -1728,7 +1738,7 @@ private final class SCADEvaluator {
     private func evalBlock(_ stmts: [SCADStmt], env: SCADEnv, applyTopOverrides: Bool = false) throws -> [SCADNodeResult] {
         try tick()
         let local = applyTopOverrides ? env : env.childScope()
-        registerDefinitionsAndVars(stmts, env: local, applyOverrides: applyTopOverrides)
+        try registerDefinitionsAndVars(stmts, env: local, applyOverrides: applyTopOverrides)
         var out: [SCADNodeResult] = []
         for stmt in stmts {
             out.append(contentsOf: try evalStmt(stmt, env: local))
@@ -2710,7 +2720,11 @@ private final class SCADEvaluator {
     // MARK: Expression Evaluation
 
     private func evalExpr(_ expr: SCADExpr, env: SCADEnv) throws -> SCADValue {
-        try tick()
+        expressionSteps += 1
+        if (expressionSteps & 255) == 0 { try checkCancellation() }
+        if expressionSteps > maxExpressionSteps {
+            throw ExplorerError("This OpenSCAD script exceeded the expression evaluation limit.")
+        }
         switch expr {
         case let .literal(v):
             return v
