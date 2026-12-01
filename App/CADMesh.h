@@ -24,6 +24,7 @@ typedef struct CADMesh {
 // format: 0 for STEP, 1 for IGES. Returns NULL only when there's no memory at all; free the result with CADMeshFree.
 typedef struct CADCancel CADCancel;
 CADCancel *CADCancelCreate(void);
+int CADCancelIsRequested(const CADCancel *token);
 void CADCancelRequest(CADCancel *token);
 void CADCancelFree(CADCancel *token);
 CADMesh *CADMeshRead(const char *path, int format, long maxTriangles, const CADCancel *token);

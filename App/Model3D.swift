@@ -240,6 +240,10 @@ enum CADReader {
         let read = withExtendedLifetime(cancellation) {
             CADMeshRead(url.path, iges ? 1 : 0, Model3D.maxTriangles, cancellation?.token)
         }
+        return try decode(read, unreadableMessage: iges ? "This IGES file can’t be read." : "This STEP file can’t be read.")
+    }
+
+    static func decode(_ read: UnsafeMutablePointer<CADMesh>?, unreadableMessage: String) throws -> Model3D {
         guard let result = read else {
             throw ExplorerError("There isn’t enough memory to show this model.")
         }
@@ -251,7 +255,7 @@ enum CADReader {
         case 3: throw ExplorerError("This model has too many triangles to show here (over 6 million).")
         case 5: throw CancellationError()
         case 4: throw ExplorerError("There isn’t enough memory to show this model.")
-        default: throw ExplorerError(iges ? "This IGES file can’t be read." : "This STEP file can’t be read.")
+        default: throw ExplorerError(unreadableMessage)
         }
         var model = Model3D()
         func adopt(_ ptr: inout UnsafeMutablePointer<Float>?, _ count: Int) -> Data {

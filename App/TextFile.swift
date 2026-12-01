@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -35,7 +37,24 @@ enum LineEnding: String, Equatable {
     }
 }
 
+private struct TextFileVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+    let digest: Data
+
+    init(_ info: stat, bytes: Data) {
+        device = info.st_dev
+        inode = info.st_ino
+        birthSeconds = info.st_birthtimespec.tv_sec
+        birthNanoseconds = info.st_birthtimespec.tv_nsec
+        digest = Data(SHA256.hash(data: bytes))
+    }
+}
+
 struct PlainTextDocument: Equatable {
+    fileprivate var version: TextFileVersion? = nil
     var text: String
     var encoding: PlainTextEncoding
     var lineEnding: LineEnding
@@ -58,14 +77,14 @@ enum PlainTextFile {
     ]
 
     private static let editableRenderedExtensions: Set<String> = [
-        "html", "htm", "svg"
+        "html", "htm", "svg", "scad"
     ]
 
     private static let textExtensions: Set<String> = [
         "txt", "text", "md", "markdown", "rst", "log",
         "cfg", "conf", "config", "ini", "toml", "yaml", "yml", "env", "properties",
         "json", "jsonl", "ndjson", "geojson", "xml", "plist", "csv", "tsv",
-        "gcode", "gco", "g", "nc", "cnc", "tap", "mpf", "scad",
+        "gcode", "gco", "g", "nc", "cnc", "tap", "mpf",
         "sql", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
         "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "swift",
         "c", "h", "cpp", "hpp", "cc", "cxx", "m", "mm",
@@ -79,7 +98,7 @@ enum PlainTextFile {
     ]
 
     static func handles(_ name: String) -> Bool {
-        if DXFDrawing.handles(name) || Model3DFile.handles(name) || ArchiveTools.isBrowsable(name) { return false }
+        if DXFDrawing.handles(name) || Model3DFile.handles(name) || SCADDocument.handles(name) || ArchiveTools.isBrowsable(name) { return false }
         let lower = name.lowercased()
         if exactNames.contains(lower) { return true }
         let ext = (lower as NSString).pathExtension
@@ -106,19 +125,31 @@ enum PlainTextFile {
 
     static func load(_ url: URL) throws -> PlainTextDocument {
         try Files.read(url) { item in
-            let values = try item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard values.isSymbolicLink != true, values.isRegularFile != false else {
-                throw ExplorerError("Only regular text files can be opened here.")
-            }
-            if let size = values.fileSize, size > maxBytes {
-                throw ExplorerError("“\(item.lastPathComponent)” is larger than 10 MB and can’t be opened in the text editor.")
-            }
-            let data = try Data(contentsOf: item, options: .mappedIfSafe)
-            guard data.count <= maxBytes else {
-                throw ExplorerError("“\(item.lastPathComponent)” is larger than 10 MB and can’t be opened in the text editor.")
-            }
-            return try decode(data)
+            let (bytes, version) = try readVersion(item)
+            var document = try decode(bytes)
+            document.version = version
+            return document
         }
+    }
+
+    // Read identity and exact bytes from the same open file, including its original BOM.
+    private static func readVersion(_ url: URL) throws -> (Data, TextFileVersion) {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw ExplorerError("Only regular text files can be edited.")
+        }
+        guard info.st_size <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.") }
+        var bytes = Data()
+        while let chunk = try handle.read(upToCount: min(256 * 1024, maxBytes + 1 - bytes.count)), !chunk.isEmpty {
+            bytes.append(chunk)
+            guard bytes.count <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.") }
+        }
+        return (bytes, TextFileVersion(info, bytes: bytes))
     }
 
     static func decode(_ data: Data) throws -> PlainTextDocument {
@@ -221,22 +252,27 @@ enum PlainTextFile {
     @discardableResult
     static func save(_ text: String, to url: URL, document: PlainTextDocument) throws -> PlainTextDocument {
         let (encoded, usedEncoding) = try encode(text, for: document)
-        let folder = url.deletingLastPathComponent()
-        let name = try safeName(url.lastPathComponent)
-        try Files.write(folder) { destination in
-            let target = destination.appendingPathComponent(name)
-            if let info = try? target.resourceValues(forKeys: [.isSymbolicLinkKey]), info.isSymbolicLink == true {
-                throw ExplorerError("Symbolic links cannot be overwritten.")
+        guard encoded.count <= maxBytes else { throw ExplorerError("The edited file exceeds the 10 MB editor limit.") }
+        guard let expected = document.version else { throw ExplorerError("Reopen this file before saving.") }
+        let version = try Files.write(url) { target in
+            let staged = target.deletingLastPathComponent().appendingPathComponent(".NX-" + UUID().uuidString)
+            try encoded.write(to: staged, options: .withoutOverwriting)
+            defer { try? Files.fm.removeItem(at: staged) }
+            // Collect the next revision before publishing, so a successful commit has no fallible follow-up.
+            let (_, next) = try readVersion(staged)
+            let (_, current) = try readVersion(target)
+            guard current == expected else {
+                throw ExplorerError("This file changed after opening. Your edits are still here. Reopen the file before saving.")
             }
-            let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
-            try Files.fm.createDirectory(at: staging, withIntermediateDirectories: false)
-            defer { try? Files.fm.removeItem(at: staging) }
-            let staged = staging.appendingPathComponent(name)
-            try encoded.write(to: staged, options: .atomic)
-            try Files.place(staged, at: target, replacing: true)
+            try Task.checkCancellation()
+            // Same-directory rename atomically replaces a regular file and cannot replace a directory.
+            guard Darwin.rename(staged.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return next
         }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        return PlainTextDocument(text: normalized, encoding: usedEncoding, lineEnding: document.lineEnding)
+        return PlainTextDocument(version: version, text: normalized, encoding: usedEncoding, lineEnding: document.lineEnding)
     }
 
     static func normalizedNewName(_ requested: String) throws -> String {
