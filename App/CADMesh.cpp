@@ -43,6 +43,7 @@
 #include <new>
 
 extern "C" CADCancel *CADCancelCreate() { return new (std::nothrow) CADCancel; }
+extern "C" int CADCancelIsRequested(const CADCancel *token) { return token && token->stopped.load(); }
 extern "C" void CADCancelRequest(CADCancel *token) { if (token) token->stopped.store(true); }
 extern "C" void CADCancelFree(CADCancel *token) { delete token; }
 
