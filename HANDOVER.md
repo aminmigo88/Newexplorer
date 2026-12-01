@@ -14,7 +14,11 @@
 
 ### Build 27 (0.16.27) · OpenSCAD preview fixes
 
-Based on build 26. Fixed grouped coordinates after commas and separated the 300,000 statement/iteration budget from a two-million-expression budget. The laptop stand default assembly required 1,258,493 expressions and 209,651 other steps in the instrumented evaluator. Verify the stand and both microscope previews on the physical iPhone before merging. The model sources were kept outside the repository.
+Based on build 26. Fixed grouped coordinates after commas and separated the 300,000 statement/iteration budget from a two-million-expression budget. The laptop stand default assembly required 1,258,493 expressions and 209,651 other steps in the instrumented evaluator. The model sources were kept outside the repository.
+
+**Release approval (2026-12-01):** The owner reported “Build 27 works fine” on the physical iPhone and explicitly approved repository consolidation. This is overall device feedback, not a separately documented test of every export, Customizer, iCloud or SMB path. Both [branch CI and IPA packaging](https://github.com/aminmigo88/Newexplorer/actions/runs/46610702249) and [PR CI](https://github.com/aminmigo88/Newexplorer/actions/runs/46611317899) passed for source `1f6a5ad`. [Unsigned Build 27 artifact](https://github.com/aminmigo88/Newexplorer/actions/runs/46610702249/artifacts/15470772310).
+
+**Integration:** Consolidate #25 → #24 → #22 → #21 into main, preserving commit history and the tested Build 27 implementation. #23 is superseded by #24: the editor regression tests are identical, and the editor implementation differs only in SCAD routing for the 0.16 branch. Do not merge the old 0.15 packaging. Next planned assignment: network link speed test between iPhone and Windows, followed by transfer ETA; start on a separate branch from consolidated main. Specific Windows/SMB and iCloud checks remain pending where not individually reported.
 
 ### Build 26 (0.16.26) · Editor safety on the OpenSCAD branch
 
