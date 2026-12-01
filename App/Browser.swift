@@ -1287,8 +1287,6 @@ struct PaneView: View {
                             } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
                                 Button("Rename", systemImage: "pencil") {
                                     renaming = row
-                                    newName = row.name
-                                    naming = true
                                 }
                             }
                             if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
@@ -1373,13 +1371,13 @@ struct PaneView: View {
             Button("Create ZIP") { compress(selectedRows, zipName) }
                 .disabled(zipName.trimmingCharacters(in: .whitespaces).isEmpty)
         } message: { Text("One ZIP with the \(pane.marked.count) selected items is made in this folder.") }
-        .alert(renaming == nil ? "New folder" : "Rename", isPresented: $naming) {
+        .sheet(item: $renaming) { row in
+            ItemRenameSheet(name: row.name) { action(.rename(row, $0)) }
+        }
+        .alert("New folder", isPresented: $naming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { }
-            Button("Save") {
-                if let row = renaming { action(.rename(row, newName)) }
-                else { action(.createFolder(newName)) }
-            }.disabled(newName.isEmpty)
+            Button("Save") { action(.createFolder(newName)) }.disabled(newName.isEmpty)
         }
         .alert("New text file", isPresented: $creatingFile) {
             TextField("File name (e.g. notes.txt or printer.cfg)", text: $newFileName)

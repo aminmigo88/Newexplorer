@@ -10,3 +10,5 @@ For archive changes, exercise both wrong and correct passwords, inspect extracte
 
 
 For SMB benchmark changes, use random bounded payloads, measure directions separately, verify the round-trip digest, never replace user files, and keep cleanup recoverable after an interrupted session. Distinguish SMB throughput from raw LAN speed. App-folder naming must never change grants, physical folders or existing manual aliases.
+
+For SMB timing changes, verify the pinned AMSMB2 patch and compare same-direction whole-run timings with the independent LAN peer.

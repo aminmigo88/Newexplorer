@@ -610,6 +610,8 @@ struct ShareSpeedSheet: View {
     @State private var meter = TransferMeter()
     @State private var phase = ""
     @State private var error: String?
+    @State private var lanTask: Task<Void, Never>?
+    @State private var lanResult = ""
     @State private var result: Transfer.BenchmarkResult?
     @State private var cancelling = false
 
@@ -623,9 +625,26 @@ struct ShareSpeedSheet: View {
                 Section {
                     Picker("Test size", selection: $size) {
                         ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
-                    }.disabled(running)
+                    }.disabled(running || lanTask != nil)
                     Text("Uploads and downloads random data through the existing SMB connection. Requires write access and temporarily uses this much space on Windows and twice as much on iPhone.")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Raw LAN comparison") {
+                    Text("Run py -3 lan_peer.py on the Windows computer. Allow TCP 49729 on your private LAN.").font(.footnote)
+                    if lanTask != nil {
+                        Button("Cancel LAN test") { lanTask?.cancel() }
+                    } else {
+                        Button("Test LAN connection") {
+                            lanResult = ""
+                            let testSize = size
+                            lanTask = Task {
+                                defer { lanTask = nil }
+                                do { lanResult = try await LANBenchmark.measure(host: request.server.host, mib: testSize) }
+                                catch { lanResult = Task.isCancelled ? "Cancelled" : error.localizedDescription }
+                            }
+                        }.disabled(running || lanTask != nil)
+                    }
+                    if !lanResult.isEmpty { Text(lanResult).textSelection(.enabled) }
                 }
                 if running {
                     Section {
@@ -646,21 +665,22 @@ struct ShareSpeedSheet: View {
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
                             .foregroundStyle(.green).font(.footnote)
                     }
+                    Section("Request timings") { Text(result.diagnostics).font(.footnote).textSelection(.enabled) }
                     Section("Interpretation") {
                         Text("This includes SMB, both devices' storage/cache and network overhead. Compare each direction with a separate local LAN speed test to distinguish an SMB bottleneck from Wi-Fi or Ethernet. It is not an internet speed test.")
                             .font(.footnote)
                     }
                 }
                 if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
-                if !running {
+                if !running && lanTask == nil {
                     Section { Button("Start speed test", systemImage: "speedometer") { start() } }
                 }
             }
             .navigationTitle("SMB speed test")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(running) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(running || lanTask != nil) } }
         }
-        .interactiveDismissDisabled(running)
+        .interactiveDismissDisabled(running || lanTask != nil)
     }
 
     private func metric(_ title: String, rate: Double, seconds: Double) -> some View {
@@ -708,12 +728,8 @@ struct FolderAliasSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Folder display name", text: $name, axis: .vertical)
-                        .font(.title2)
-                        .lineLimit(2...4)
+                    RenameNameField(prompt: "Folder display name", name: $name)
                         .focused($focused)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
                         .accessibilityIdentifier("alias-editor-name")
                 } header: {
                     Text("Display name")
@@ -783,5 +799,53 @@ struct FolderAliasSheet: View {
             name = request.name
             examples = []
         } else { dismiss() }
+    }
+}
+
+private struct RenameNameField: View {
+    let prompt: String
+    @Binding var name: String
+
+    var body: some View {
+        TextField(prompt, text: $name, axis: .vertical)
+            .font(.title2)
+            .lineLimit(1...5)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+    }
+}
+
+struct ItemRenameSheet: View {
+    @State private var name: String
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+    let save: (String) -> Void
+
+    init(name: String, save: @escaping (String) -> Void) {
+        _name = State(initialValue: name)
+        self.save = save
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                RenameNameField(prompt: "Name", name: $name)
+                    .focused($focused)
+                    .accessibilityIdentifier("item-rename-name")
+            }
+            .navigationTitle("Rename")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { dismiss(); save(name) }
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.contains("\n"))
+                }
+            }
+        }
+        .onAppear { focused = true }
     }
 }
