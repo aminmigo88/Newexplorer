@@ -257,7 +257,7 @@ final class Pane: ObservableObject {
         defer { busy = false }
         let server = try Share(host: saved.host, share: saved.share, user: saved.user, password: password)
         try await Share.checkAnswering(server.host)
-        try await server.client.connectShare(name: server.name)
+        try await server.backend.connect(share: server.name)
         var known = saved
         if known.name == nil, LocalNetwork.isAddress(saved.host), let name = await LocalNetwork.netbiosName(saved.host) {
             known.name = name
@@ -440,6 +440,7 @@ struct ExplorerView: View {
     @StateObject private var first = Pane(label: "A")
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
+    @ObservedObject private var smbSettings = SMBSettings.shared
     @State private var showingSFTP = false
     @StateObject private var transfers = TransferCenter()
     @State private var picker: FilesPickerRequest?
@@ -476,6 +477,21 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("view-mode")
                     Menu {
                         Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
+                        Menu("SMB engine: \(smbSettings.engine.shortTitle)") {
+                            ForEach(SMBEngine.allCases) { option in
+                                Button {
+                                    smbSettings.engine = option
+                                } label: {
+                                    if smbSettings.engine == option {
+                                        Label(option.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.title)
+                                    }
+                                }
+                                .accessibilityIdentifier("smb-engine-\(option.rawValue)")
+                            }
+                        }
+                        .accessibilityIdentifier("smb-engine-menu")
                         Button("SFTP connection…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
@@ -736,6 +752,9 @@ struct ExplorerView: View {
     }
     private func summary(_ report: TransferCenter.Report, move: Bool, to destination: Location) -> String {
         var parts = ["\(move ? "Moved" : "Copied") \(report.done) to \(destination.title)"]
+        if report.done > 0, let rate = report.averageBytesPerSecond {
+            parts.append(TransferRate.speedText(rate) + " avg")
+        }
         if report.skipped > 0 { parts.append("skipped \(report.skipped)") }
         if report.cancelled { parts.append("cancelled") }
         if report.stopped { parts.append("stopped") }

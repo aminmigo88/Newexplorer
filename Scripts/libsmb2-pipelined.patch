@@ -1,0 +1,2029 @@
+diff --git a/include/smb2/libsmb2.h b/include/smb2/libsmb2.h
+index a5a43c0..70b6a5d 100644
+--- a/include/smb2/libsmb2.h
++++ b/include/smb2/libsmb2.h
+@@ -906,6 +906,33 @@ int smb2_pwrite_async(struct smb2_context *smb2, struct smb2fh *fh,
+ int smb2_pwrite(struct smb2_context *smb2, struct smb2fh *fh,
+                 const uint8_t *buf, uint32_t count, uint64_t offset);
+ 
++/*
++ * Pipelined file transfer helpers (credit-aware sliding window + overlapped disk I/O).
++ * progress_cb returns non-zero to continue, or 0 to cancel.
++ * If connection_broken is non-NULL, it is set to 1 when the transport had to be aborted.
++ */
++typedef int (*smb2_pipeline_progress_cb)(uint64_t bytes_done,
++                                         uint64_t total_bytes,
++                                         void *cb_data);
++
++int smb2_pipeline_download(struct smb2_context *smb2,
++                           struct smb2fh *fh,
++                           int local_fd,
++                           uint64_t file_size,
++                           int timeout_ms,
++                           smb2_pipeline_progress_cb progress_cb,
++                           void *progress_data,
++                           int *connection_broken);
++
++int smb2_pipeline_upload(struct smb2_context *smb2,
++                         struct smb2fh *fh,
++                         int local_fd,
++                         uint64_t file_size,
++                         int timeout_ms,
++                         smb2_pipeline_progress_cb progress_cb,
++                         void *progress_data,
++                         int *connection_broken);
++
+ /*
+  * READ
+  */
+diff --git a/lib/aes.c b/lib/aes.c
+index 672e8d1..0232330 100644
+--- a/lib/aes.c
++++ b/lib/aes.c
+@@ -16,6 +16,7 @@
+    along with this program; if not, see <http://www.gnu.org/licenses/>.
+ */
+ 
++#include <string.h>
+ #include "aes.h"
+ 
+ #ifdef __APPLE__
+@@ -26,8 +27,75 @@
+ 
+ void AES128_ECB_encrypt(uint8_t* input, const uint8_t* key, uint8_t *output) {
+ #ifdef __APPLE__
+-AES128_ECB_encrypt_apple(input, key, output);
++        AES128_ECB_encrypt_apple(input, key, output);
+ #else
+-AES128_ECB_encrypt_reference(input, key, output);
++        AES128_ECB_encrypt_reference(input, key, output);
+ #endif
+ }
++
++int smb2_aes128_ecb_init(struct smb2_aes128_ecb_ctx *ctx, const uint8_t key[16]) {
++#ifdef __APPLE__
++        return smb2_aes128_ecb_init_apple(&ctx->cryptor, key);
++#else
++        memcpy(ctx->key, key, 16);
++        return 0;
++#endif
++}
++
++void smb2_aes128_ecb_encrypt(struct smb2_aes128_ecb_ctx *ctx,
++                             const uint8_t input[16],
++                             uint8_t output[16]) {
++#ifdef __APPLE__
++        smb2_aes128_ecb_encrypt_apple(ctx->cryptor, input, output);
++#else
++        uint8_t block[16];
++        memcpy(block, input, 16);
++        AES128_ECB_encrypt_reference(block, ctx->key, output);
++#endif
++}
++
++void smb2_aes128_ecb_destroy(struct smb2_aes128_ecb_ctx *ctx) {
++#ifdef __APPLE__
++        smb2_aes128_ecb_destroy_apple(&ctx->cryptor);
++#else
++        memset(ctx->key, 0, sizeof(ctx->key));
++#endif
++}
++
++int smb2_aes128_cbc_init(struct smb2_aes128_cbc_ctx *ctx, const uint8_t key[16]) {
++        memset(ctx->iv, 0, sizeof(ctx->iv));
++#ifdef __APPLE__
++        return smb2_aes128_cbc_init_apple(&ctx->cryptor, key);
++#else
++        memcpy(ctx->key, key, 16);
++        return 0;
++#endif
++}
++
++int smb2_aes128_cbc_update_blocks(struct smb2_aes128_cbc_ctx *ctx,
++                                  const uint8_t *blocks,
++                                  size_t block_count) {
++#ifdef __APPLE__
++        return smb2_aes128_cbc_update_blocks_apple(ctx->cryptor, ctx->iv, blocks, block_count);
++#else
++        size_t i, j;
++        uint8_t xored[16];
++        for (i = 0; i < block_count; i++) {
++                const uint8_t *blk = blocks + i * 16;
++                for (j = 0; j < 16; j++) {
++                        xored[j] = ctx->iv[j] ^ blk[j];
++                }
++                AES128_ECB_encrypt_reference(xored, ctx->key, ctx->iv);
++        }
++        return 0;
++#endif
++}
++
++void smb2_aes128_cbc_destroy(struct smb2_aes128_cbc_ctx *ctx) {
++#ifdef __APPLE__
++        smb2_aes128_cbc_destroy_apple(&ctx->cryptor);
++#else
++        memset(ctx->key, 0, sizeof(ctx->key));
++#endif
++        memset(ctx->iv, 0, sizeof(ctx->iv));
++}
+diff --git a/lib/aes.h b/lib/aes.h
+index 3d93b2c..f5ae041 100644
+--- a/lib/aes.h
++++ b/lib/aes.h
+@@ -22,8 +22,38 @@
+ #include "config.h"
+ #endif
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ void AES128_ECB_encrypt(uint8_t* input, const uint8_t* key, uint8_t *output);
+ 
++struct smb2_aes128_ecb_ctx {
++#ifdef __APPLE__
++        void *cryptor;
++#else
++        uint8_t key[16];
++#endif
++};
++
++int  smb2_aes128_ecb_init(struct smb2_aes128_ecb_ctx *ctx, const uint8_t key[16]);
++void smb2_aes128_ecb_encrypt(struct smb2_aes128_ecb_ctx *ctx,
++                             const uint8_t input[16],
++                             uint8_t output[16]);
++void smb2_aes128_ecb_destroy(struct smb2_aes128_ecb_ctx *ctx);
++
++struct smb2_aes128_cbc_ctx {
++#ifdef __APPLE__
++        void *cryptor;
++#else
++        uint8_t key[16];
++#endif
++        uint8_t iv[16];
++};
++
++int  smb2_aes128_cbc_init(struct smb2_aes128_cbc_ctx *ctx, const uint8_t key[16]);
++int  smb2_aes128_cbc_update_blocks(struct smb2_aes128_cbc_ctx *ctx,
++                                   const uint8_t *blocks,
++                                   size_t block_count);
++void smb2_aes128_cbc_destroy(struct smb2_aes128_cbc_ctx *ctx);
++
+ #endif
+diff --git a/lib/aes128ccm.c b/lib/aes128ccm.c
+index 126318f..a6e9873 100644
+--- a/lib/aes128ccm.c
++++ b/lib/aes128ccm.c
+@@ -62,7 +62,7 @@ static inline void bxory(unsigned char *b, unsigned char *y, size_t num)
+         }
+ }
+ 
+-static void ccm_generate_T(unsigned char *key,
++static void ccm_generate_T(struct smb2_aes128_ecb_ctx *aes,
+                            unsigned char *nonce, size_t nlen,
+                            unsigned char *aad, size_t alen,
+                            unsigned char *p, size_t plen,
+@@ -72,7 +72,7 @@ static void ccm_generate_T(unsigned char *key,
+         uint16_t l;
+ 
+         aes_ccm_generate_b0(nonce, nlen, alen, plen, mlen, &b[0]);
+-        AES128_ECB_encrypt(b, key, y);
++        smb2_aes128_ecb_encrypt(aes, b, y);
+ 
+         /* Create Aad */
+         if (alen) {
+@@ -87,7 +87,7 @@ static void ccm_generate_T(unsigned char *key,
+                 alen -= l;
+ 
+                 bxory(b, y, 16);
+-                AES128_ECB_encrypt(b, key, y);
++                smb2_aes128_ecb_encrypt(aes, b, y);
+ 
+                 while (alen) {
+                         memset(b, 0, 16);
+@@ -97,7 +97,7 @@ static void ccm_generate_T(unsigned char *key,
+                         alen -= l;
+ 
+                         bxory(b, y, 16);
+-                        AES128_ECB_encrypt(b, key, y);
++                        smb2_aes128_ecb_encrypt(aes, b, y);
+                 }
+         }
+ 
+@@ -110,16 +110,17 @@ static void ccm_generate_T(unsigned char *key,
+                 plen -= l;
+ 
+                 bxory(b, y, 16);
+-                AES128_ECB_encrypt(b, key, y);
++                smb2_aes128_ecb_encrypt(aes, b, y);
+         }
+ 
+         memcpy(m, y, mlen);
+ }
+ 
+-static void ccm_generate_s(unsigned char *key, unsigned char *nonce, size_t nlen,
++static void ccm_generate_s(struct smb2_aes128_ecb_ctx *aes, unsigned char *nonce, size_t nlen,
+                            size_t plen, int i, unsigned char *s)
+ {
+         uint32_t l;
++        (void)plen;
+ 
+         memset(s, 0, 16);
+         s[0] |= (15 - nlen - 1) & 0x07;
+@@ -129,10 +130,10 @@ static void ccm_generate_s(unsigned char *key, unsigned char *nonce, size_t nlen
+ 
+         memcpy(&s[1], nonce, nlen);
+ 
+-        AES128_ECB_encrypt(s, key, s);
++        smb2_aes128_ecb_encrypt(aes, s, s);
+ }
+ 
+-static void aes_ccm_crypt(unsigned char *key,
++static void aes_ccm_crypt(struct smb2_aes128_ecb_ctx *aes,
+                           unsigned char *nonce, size_t nlen,
+                           unsigned char *p, size_t plen)
+ {
+@@ -143,7 +144,7 @@ static void aes_ccm_crypt(unsigned char *key,
+         j = 0;
+         while (plen) {
+                 l = (plen > 16) ? 16 : plen;
+-                ccm_generate_s(key, nonce, nlen, plen, j + 1, &s[0]);
++                ccm_generate_s(aes, nonce, nlen, plen, j + 1, &s[0]);
+                 bxory(&p[j * 16], &s[0], l);
+ 
+                 j++;
+@@ -157,13 +158,18 @@ void aes128ccm_encrypt(unsigned char *key,
+                        unsigned char *p, size_t plen,
+                        unsigned char *m, size_t mlen)
+ {
++        struct smb2_aes128_ecb_ctx aes;
+         unsigned char s[16] _U_;
+ 
+-        ccm_generate_T(key, nonce, nlen, aad, alen, p, plen, m, mlen);
+-        ccm_generate_s(key, nonce, nlen, plen, 0, &s[0]);
++        if (smb2_aes128_ecb_init(&aes, key) < 0) {
++                return;
++        }
++        ccm_generate_T(&aes, nonce, nlen, aad, alen, p, plen, m, mlen);
++        ccm_generate_s(&aes, nonce, nlen, plen, 0, &s[0]);
+         bxory(m, &s[0], mlen);
+ 
+-        aes_ccm_crypt(key, nonce, nlen, p, plen);
++        aes_ccm_crypt(&aes, nonce, nlen, p, plen);
++        smb2_aes128_ecb_destroy(&aes);
+ }
+ 
+ int aes128ccm_decrypt(unsigned char *key,
+@@ -172,14 +178,19 @@ int aes128ccm_decrypt(unsigned char *key,
+                       unsigned char *p, size_t plen,
+                       unsigned char *m, size_t mlen)
+ {
++        struct smb2_aes128_ecb_ctx aes;
+         unsigned char s[16] _U_;
+         unsigned char tmp[16];
+ 
+-        aes_ccm_crypt(key, nonce, nlen, p, plen);
++        if (smb2_aes128_ecb_init(&aes, key) < 0) {
++                return -1;
++        }
++        aes_ccm_crypt(&aes, nonce, nlen, p, plen);
+ 
+-        ccm_generate_T(key, nonce, nlen, aad, alen, p, plen, tmp, mlen);
+-        ccm_generate_s(key, nonce, nlen, plen, 0, &s[0]);
++        ccm_generate_T(&aes, nonce, nlen, aad, alen, p, plen, tmp, mlen);
++        ccm_generate_s(&aes, nonce, nlen, plen, 0, &s[0]);
+         bxory(tmp, &s[0], mlen);
+ 
++        smb2_aes128_ecb_destroy(&aes);
+         return memcmp(tmp, m, mlen);
+ }
+diff --git a/lib/aes_apple.c b/lib/aes_apple.c
+index 1f672dd..177a5a5 100644
+--- a/lib/aes_apple.c
++++ b/lib/aes_apple.c
+@@ -22,46 +22,117 @@
+ 
+ #ifdef __APPLE__
+ 
++#include <string.h>
+ #include <CommonCrypto/CommonCrypto.h>
+ 
+ #define AES128_KEY_LEN 16
+ #define AES128_BLOCK_SIZE 16
+ 
+-void AES128_ECB_encrypt_apple(const uint8_t *input, const uint8_t *key, uint8_t *output) {
++int smb2_aes128_ecb_init_apple(void **cryptor_out, const uint8_t key[16]) {
+     CCCryptorRef cryptor = NULL;
+-
+-    // Create an AES ECB encryption context
+     CCCryptorStatus status = CCCryptorCreate(
+-        kCCEncrypt,         
+-        kCCAlgorithmAES,     
+-        kCCOptionECBMode,     
+-        key,                   
+-        AES128_KEY_LEN,         
+-        NULL,                    
+-        &cryptor           
++        kCCEncrypt,
++        kCCAlgorithmAES,
++        kCCOptionECBMode,
++        key,
++        AES128_KEY_LEN,
++        NULL,
++        &cryptor
+     );
+-
+-    // If creation was not successful then the encryption will fail, but there is no way to communicate this to caller. 
+-    // The result will be that the signature doesn't match as this method is used to calculate signatures.
+     if (status != kCCSuccess) {
+-        return;
++        *cryptor_out = NULL;
++        return -1;
+     }
+- 
+-    size_t dataOutMoved = 0;
+-    size_t dataOutAvailable = AES128_BLOCK_SIZE;
++    *cryptor_out = (void *)cryptor;
++    return 0;
++}
+ 
+-    // Perform the encryption
+-    status = CCCryptorUpdate(
+-        cryptor,          
+-        input,           
++void smb2_aes128_ecb_encrypt_apple(void *cryptor, const uint8_t input[16], uint8_t output[16]) {
++    size_t dataOutMoved = 0;
++    if (cryptor == NULL) {
++        return;
++    }
++    (void)CCCryptorUpdate(
++        (CCCryptorRef)cryptor,
++        input,
++        AES128_BLOCK_SIZE,
++        output,
+         AES128_BLOCK_SIZE,
+-        output,          
+-        dataOutAvailable,
+-        &dataOutMoved   
++        &dataOutMoved
+     );
++}
++
++void smb2_aes128_ecb_destroy_apple(void **cryptor_io) {
++    if (cryptor_io != NULL && *cryptor_io != NULL) {
++        CCCryptorRelease((CCCryptorRef)(*cryptor_io));
++        *cryptor_io = NULL;
++    }
++}
+ 
+-    // Clean up
+-    CCCryptorRelease(cryptor);
++int smb2_aes128_cbc_init_apple(void **cryptor_out, const uint8_t key[16]) {
++    static const uint8_t zero_iv[AES128_BLOCK_SIZE] = {0};
++    CCCryptorRef cryptor = NULL;
++    CCCryptorStatus status = CCCryptorCreate(
++        kCCEncrypt,
++        kCCAlgorithmAES,
++        0,
++        key,
++        AES128_KEY_LEN,
++        zero_iv,
++        &cryptor
++    );
++    if (status != kCCSuccess) {
++        *cryptor_out = NULL;
++        return -1;
++    }
++    *cryptor_out = (void *)cryptor;
++    return 0;
++}
++
++int smb2_aes128_cbc_update_blocks_apple(void *cryptor,
++                                        uint8_t iv[16],
++                                        const uint8_t *blocks,
++                                        size_t block_count) {
++    uint8_t out[4096];
++    if (cryptor == NULL) {
++        return -1;
++    }
++    while (block_count > 0) {
++        size_t chunk_blocks = block_count > 256 ? 256 : block_count;
++        size_t bytes = chunk_blocks * AES128_BLOCK_SIZE;
++        size_t moved = 0;
++        CCCryptorStatus status = CCCryptorUpdate(
++            (CCCryptorRef)cryptor,
++            blocks,
++            bytes,
++            out,
++            sizeof(out),
++            &moved
++        );
++        if (status != kCCSuccess || moved != bytes) {
++            return -1;
++        }
++        memcpy(iv, out + bytes - AES128_BLOCK_SIZE, AES128_BLOCK_SIZE);
++        blocks += bytes;
++        block_count -= chunk_blocks;
++    }
++    return 0;
++}
++
++void smb2_aes128_cbc_destroy_apple(void **cryptor_io) {
++    if (cryptor_io != NULL && *cryptor_io != NULL) {
++        CCCryptorRelease((CCCryptorRef)(*cryptor_io));
++        *cryptor_io = NULL;
++    }
++}
++
++void AES128_ECB_encrypt_apple(const uint8_t *input, const uint8_t *key, uint8_t *output) {
++    void *cryptor = NULL;
++    if (smb2_aes128_ecb_init_apple(&cryptor, key) != 0) {
++        return;
++    }
++    smb2_aes128_ecb_encrypt_apple(cryptor, input, output);
++    smb2_aes128_ecb_destroy_apple(&cryptor);
+ }
+ 
+ #endif
+diff --git a/lib/aes_apple.h b/lib/aes_apple.h
+index bed9013..191b8e5 100644
+--- a/lib/aes_apple.h
++++ b/lib/aes_apple.h
+@@ -27,8 +27,19 @@
+ #include <stdint.h>
+ #endif
+ 
++#include <stddef.h>
++
+ #ifdef __APPLE__
+ void AES128_ECB_encrypt_apple(const uint8_t* input, const uint8_t* key, uint8_t *output);
++int  smb2_aes128_ecb_init_apple(void **cryptor_out, const uint8_t key[16]);
++void smb2_aes128_ecb_encrypt_apple(void *cryptor, const uint8_t input[16], uint8_t output[16]);
++void smb2_aes128_ecb_destroy_apple(void **cryptor_io);
++int  smb2_aes128_cbc_init_apple(void **cryptor_out, const uint8_t key[16]);
++int  smb2_aes128_cbc_update_blocks_apple(void *cryptor,
++                                         uint8_t iv[16],
++                                         const uint8_t *blocks,
++                                         size_t block_count);
++void smb2_aes128_cbc_destroy_apple(void **cryptor_io);
+ #endif
+ 
+ #endif
+diff --git a/lib/libsmb2.syms b/lib/libsmb2.syms
+index 7483077..9aba82f 100644
+--- a/lib/libsmb2.syms
++++ b/lib/libsmb2.syms
+@@ -152,4 +152,6 @@ smb2_utf16_to_utf8
+ free_smb2_file_notify_change_information
+ smb2_notify_change
+ smb2_notify_change_filehandle_async
+-smb2_notify_change_async
+\ No newline at end of file
++smb2_notify_change_async
++smb2_pipeline_download
++smb2_pipeline_upload
+\ No newline at end of file
+diff --git a/lib/pdu.c b/lib/pdu.c
+index cb757fe..7ffb312 100644
+--- a/lib/pdu.c
++++ b/lib/pdu.c
+@@ -123,7 +123,7 @@ smb2_allocate_pdu(struct smb2_context *smb2, enum smb2_command command,
+                  */
+                 hdr->credit_charge = 1;
+         }
+-        hdr->credit_request_response = MAX_CREDITS - smb2->credits;
++        hdr->credit_request_response = (smb2->credits < MAX_CREDITS) ? (MAX_CREDITS - smb2->credits) : 0;
+ 
+         switch (command) {
+         case SMB2_NEGOTIATE:
+diff --git a/lib/smb2-pipeline.c b/lib/smb2-pipeline.c
+new file mode 100644
+index 0000000..8fa64f0
+--- /dev/null
++++ b/lib/smb2-pipeline.c
+@@ -0,0 +1,1309 @@
++/* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
++/*
++   Pipelined SMB2/3 file transfer engine for libsmb2.
++   Uses a credit-aware sliding window of concurrent smb2_pread_async /
++   smb2_pwrite_async operations overlapped with a dedicated POSIX disk I/O
++   worker thread.
++*/
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "compat.h"
++#include "slist.h"
++#include "smb2.h"
++#include "libsmb2.h"
++#include "libsmb2-raw.h"
++#include "libsmb2-private.h"
++
++#define PIPELINE_TARGET_CHUNK   (1024U * 1024U)      /* 1 MiB per SMB2 READ/WRITE */
++#define PIPELINE_TARGET_WINDOW  (8U * 1024U * 1024U) /* 8 MiB in flight */
++#define PIPELINE_MIN_INFLIGHT   4
++#define PIPELINE_MAX_INFLIGHT   16
++#define PIPELINE_DISK_HEADROOM  2
++#define PIPELINE_POLL_TICK_MS   100
++#define PIPELINE_CANCEL_DRAIN_MS 2000
++
++static uint64_t
++pipeline_monotonic_ms(void)
++{
++        struct timespec ts;
++        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
++                return 0;
++        }
++        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
++}
++
++static int
++pipeline_make_wake_pipe(int fds[2])
++{
++        int i;
++        if (pipe(fds) != 0) {
++                return -1;
++        }
++        for (i = 0; i < 2; i++) {
++                int flags = fcntl(fds[i], F_GETFL, 0);
++                if (flags >= 0) {
++                        (void)fcntl(fds[i], F_SETFL, flags | O_NONBLOCK);
++                }
++                (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
++        }
++        return 0;
++}
++
++static void
++pipeline_wake(int fd)
++{
++        uint8_t byte = 1;
++        ssize_t ignored;
++        if (fd >= 0) {
++                ignored = write(fd, &byte, 1);
++                (void)ignored;
++        }
++}
++
++static void
++pipeline_drain_wake(int fd)
++{
++        uint8_t buf[64];
++        while (fd >= 0 && read(fd, buf, sizeof(buf)) > 0) {
++        }
++}
++
++static int
++pipeline_available_credits(struct smb2_context *smb2)
++{
++        int queued = 0;
++        struct smb2_pdu *p;
++
++        for (p = smb2->outqueue; p != NULL; p = p->next) {
++                struct smb2_pdu *c;
++                for (c = p; c != NULL; c = c->next_compound) {
++                        queued += c->header.credit_charge;
++                }
++        }
++        return smb2->credits - queued;
++}
++
++static uint32_t
++pipeline_pick_chunk_size(struct smb2_context *smb2, int is_write)
++{
++        uint32_t server_max = is_write ? smb2->max_write_size : smb2->max_read_size;
++        uint32_t chunk;
++
++        if (server_max == 0) {
++                server_max = 65536U;
++        }
++        if (smb2->dialect <= SMB2_VERSION_0202) {
++                chunk = server_max < 65536U ? server_max : 65536U;
++        } else {
++                uint32_t credit_cap = (uint32_t)(MAX_CREDITS - 16) * 65536U;
++                chunk = server_max;
++                if (chunk > PIPELINE_TARGET_CHUNK) {
++                        chunk = PIPELINE_TARGET_CHUNK;
++                }
++                if (chunk > credit_cap) {
++                        chunk = credit_cap;
++                }
++                if (chunk > 65536U) {
++                        chunk &= ~65535U;
++                }
++        }
++        return chunk > 0 ? chunk : 65536U;
++}
++
++static int
++pipeline_pick_concurrency(uint32_t chunk_size, uint64_t file_size)
++{
++        uint64_t chunks;
++        int n;
++
++        n = (int)(PIPELINE_TARGET_WINDOW / chunk_size);
++        if (n < PIPELINE_MIN_INFLIGHT) {
++                n = PIPELINE_MIN_INFLIGHT;
++        }
++        if (n > PIPELINE_MAX_INFLIGHT) {
++                n = PIPELINE_MAX_INFLIGHT;
++        }
++        chunks = (file_size + chunk_size - 1ULL) / chunk_size;
++        if (chunks < (uint64_t)n) {
++                n = (int)(chunks > 0 ? chunks : 1);
++        }
++        return n;
++}
++
++static uint32_t
++pipeline_negotiate_send_len(struct smb2_context *smb2,
++                            uint32_t want_len,
++                            int inflight)
++{
++        int avail;
++        int need;
++
++        if (want_len == 0) {
++                return 0;
++        }
++        if (smb2->dialect <= SMB2_VERSION_0202) {
++                return want_len > 65536U ? 65536U : want_len;
++        }
++
++        avail = pipeline_available_credits(smb2);
++        need = (int)((want_len - 1U) / 65536U + 1U);
++        if (avail >= need) {
++                return want_len;
++        }
++        if (inflight > 0 || avail <= 0) {
++                return 0;
++        }
++        {
++                uint32_t max_bytes = (uint32_t)avail * 65536U;
++                return want_len < max_bytes ? want_len : max_bytes;
++        }
++}
++
++/*
++ * Closes the socket and flushes all pending PDUs (invoking their callbacks with
++ * SMB2_STATUS_SHUTDOWN while caller slot buffers are still alive) so freeing
++ * pipeline buffers afterwards cannot cause a use-after-free.
++ */
++static void
++pipeline_abort_context(struct smb2_context *smb2)
++{
++        smb2_close_context(smb2);
++
++        while (smb2->outqueue != NULL) {
++                struct smb2_pdu *pdu = smb2->outqueue;
++                smb2->outqueue = pdu->next;
++                if (pdu->cb != NULL) {
++                        pdu->cb(smb2, SMB2_STATUS_SHUTDOWN, NULL, pdu->cb_data);
++                }
++                smb2_free_pdu(smb2, pdu);
++        }
++        if (smb2->pdu != NULL) {
++                struct smb2_pdu *pdu = smb2->pdu;
++                smb2->pdu = NULL;
++                if (pdu->cb != NULL) {
++                        pdu->cb(smb2, SMB2_STATUS_SHUTDOWN, NULL, pdu->cb_data);
++                }
++                smb2_free_pdu(smb2, pdu);
++        }
++        while (smb2->waitqueue != NULL) {
++                struct smb2_pdu *pdu = smb2->waitqueue;
++                smb2->waitqueue = pdu->next;
++                if (pdu->cb != NULL) {
++                        pdu->cb(smb2, SMB2_STATUS_SHUTDOWN, NULL, pdu->cb_data);
++                }
++                smb2_free_pdu(smb2, pdu);
++        }
++        smb2_free_iovector(smb2, &smb2->in);
++}
++
++/* ============================================================================
++ * Pipelined download (SMB -> overlapped pwrite disk thread)
++ * ============================================================================ */
++
++struct dl_state;
++
++struct dl_slot {
++        struct dl_state *st;
++        uint8_t *buf;
++        uint64_t offset;
++        uint32_t target_len;
++        uint32_t done;
++        struct dl_slot *next;
++};
++
++struct dl_state {
++        struct smb2_context *smb2;
++        struct smb2fh *fh;
++        int local_fd;
++        uint64_t file_size;
++        uint32_t chunk_size;
++        int max_inflight;
++        int timeout_ms;
++        smb2_pipeline_progress_cb progress_cb;
++        void *progress_data;
++
++        uint64_t next_offset;
++        uint64_t bytes_received;
++        int inflight;
++        int err;
++        int cancelled;
++        int eof_seen;
++        int abort_all;
++        uint64_t last_activity_ms;
++        uint64_t cancel_start_ms;
++
++        struct dl_slot *retry_head;
++        struct dl_slot *retry_tail;
++
++        pthread_mutex_t mu;
++        pthread_cond_t disk_cv;
++        struct dl_slot *free_head;
++        struct dl_slot *free_tail;
++        struct dl_slot *disk_head;
++        struct dl_slot *disk_tail;
++        int disk_stop;
++        int disk_abort;
++        int disk_err;
++        int wake_pipe[2];
++};
++
++static void
++dl_push_free(struct dl_state *st, struct dl_slot *slot)
++{
++        slot->next = NULL;
++        pthread_mutex_lock(&st->mu);
++        if (st->free_tail != NULL) {
++                st->free_tail->next = slot;
++        } else {
++                st->free_head = slot;
++        }
++        st->free_tail = slot;
++        pthread_mutex_unlock(&st->mu);
++}
++
++static struct dl_slot *
++dl_pop_free(struct dl_state *st)
++{
++        struct dl_slot *slot;
++        pthread_mutex_lock(&st->mu);
++        slot = st->free_head;
++        if (slot != NULL) {
++                st->free_head = slot->next;
++                if (st->free_head == NULL) {
++                        st->free_tail = NULL;
++                }
++                slot->next = NULL;
++        }
++        pthread_mutex_unlock(&st->mu);
++        return slot;
++}
++
++static void
++dl_push_disk(struct dl_state *st, struct dl_slot *slot)
++{
++        slot->next = NULL;
++        pthread_mutex_lock(&st->mu);
++        if (st->disk_tail != NULL) {
++                st->disk_tail->next = slot;
++        } else {
++                st->disk_head = slot;
++        }
++        st->disk_tail = slot;
++        pthread_cond_signal(&st->disk_cv);
++        pthread_mutex_unlock(&st->mu);
++}
++
++static void
++dl_push_retry(struct dl_state *st, struct dl_slot *slot)
++{
++        slot->next = NULL;
++        if (st->retry_tail != NULL) {
++                st->retry_tail->next = slot;
++        } else {
++                st->retry_head = slot;
++        }
++        st->retry_tail = slot;
++}
++
++static void
++dl_push_retry_front(struct dl_state *st, struct dl_slot *slot)
++{
++        slot->next = st->retry_head;
++        st->retry_head = slot;
++        if (st->retry_tail == NULL) {
++                st->retry_tail = slot;
++        }
++}
++
++static struct dl_slot *
++dl_pop_retry(struct dl_state *st)
++{
++        struct dl_slot *slot = st->retry_head;
++        if (slot != NULL) {
++                st->retry_head = slot->next;
++                if (st->retry_head == NULL) {
++                        st->retry_tail = NULL;
++                }
++                slot->next = NULL;
++        }
++        return slot;
++}
++
++static void
++dl_mark_cancelled(struct dl_state *st)
++{
++        if (!st->cancelled) {
++                st->cancelled = 1;
++                st->abort_all = 1;
++                st->cancel_start_ms = pipeline_monotonic_ms();
++                pthread_mutex_lock(&st->mu);
++                st->disk_abort = 1;
++                pthread_cond_broadcast(&st->disk_cv);
++                pthread_mutex_unlock(&st->mu);
++        }
++}
++
++static void *
++dl_disk_worker(void *arg)
++{
++        struct dl_state *st = (struct dl_state *)arg;
++
++        for (;;) {
++                struct dl_slot *slot;
++                int skip_write;
++
++                pthread_mutex_lock(&st->mu);
++                while (st->disk_head == NULL && !st->disk_stop) {
++                        pthread_cond_wait(&st->disk_cv, &st->mu);
++                }
++                if (st->disk_head == NULL && st->disk_stop) {
++                        pthread_mutex_unlock(&st->mu);
++                        break;
++                }
++                slot = st->disk_head;
++                st->disk_head = slot->next;
++                if (st->disk_head == NULL) {
++                        st->disk_tail = NULL;
++                }
++                slot->next = NULL;
++                skip_write = st->disk_abort || st->disk_err != 0;
++                pthread_mutex_unlock(&st->mu);
++
++                if (!skip_write && slot->done > 0) {
++                        size_t written = 0;
++                        int write_err = 0;
++
++                        while (written < slot->done) {
++                                ssize_t n = pwrite(st->local_fd,
++                                                   slot->buf + written,
++                                                   slot->done - written,
++                                                   (off_t)(slot->offset + written));
++                                if (n < 0) {
++                                        if (errno == EINTR) {
++                                                continue;
++                                        }
++                                        write_err = errno ? -errno : -EIO;
++                                        break;
++                                }
++                                if (n == 0) {
++                                        write_err = -EIO;
++                                        break;
++                                }
++                                written += (size_t)n;
++                        }
++
++                        if (write_err != 0) {
++                                pthread_mutex_lock(&st->mu);
++                                if (st->disk_err == 0) {
++                                        st->disk_err = write_err;
++                                }
++                                st->disk_abort = 1;
++                                pthread_mutex_unlock(&st->mu);
++                        }
++                }
++
++                dl_push_free(st, slot);
++                pipeline_wake(st->wake_pipe[1]);
++        }
++        return NULL;
++}
++
++static void
++dl_read_cb(struct smb2_context *smb2, int status,
++           void *command_data, void *private_data)
++{
++        struct dl_slot *slot = (struct dl_slot *)private_data;
++        struct dl_state *st = slot->st;
++
++        (void)smb2;
++        (void)command_data;
++
++        st->inflight--;
++        st->last_activity_ms = pipeline_monotonic_ms();
++
++        if (status < 0) {
++                if (st->err == 0 && !st->cancelled) {
++                        st->err = status;
++                }
++                st->abort_all = 1;
++                dl_push_free(st, slot);
++                return;
++        }
++
++        if (status == 0) {
++                st->eof_seen = 1;
++                if (!st->abort_all && slot->done > 0) {
++                        dl_push_disk(st, slot);
++                } else {
++                        dl_push_free(st, slot);
++                }
++                return;
++        }
++
++        slot->done += (uint32_t)status;
++        st->bytes_received += (uint64_t)status;
++        if (st->bytes_received > st->file_size) {
++                st->bytes_received = st->file_size;
++        }
++
++        if (slot->done < slot->target_len && !st->abort_all) {
++                dl_push_retry(st, slot);
++                return;
++        }
++
++        if (!st->abort_all) {
++                dl_push_disk(st, slot);
++        } else {
++                dl_push_free(st, slot);
++        }
++
++        if (!st->cancelled && st->progress_cb != NULL) {
++                if (st->progress_cb(st->bytes_received, st->file_size, st->progress_data) == 0) {
++                        dl_mark_cancelled(st);
++                }
++        }
++}
++
++static void
++dl_submit_slots(struct dl_state *st)
++{
++        while (!st->abort_all && st->inflight < st->max_inflight) {
++                struct dl_slot *slot = dl_pop_retry(st);
++                int from_retry = (slot != NULL);
++                uint32_t want_len;
++                uint32_t send_len;
++
++                if (slot == NULL) {
++                        uint64_t remain;
++                        if (st->eof_seen || st->next_offset >= st->file_size) {
++                                break;
++                        }
++                        slot = dl_pop_free(st);
++                        if (slot == NULL) {
++                                break;
++                        }
++                        remain = st->file_size - st->next_offset;
++                        slot->offset = st->next_offset;
++                        slot->target_len = remain < (uint64_t)st->chunk_size
++                                ? (uint32_t)remain
++                                : st->chunk_size;
++                        slot->done = 0;
++                }
++
++                want_len = slot->target_len - slot->done;
++                send_len = pipeline_negotiate_send_len(st->smb2, want_len, st->inflight);
++                if (send_len == 0) {
++                        if (from_retry) {
++                                dl_push_retry_front(st, slot);
++                        } else {
++                                dl_push_free(st, slot);
++                        }
++                        break;
++                }
++
++                if (!from_retry) {
++                        slot->target_len = send_len;
++                        st->next_offset += send_len;
++                }
++
++                if (smb2_pread_async(st->smb2, st->fh,
++                                     slot->buf + slot->done,
++                                     send_len,
++                                     slot->offset + slot->done,
++                                     dl_read_cb, slot) < 0) {
++                        if (st->err == 0) {
++                                st->err = -EIO;
++                        }
++                        st->abort_all = 1;
++                        dl_push_free(st, slot);
++                        break;
++                }
++                st->inflight++;
++        }
++}
++
++int
++smb2_pipeline_download(struct smb2_context *smb2,
++                       struct smb2fh *fh,
++                       int local_fd,
++                       uint64_t file_size,
++                       int timeout_ms,
++                       smb2_pipeline_progress_cb progress_cb,
++                       void *progress_data,
++                       int *connection_broken)
++{
++        struct dl_state st;
++        struct dl_slot *slots = NULL;
++        int total_slots = 0;
++        int disk_started = 0;
++        int transport_broken = 0;
++        pthread_t disk_thread;
++        uint32_t alloc_size;
++        int i;
++
++        if (connection_broken != NULL) {
++                *connection_broken = 0;
++        }
++        if (smb2 == NULL || fh == NULL || local_fd < 0) {
++                return -EINVAL;
++        }
++        if (!SMB2_VALID_SOCKET(smb2->fd)) {
++                return -ENOTCONN;
++        }
++        if (file_size == 0) {
++                if (progress_cb != NULL && progress_cb(0, 0, progress_data) == 0) {
++                        return -ECANCELED;
++                }
++                return 0;
++        }
++
++        memset(&st, 0, sizeof(st));
++        st.smb2 = smb2;
++        st.fh = fh;
++        st.local_fd = local_fd;
++        st.file_size = file_size;
++        st.chunk_size = pipeline_pick_chunk_size(smb2, 0);
++        st.max_inflight = pipeline_pick_concurrency(st.chunk_size, file_size);
++        st.timeout_ms = timeout_ms > 0 ? timeout_ms : 60000;
++        st.progress_cb = progress_cb;
++        st.progress_data = progress_data;
++        st.last_activity_ms = pipeline_monotonic_ms();
++        st.wake_pipe[0] = -1;
++        st.wake_pipe[1] = -1;
++
++        {
++                uint64_t chunks = (file_size + st.chunk_size - 1ULL) / st.chunk_size;
++                uint64_t wanted = (uint64_t)(st.max_inflight + PIPELINE_DISK_HEADROOM);
++                total_slots = (int)(chunks < wanted ? chunks : wanted);
++                if (total_slots < 1) {
++                        total_slots = 1;
++                }
++        }
++        alloc_size = file_size < (uint64_t)st.chunk_size ? (uint32_t)file_size : st.chunk_size;
++
++        if (pthread_mutex_init(&st.mu, NULL) != 0) {
++                return -ENOMEM;
++        }
++        if (pthread_cond_init(&st.disk_cv, NULL) != 0) {
++                pthread_mutex_destroy(&st.mu);
++                return -ENOMEM;
++        }
++        if (pipeline_make_wake_pipe(st.wake_pipe) != 0) {
++                pthread_cond_destroy(&st.disk_cv);
++                pthread_mutex_destroy(&st.mu);
++                return -errno;
++        }
++
++        slots = (struct dl_slot *)calloc((size_t)total_slots, sizeof(*slots));
++        if (slots == NULL) {
++                st.err = -ENOMEM;
++                goto cleanup;
++        }
++        for (i = 0; i < total_slots; i++) {
++                slots[i].st = &st;
++                slots[i].buf = (uint8_t *)malloc(alloc_size);
++                if (slots[i].buf == NULL) {
++                        st.err = -ENOMEM;
++                        goto cleanup;
++                }
++                dl_push_free(&st, &slots[i]);
++        }
++
++        if (pthread_create(&disk_thread, NULL, dl_disk_worker, &st) != 0) {
++                st.err = -ENOMEM;
++                goto cleanup;
++        }
++        disk_started = 1;
++
++        dl_submit_slots(&st);
++
++        while (st.inflight > 0 || (!st.abort_all && ((!st.eof_seen && st.next_offset < st.file_size) || st.retry_head != NULL))) {
++                struct pollfd pfds[2];
++                int rc;
++                int disk_err_now;
++                uint64_t now_ms;
++
++                pthread_mutex_lock(&st.mu);
++                disk_err_now = st.disk_err;
++                pthread_mutex_unlock(&st.mu);
++                if (disk_err_now != 0) {
++                        if (st.err == 0) {
++                                st.err = disk_err_now;
++                        }
++                        st.abort_all = 1;
++                }
++
++                dl_submit_slots(&st);
++                if (st.inflight == 0 && (st.abort_all || ((st.eof_seen || st.next_offset >= st.file_size) && st.retry_head == NULL))) {
++                        break;
++                }
++
++                pfds[0].fd = smb2_get_fd(smb2);
++                pfds[0].events = (short)smb2_which_events(smb2);
++                pfds[0].revents = 0;
++                pfds[1].fd = st.wake_pipe[0];
++                pfds[1].events = POLLIN;
++                pfds[1].revents = 0;
++
++                if (pfds[0].fd < 0) {
++                        if (st.err == 0) {
++                                st.err = -ENOTCONN;
++                        }
++                        transport_broken = 1;
++                        break;
++                }
++
++                rc = poll(pfds, 2, PIPELINE_POLL_TICK_MS);
++                if (rc < 0) {
++                        if (errno == EINTR || errno == EAGAIN) {
++                                continue;
++                        }
++                        if (st.err == 0) {
++                                st.err = -errno;
++                        }
++                        break;
++                }
++
++                if (pfds[1].revents & POLLIN) {
++                        pipeline_drain_wake(st.wake_pipe[0]);
++                        st.last_activity_ms = pipeline_monotonic_ms();
++                }
++
++                if (pfds[0].revents != 0) {
++                        if (smb2_service(smb2, pfds[0].revents) < 0) {
++                                if (st.err == 0) {
++                                        st.err = -EIO;
++                                }
++                                st.abort_all = 1;
++                                transport_broken = 1;
++                                break;
++                        }
++                }
++
++                if (!st.cancelled && st.progress_cb != NULL) {
++                        if (st.progress_cb(st.bytes_received, st.file_size, st.progress_data) == 0) {
++                                dl_mark_cancelled(&st);
++                        }
++                }
++
++                now_ms = pipeline_monotonic_ms();
++                if (st.cancelled && st.inflight > 0 &&
++                    (now_ms - st.cancel_start_ms) >= (uint64_t)PIPELINE_CANCEL_DRAIN_MS) {
++                        break;
++                }
++                if (!st.cancelled && st.timeout_ms > 0 &&
++                    (now_ms - st.last_activity_ms) >= (uint64_t)st.timeout_ms) {
++                        if (st.err == 0) {
++                                st.err = -ETIMEDOUT;
++                        }
++                        st.abort_all = 1;
++                        break;
++                }
++        }
++
++cleanup:
++        if (st.inflight > 0 || transport_broken) {
++                pipeline_abort_context(smb2);
++                if (connection_broken != NULL) {
++                        *connection_broken = 1;
++                }
++        }
++
++        if (disk_started) {
++                pthread_mutex_lock(&st.mu);
++                st.disk_stop = 1;
++                if (st.cancelled || st.err != 0) {
++                        st.disk_abort = 1;
++                }
++                pthread_cond_broadcast(&st.disk_cv);
++                pthread_mutex_unlock(&st.mu);
++                (void)pthread_join(disk_thread, NULL);
++        }
++
++        if (st.err == 0 && !st.cancelled && st.disk_err != 0) {
++                st.err = st.disk_err;
++        }
++
++        if (st.wake_pipe[0] >= 0) {
++                close(st.wake_pipe[0]);
++        }
++        if (st.wake_pipe[1] >= 0) {
++                close(st.wake_pipe[1]);
++        }
++        pthread_cond_destroy(&st.disk_cv);
++        pthread_mutex_destroy(&st.mu);
++
++        if (slots != NULL) {
++                for (i = 0; i < total_slots; i++) {
++                        free(slots[i].buf);
++                }
++                free(slots);
++        }
++
++        return st.cancelled ? -ECANCELED : st.err;
++}
++
++/* ============================================================================
++ * Pipelined upload (overlapped pread disk thread -> SMB)
++ * ============================================================================ */
++
++struct ul_state;
++
++struct ul_slot {
++        struct ul_state *st;
++        uint8_t *buf;
++        uint64_t offset;
++        uint32_t len;
++        uint32_t done;
++        struct ul_slot *next;
++};
++
++struct ul_state {
++        struct smb2_context *smb2;
++        struct smb2fh *fh;
++        int local_fd;
++        uint64_t file_size;
++        uint32_t chunk_size;
++        int max_inflight;
++        int timeout_ms;
++        smb2_pipeline_progress_cb progress_cb;
++        void *progress_data;
++
++        uint64_t bytes_written;
++        int inflight;
++        int err;
++        int cancelled;
++        int abort_all;
++        uint64_t last_activity_ms;
++        uint64_t cancel_start_ms;
++
++        struct ul_slot *retry_head;
++        struct ul_slot *retry_tail;
++
++        pthread_mutex_t mu;
++        pthread_cond_t disk_cv;
++        struct ul_slot *free_head;
++        struct ul_slot *free_tail;
++        struct ul_slot *ready_head;
++        struct ul_slot *ready_tail;
++        int disk_stop;
++        int disk_eof;
++        int disk_err;
++        int wake_pipe[2];
++};
++
++static void
++ul_push_free(struct ul_state *st, struct ul_slot *slot)
++{
++        slot->next = NULL;
++        pthread_mutex_lock(&st->mu);
++        if (st->free_tail != NULL) {
++                st->free_tail->next = slot;
++        } else {
++                st->free_head = slot;
++        }
++        st->free_tail = slot;
++        pthread_cond_signal(&st->disk_cv);
++        pthread_mutex_unlock(&st->mu);
++}
++
++static struct ul_slot *
++ul_pop_ready(struct ul_state *st)
++{
++        struct ul_slot *slot;
++        pthread_mutex_lock(&st->mu);
++        slot = st->ready_head;
++        if (slot != NULL) {
++                st->ready_head = slot->next;
++                if (st->ready_head == NULL) {
++                        st->ready_tail = NULL;
++                }
++                slot->next = NULL;
++        }
++        pthread_mutex_unlock(&st->mu);
++        return slot;
++}
++
++static void
++ul_push_ready_front(struct ul_state *st, struct ul_slot *slot)
++{
++        pthread_mutex_lock(&st->mu);
++        slot->next = st->ready_head;
++        st->ready_head = slot;
++        if (st->ready_tail == NULL) {
++                st->ready_tail = slot;
++        }
++        pthread_mutex_unlock(&st->mu);
++}
++
++static void
++ul_push_retry(struct ul_state *st, struct ul_slot *slot)
++{
++        slot->next = NULL;
++        if (st->retry_tail != NULL) {
++                st->retry_tail->next = slot;
++        } else {
++                st->retry_head = slot;
++        }
++        st->retry_tail = slot;
++}
++
++static void
++ul_push_retry_front(struct ul_state *st, struct ul_slot *slot)
++{
++        slot->next = st->retry_head;
++        st->retry_head = slot;
++        if (st->retry_tail == NULL) {
++                st->retry_tail = slot;
++        }
++}
++
++static struct ul_slot *
++ul_pop_retry(struct ul_state *st)
++{
++        struct ul_slot *slot = st->retry_head;
++        if (slot != NULL) {
++                st->retry_head = slot->next;
++                if (st->retry_head == NULL) {
++                        st->retry_tail = NULL;
++                }
++                slot->next = NULL;
++        }
++        return slot;
++}
++
++static void
++ul_mark_cancelled(struct ul_state *st)
++{
++        if (!st->cancelled) {
++                st->cancelled = 1;
++                st->abort_all = 1;
++                st->cancel_start_ms = pipeline_monotonic_ms();
++                pthread_mutex_lock(&st->mu);
++                st->disk_stop = 1;
++                pthread_cond_broadcast(&st->disk_cv);
++                pthread_mutex_unlock(&st->mu);
++        }
++}
++
++static void *
++ul_disk_worker(void *arg)
++{
++        struct ul_state *st = (struct ul_state *)arg;
++        uint64_t next_read = 0;
++
++        for (;;) {
++                struct ul_slot *slot;
++                uint64_t remain;
++                uint32_t want;
++                size_t got = 0;
++                int read_err = 0;
++
++                pthread_mutex_lock(&st->mu);
++                while (st->free_head == NULL && !st->disk_stop && next_read < st->file_size) {
++                        pthread_cond_wait(&st->disk_cv, &st->mu);
++                }
++                if (st->disk_stop || next_read >= st->file_size) {
++                        st->disk_eof = 1;
++                        pthread_mutex_unlock(&st->mu);
++                        pipeline_wake(st->wake_pipe[1]);
++                        break;
++                }
++                slot = st->free_head;
++                st->free_head = slot->next;
++                if (st->free_head == NULL) {
++                        st->free_tail = NULL;
++                }
++                slot->next = NULL;
++                pthread_mutex_unlock(&st->mu);
++
++                remain = st->file_size - next_read;
++                want = remain < (uint64_t)st->chunk_size ? (uint32_t)remain : st->chunk_size;
++
++                while (got < want) {
++                        ssize_t n = pread(st->local_fd,
++                                          slot->buf + got,
++                                          want - got,
++                                          (off_t)(next_read + got));
++                        if (n < 0) {
++                                if (errno == EINTR) {
++                                        continue;
++                                }
++                                read_err = errno ? -errno : -EIO;
++                                break;
++                        }
++                        if (n == 0) {
++                                read_err = -EIO;
++                                break;
++                        }
++                        got += (size_t)n;
++                }
++
++                if (read_err != 0) {
++                        pthread_mutex_lock(&st->mu);
++                        if (st->disk_err == 0) {
++                                st->disk_err = read_err;
++                        }
++                        st->disk_eof = 1;
++                        slot->next = st->free_head;
++                        st->free_head = slot;
++                        if (st->free_tail == NULL) {
++                                st->free_tail = slot;
++                        }
++                        pthread_mutex_unlock(&st->mu);
++                        pipeline_wake(st->wake_pipe[1]);
++                        break;
++                }
++
++                slot->offset = next_read;
++                slot->len = want;
++                slot->done = 0;
++                next_read += want;
++
++                pthread_mutex_lock(&st->mu);
++                if (st->ready_tail != NULL) {
++                        st->ready_tail->next = slot;
++                } else {
++                        st->ready_head = slot;
++                }
++                st->ready_tail = slot;
++                if (next_read >= st->file_size) {
++                        st->disk_eof = 1;
++                }
++                pthread_mutex_unlock(&st->mu);
++                pipeline_wake(st->wake_pipe[1]);
++
++                if (next_read >= st->file_size) {
++                        break;
++                }
++        }
++        return NULL;
++}
++
++static void
++ul_write_cb(struct smb2_context *smb2, int status,
++            void *command_data, void *private_data)
++{
++        struct ul_slot *slot = (struct ul_slot *)private_data;
++        struct ul_state *st = slot->st;
++
++        (void)smb2;
++        (void)command_data;
++
++        st->inflight--;
++        st->last_activity_ms = pipeline_monotonic_ms();
++
++        if (status <= 0) {
++                if (st->err == 0 && !st->cancelled) {
++                        st->err = status < 0 ? status : -EIO;
++                }
++                st->abort_all = 1;
++                ul_push_free(st, slot);
++                return;
++        }
++
++        slot->done += (uint32_t)status;
++        st->bytes_written += (uint64_t)status;
++        if (st->bytes_written > st->file_size) {
++                st->bytes_written = st->file_size;
++        }
++
++        if (slot->done < slot->len && !st->abort_all) {
++                ul_push_retry(st, slot);
++                return;
++        }
++
++        ul_push_free(st, slot);
++
++        if (!st->cancelled && st->progress_cb != NULL) {
++                if (st->progress_cb(st->bytes_written, st->file_size, st->progress_data) == 0) {
++                        ul_mark_cancelled(st);
++                }
++        }
++}
++
++static void
++ul_submit_slots(struct ul_state *st)
++{
++        while (!st->abort_all && st->inflight < st->max_inflight) {
++                struct ul_slot *slot = ul_pop_retry(st);
++                int from_retry = (slot != NULL);
++                uint32_t want_len;
++                uint32_t send_len;
++
++                if (slot == NULL) {
++                        slot = ul_pop_ready(st);
++                        if (slot == NULL) {
++                                break;
++                        }
++                }
++
++                want_len = slot->len - slot->done;
++                send_len = pipeline_negotiate_send_len(st->smb2, want_len, st->inflight);
++                if (send_len == 0) {
++                        if (from_retry) {
++                                ul_push_retry_front(st, slot);
++                        } else {
++                                ul_push_ready_front(st, slot);
++                        }
++                        break;
++                }
++
++                if (smb2_pwrite_async(st->smb2, st->fh,
++                                      slot->buf + slot->done,
++                                      send_len,
++                                      slot->offset + slot->done,
++                                      ul_write_cb, slot) < 0) {
++                        if (st->err == 0) {
++                                st->err = -EIO;
++                        }
++                        st->abort_all = 1;
++                        ul_push_free(st, slot);
++                        break;
++                }
++                st->inflight++;
++        }
++}
++
++int
++smb2_pipeline_upload(struct smb2_context *smb2,
++                     struct smb2fh *fh,
++                     int local_fd,
++                     uint64_t file_size,
++                     int timeout_ms,
++                     smb2_pipeline_progress_cb progress_cb,
++                     void *progress_data,
++                     int *connection_broken)
++{
++        struct ul_state st;
++        struct ul_slot *slots = NULL;
++        int total_slots = 0;
++        int disk_started = 0;
++        int transport_broken = 0;
++        pthread_t disk_thread;
++        uint32_t alloc_size;
++        int i;
++
++        if (connection_broken != NULL) {
++                *connection_broken = 0;
++        }
++        if (smb2 == NULL || fh == NULL || local_fd < 0) {
++                return -EINVAL;
++        }
++        if (!SMB2_VALID_SOCKET(smb2->fd)) {
++                return -ENOTCONN;
++        }
++        if (file_size == 0) {
++                if (progress_cb != NULL && progress_cb(0, 0, progress_data) == 0) {
++                        return -ECANCELED;
++                }
++                return 0;
++        }
++
++        memset(&st, 0, sizeof(st));
++        st.smb2 = smb2;
++        st.fh = fh;
++        st.local_fd = local_fd;
++        st.file_size = file_size;
++        st.chunk_size = pipeline_pick_chunk_size(smb2, 1);
++        st.max_inflight = pipeline_pick_concurrency(st.chunk_size, file_size);
++        st.timeout_ms = timeout_ms > 0 ? timeout_ms : 60000;
++        st.progress_cb = progress_cb;
++        st.progress_data = progress_data;
++        st.last_activity_ms = pipeline_monotonic_ms();
++        st.wake_pipe[0] = -1;
++        st.wake_pipe[1] = -1;
++
++        {
++                uint64_t chunks = (file_size + st.chunk_size - 1ULL) / st.chunk_size;
++                uint64_t wanted = (uint64_t)(st.max_inflight + PIPELINE_DISK_HEADROOM);
++                total_slots = (int)(chunks < wanted ? chunks : wanted);
++                if (total_slots < 1) {
++                        total_slots = 1;
++                }
++        }
++        alloc_size = file_size < (uint64_t)st.chunk_size ? (uint32_t)file_size : st.chunk_size;
++
++        if (pthread_mutex_init(&st.mu, NULL) != 0) {
++                return -ENOMEM;
++        }
++        if (pthread_cond_init(&st.disk_cv, NULL) != 0) {
++                pthread_mutex_destroy(&st.mu);
++                return -ENOMEM;
++        }
++        if (pipeline_make_wake_pipe(st.wake_pipe) != 0) {
++                pthread_cond_destroy(&st.disk_cv);
++                pthread_mutex_destroy(&st.mu);
++                return -errno;
++        }
++
++        slots = (struct ul_slot *)calloc((size_t)total_slots, sizeof(*slots));
++        if (slots == NULL) {
++                st.err = -ENOMEM;
++                goto cleanup;
++        }
++        for (i = 0; i < total_slots; i++) {
++                slots[i].st = &st;
++                slots[i].buf = (uint8_t *)malloc(alloc_size);
++                if (slots[i].buf == NULL) {
++                        st.err = -ENOMEM;
++                        goto cleanup;
++                }
++                ul_push_free(&st, &slots[i]);
++        }
++
++        if (pthread_create(&disk_thread, NULL, ul_disk_worker, &st) != 0) {
++                st.err = -ENOMEM;
++                goto cleanup;
++        }
++        disk_started = 1;
++
++        for (;;) {
++                struct pollfd pfds[2];
++                int rc;
++                int disk_eof_now;
++                int disk_err_now;
++                int has_ready;
++                uint64_t now_ms;
++
++                pthread_mutex_lock(&st.mu);
++                disk_eof_now = st.disk_eof;
++                disk_err_now = st.disk_err;
++                has_ready = (st.ready_head != NULL);
++                pthread_mutex_unlock(&st.mu);
++
++                if (disk_err_now != 0) {
++                        if (st.err == 0) {
++                                st.err = disk_err_now;
++                        }
++                        st.abort_all = 1;
++                }
++
++                ul_submit_slots(&st);
++
++                pthread_mutex_lock(&st.mu);
++                disk_eof_now = st.disk_eof;
++                has_ready = (st.ready_head != NULL);
++                pthread_mutex_unlock(&st.mu);
++
++                if (st.inflight == 0 && (st.abort_all || (disk_eof_now && !has_ready && st.retry_head == NULL))) {
++                        break;
++                }
++
++                pfds[0].fd = smb2_get_fd(smb2);
++                pfds[0].events = (short)smb2_which_events(smb2);
++                pfds[0].revents = 0;
++                pfds[1].fd = st.wake_pipe[0];
++                pfds[1].events = POLLIN;
++                pfds[1].revents = 0;
++
++                if (pfds[0].fd < 0) {
++                        if (st.err == 0) {
++                                st.err = -ENOTCONN;
++                        }
++                        transport_broken = 1;
++                        break;
++                }
++
++                rc = poll(pfds, 2, PIPELINE_POLL_TICK_MS);
++                if (rc < 0) {
++                        if (errno == EINTR || errno == EAGAIN) {
++                                continue;
++                        }
++                        if (st.err == 0) {
++                                st.err = -errno;
++                        }
++                        break;
++                }
++
++                if (pfds[1].revents & POLLIN) {
++                        pipeline_drain_wake(st.wake_pipe[0]);
++                        st.last_activity_ms = pipeline_monotonic_ms();
++                }
++
++                if (pfds[0].revents != 0) {
++                        if (smb2_service(smb2, pfds[0].revents) < 0) {
++                                if (st.err == 0) {
++                                        st.err = -EIO;
++                                }
++                                st.abort_all = 1;
++                                transport_broken = 1;
++                                break;
++                        }
++                }
++
++                if (!st.cancelled && st.progress_cb != NULL) {
++                        if (st.progress_cb(st.bytes_written, st.file_size, st.progress_data) == 0) {
++                                ul_mark_cancelled(&st);
++                        }
++                }
++
++                now_ms = pipeline_monotonic_ms();
++                if (st.cancelled && st.inflight > 0 &&
++                    (now_ms - st.cancel_start_ms) >= (uint64_t)PIPELINE_CANCEL_DRAIN_MS) {
++                        break;
++                }
++                if (!st.cancelled && st.timeout_ms > 0 &&
++                    (now_ms - st.last_activity_ms) >= (uint64_t)st.timeout_ms) {
++                        if (st.err == 0) {
++                                st.err = -ETIMEDOUT;
++                        }
++                        st.abort_all = 1;
++                        break;
++                }
++        }
++
++cleanup:
++        if (st.inflight > 0 || transport_broken) {
++                pipeline_abort_context(smb2);
++                if (connection_broken != NULL) {
++                        *connection_broken = 1;
++                }
++        }
++
++        if (disk_started) {
++                pthread_mutex_lock(&st.mu);
++                st.disk_stop = 1;
++                pthread_cond_broadcast(&st.disk_cv);
++                pthread_mutex_unlock(&st.mu);
++                (void)pthread_join(disk_thread, NULL);
++        }
++
++        if (st.err == 0 && !st.cancelled && st.disk_err != 0) {
++                st.err = st.disk_err;
++        }
++
++        if (st.wake_pipe[0] >= 0) {
++                close(st.wake_pipe[0]);
++        }
++        if (st.wake_pipe[1] >= 0) {
++                close(st.wake_pipe[1]);
++        }
++        pthread_cond_destroy(&st.disk_cv);
++        pthread_mutex_destroy(&st.mu);
++
++        if (slots != NULL) {
++                for (i = 0; i < total_slots; i++) {
++                        free(slots[i].buf);
++                }
++                free(slots);
++        }
++
++        return st.cancelled ? -ECANCELED : st.err;
++}
+diff --git a/lib/smb2-signing.c b/lib/smb2-signing.c
+index 61de979..fccfcab 100644
+--- a/lib/smb2-signing.c
++++ b/lib/smb2-signing.c
+@@ -120,47 +120,118 @@ void aes_cmac_sub_keys(
+         }
+ }
+ 
+-void smb3_aes_cmac_128(uint8_t key[AES128_KEY_LEN],
+-                   uint8_t * msg,
+-                   uint64_t msg_len,
+-                   uint8_t mac[AES128_KEY_LEN]
+-                  )
++static int
++smb3_aes_cmac_128_iov(uint8_t key[AES128_KEY_LEN],
++                      const struct smb2_iovec *iov,
++                      size_t niov,
++                      uint8_t mac[AES128_KEY_LEN])
+ {
++        struct smb2_aes128_cbc_ctx cbc;
+         uint8_t sub_key1[AES128_KEY_LEN] = {0};
+         uint8_t sub_key2[AES128_KEY_LEN] = {0};
+-        uint8_t scratch[AES128_KEY_LEN] = {0};
+-        uint64_t n = (msg_len + AES128_KEY_LEN - 1) / AES128_KEY_LEN;
+-        uint64_t rem = msg_len % AES128_KEY_LEN;
+-        uint64_t i = 0;
+-        int is_last_block_complete = n != 0 && rem == 0;
+-
+-        if (n == 0) {
+-                n = 1;
++        uint8_t pending[AES128_KEY_LEN] = {0};
++        size_t pending_len = 0;
++        size_t total_len = 0;
++        size_t remaining = 0;
++        size_t i;
++
++        for (i = 0; i < niov; i++) {
++                total_len += iov[i].len;
+         }
+ 
+         aes_cmac_sub_keys(key, sub_key1, sub_key2);
++        if (smb2_aes128_cbc_init(&cbc, key) < 0) {
++                return -1;
++        }
+ 
+-        memset(mac, 0, AES128_KEY_LEN);
++        if (total_len == 0) {
++                pending[0] = 0x80;
++                aes_cmac_xor(pending, sub_key2);
++                if (smb2_aes128_cbc_update_blocks(&cbc, pending, 1) < 0) {
++                        smb2_aes128_cbc_destroy(&cbc);
++                        return -1;
++                }
++                memcpy(mac, cbc.iv, AES128_KEY_LEN);
++                smb2_aes128_cbc_destroy(&cbc);
++                return 0;
++        }
+ 
+-        for (i = 0; i < n - 1; i++) {
+-                aes_cmac_xor(mac, &msg[i*AES128_KEY_LEN]);
+-                AES128_ECB_encrypt(mac, key, scratch);
+-                memcpy(mac, scratch, AES128_KEY_LEN);
++        remaining = total_len;
++        for (i = 0; i < niov; i++) {
++                const uint8_t *p = iov[i].buf;
++                size_t len = iov[i].len;
++
++                while (len > 0) {
++                        if (pending_len > 0) {
++                                size_t take = AES128_KEY_LEN - pending_len;
++                                if (take > len) {
++                                        take = len;
++                                }
++                                memcpy(pending + pending_len, p, take);
++                                p += take;
++                                len -= take;
++                                pending_len += take;
++                                if (pending_len == AES128_KEY_LEN && remaining > AES128_KEY_LEN) {
++                                        if (smb2_aes128_cbc_update_blocks(&cbc, pending, 1) < 0) {
++                                                smb2_aes128_cbc_destroy(&cbc);
++                                                return -1;
++                                        }
++                                        remaining -= AES128_KEY_LEN;
++                                        pending_len = 0;
++                                }
++                        } else {
++                                size_t avail_for_prefix = remaining > AES128_KEY_LEN ? (remaining - 1) : 0;
++                                size_t direct_bytes = len < avail_for_prefix ? len : avail_for_prefix;
++                                size_t full_blocks = direct_bytes / AES128_KEY_LEN;
++
++                                if (full_blocks > 0) {
++                                        size_t consumed = full_blocks * AES128_KEY_LEN;
++                                        if (smb2_aes128_cbc_update_blocks(&cbc, p, full_blocks) < 0) {
++                                                smb2_aes128_cbc_destroy(&cbc);
++                                                return -1;
++                                        }
++                                        p += consumed;
++                                        len -= consumed;
++                                        remaining -= consumed;
++                                } else {
++                                        size_t take = len < AES128_KEY_LEN ? len : AES128_KEY_LEN;
++                                        memcpy(pending, p, take);
++                                        pending_len = take;
++                                        p += take;
++                                        len -= take;
++                                }
++                        }
++                }
+         }
+ 
+-        if (is_last_block_complete) {
+-                memcpy(scratch, &msg[i*AES128_KEY_LEN], AES128_KEY_LEN);
+-                aes_cmac_xor(scratch, sub_key1);
++        if (pending_len == AES128_KEY_LEN) {
++                aes_cmac_xor(pending, sub_key1);
+         } else {
+-                memcpy(scratch, &msg[i*AES128_KEY_LEN], (size_t)rem);
+-                scratch[rem] = 0x80;
+-                memset(&scratch[rem + 1], 0, AES128_KEY_LEN - ((size_t)rem + 1));
+-                aes_cmac_xor(scratch, sub_key2);
++                pending[pending_len] = 0x80;
++                memset(pending + pending_len + 1, 0, AES128_KEY_LEN - pending_len - 1);
++                aes_cmac_xor(pending, sub_key2);
++        }
++
++        if (smb2_aes128_cbc_update_blocks(&cbc, pending, 1) < 0) {
++                smb2_aes128_cbc_destroy(&cbc);
++                return -1;
+         }
++        memcpy(mac, cbc.iv, AES128_KEY_LEN);
++        smb2_aes128_cbc_destroy(&cbc);
++        return 0;
++}
+ 
+-        aes_cmac_xor(mac, scratch);
+-        AES128_ECB_encrypt(mac, key, scratch);
+-        memcpy(mac, scratch, AES128_KEY_LEN);
++void smb3_aes_cmac_128(uint8_t key[AES128_KEY_LEN],
++                   uint8_t * msg,
++                   uint64_t msg_len,
++                   uint8_t mac[AES128_KEY_LEN]
++                  )
++{
++        struct smb2_iovec vec;
++        vec.buf = msg;
++        vec.len = (size_t)msg_len;
++        vec.free = NULL;
++        (void)smb3_aes_cmac_128_iov(key, &vec, 1, mac);
+ }
+ 
+ int
+@@ -172,28 +243,11 @@ smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
+         memset(iov[0].buf + 48, 0, 16);
+ 
+         if (smb2->dialect > SMB2_VERSION_0210) {
+-                size_t i = 0;
+-                size_t len = 0, offset = 0;
+                 uint8_t aes_mac[AES_BLOCK_SIZE];
+-                /* combine the buffers into one */
+-                uint8_t *msg = NULL;
+-
+-                for (i=0; i < niov; i++) {
+-                        len += iov[i].len;
+-                }
+-                msg = (uint8_t *) malloc(len);
+-                if (msg == NULL) {
+-                        smb2_set_error(smb2, "Failed to allocate buffer for "
+-                                       "signature calculation");
++                if (smb3_aes_cmac_128_iov(smb2->signing_key, iov, niov, aes_mac) < 0) {
++                        smb2_set_error(smb2, "Failed to compute AES-CMAC signature");
+                         return -1;
+                 }
+-
+-                for (i=0; i < niov; i++) {
+-                        memcpy(msg + offset, iov[i].buf, iov[i].len);
+-                        offset += iov[i].len;
+-                }
+-                smb3_aes_cmac_128(smb2->signing_key, msg, offset, aes_mac);
+-                free(msg);
+                 memcpy(&signature[0], aes_mac, SMB2_SIGNATURE_SIZE);
+         } else {
+                 HMACContext ctx;
+@@ -272,5 +326,7 @@ smb2_pdu_check_signature(struct smb2_context *smb2,
+                          struct smb2_pdu *pdu
+                          )
+ {
++        (void)smb2;
++        (void)pdu;
+         return 0;
+ }
+diff --git a/lib/socket.c b/lib/socket.c
+index d56a240..7ec5aef 100644
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -461,6 +461,9 @@ read_more_data:
+ 
+                 if (!smb2_is_server(smb2)) {
+                         smb2->credits += smb2->hdr.credit_request_response;
++                        if (smb2->credits > MAX_CREDITS) {
++                                smb2->credits = MAX_CREDITS;
++                        }
+                         /* Got credit, recheck if there are pending pdu to be sent. */
+                         smb2_change_events(smb2, smb2->fd, smb2_which_events(smb2));
+                 }
+@@ -1094,6 +1097,12 @@ connect_async_ai(struct smb2_context *smb2, const struct addrinfo *ai, int *fd_o
+ 
+         set_nonblocking(fd);
+         set_tcp_sockopt(fd, TCP_NODELAY, 1);
++#ifdef SO_NOSIGPIPE
++        {
++                int nosigpipe = 1;
++                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
++        }
++#endif
+ #if 0 == CONFIGURE_OPTION_TCP_LINGER
+         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void*)&yes, sizeof yes);
+         setsockopt(fd, SOL_SOCKET, SO_LINGER, (const void*)&lin, sizeof lin);

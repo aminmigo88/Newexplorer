@@ -1,5 +1,4 @@
 import Foundation
-import AMSMB2
 import Photos
 
 struct ExplorerError: LocalizedError {
@@ -57,21 +56,17 @@ final class FolderGrant {
 }
 
 final class Share {
-    let client: SMB2Manager
+    let backend: any SMBBackend
     let name: String
     let host: String
     let user: String
     // The PC's name for addresses and Send, such as MSI; the address it was reached at until a name is known.
     var displayName: String
-    init(host: String, share: String, user: String, password: String) throws {
-        var parts = URLComponents()
-        parts.scheme = "smb"
-        parts.host = host
-        guard !host.isEmpty, !host.contains("/"), !share.isEmpty, !user.isEmpty,
-              let url = parts.url,
-              let client = SMB2Manager(url: url, credential: URLCredential(user: user, password: password, persistence: .forSession))
-        else { throw ExplorerError("Enter a computer name or IP address, share name and username.") }
-        self.client = client
+    init(host: String, share: String, user: String, password: String, backend: (any SMBBackend)? = nil) throws {
+        guard !host.isEmpty, !host.contains("/"), !share.isEmpty, !user.isEmpty else {
+            throw ExplorerError("Enter a computer name or IP address, share name and username.")
+        }
+        self.backend = try backend ?? AMSMB2Backend(host: host, user: user, password: password)
         self.host = host
         self.user = user
         self.displayName = host
@@ -106,25 +101,20 @@ final class Share {
     }
     // The shared folders a computer offers to this account, without the hidden ones that end in $.
     static func list(host: String, user: String, password: String) async throws -> [String] {
-        var parts = URLComponents()
-        parts.scheme = "smb"
-        parts.host = host
-        guard !host.isEmpty, !host.contains("/"), !user.isEmpty, let url = parts.url,
-              let client = SMB2Manager(url: url, credential: URLCredential(user: user, password: password, persistence: .forSession))
-        else { throw ExplorerError("Enter a computer name or IP address and username.") }
+        guard !host.isEmpty, !host.contains("/"), !user.isEmpty else {
+            throw ExplorerError("Enter a computer name or IP address and username.")
+        }
+        let backend = try AMSMB2Backend(host: host, user: user, password: password)
         try await checkAnswering(host)
-        let shares = try await client.listShares()
-        return shares.map { $0.name }.filter { !$0.hasSuffix("$") && (try? safeName($0)) != nil }
+        let shares = try await backend.listShares()
+        return shares.filter { !$0.hasSuffix("$") && (try? safeName($0)) != nil }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
     func entries(_ path: String) async throws -> [Entry] {
         try await ShareRecovery.shared.recover(in: ShareFolder(self, path), remote: SMBDirectory(server: self, path: path))
-        return try await client.contentsOfDirectory(atPath: path).compactMap { row in
-            guard let name = row[.nameKey] as? String, (try? safeName(name)) != nil else { return nil }
-            let type = row[.fileResourceTypeKey] as? URLFileResourceType
-            guard type == .directory || type == .regular else { return nil }
-            return Entry(id: name, name: name, isFolder: type == .directory,
-                         bytes: (row[.fileSizeKey] as? NSNumber)?.int64Value, date: row[.contentModificationDateKey] as? Date)
+        return try await backend.contentsOfDirectory(atPath: path).compactMap { row in
+            guard (try? safeName(row.name)) != nil else { return nil }
+            return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified)
         }
     }
     func child(_ base: String, _ name: String) -> String { base == "/" ? "/" + name : base + "/" + name }

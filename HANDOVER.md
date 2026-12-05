@@ -9,10 +9,44 @@
 | 0.14.0 | 7z and encrypted archives, transfer queue, favorite locations, additional tabs, SFTP support. |
 | 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
 | 0.16.0 | OpenSCAD (`.scad`) 3D B-Rep viewer, **3D \| Code** switch, Customizer parameter controls, and export to `.step`, `.stp`, and `.stl`. |
-
-| 0.17.0 | Live transfer speed and ETA; bidirectional SMB throughput test; app-folder alias detection and rename UI. |
+| 0.17.0 | Live transfer speed and ETA; bidirectional SMB throughput test; app-folder alias detection and rename UI; Milestone 1 (Option A): `SMBBackend` protocol, credit-aware pipelined `libsmb2`/`AMSMB2` + batched Apple CommonCrypto AES-CMAC/CCM signing, and selectable `Pipelined (Fast)` / `Legacy (8 MiB)` SMB engine. |
+| 0.18.0 (planned) | Milestone 2 (Option B): pure-Rust `vdavid/smb2` engine plugged into `SMBBackend` as a selectable engine option. |
+| 0.19.0 (planned) | Milestone 3 (Option C Hybrid): standard WebDAV client in NewExplorer with optional capability-detected fast extensions for a tiny portable Rust Windows `.exe` companion. |
 
 ## Current work
+
+### Build 31 (0.17.31) · Pipelined SMB engine (Option A), `SMBBackend` selector & Apple AES-CMAC/CCM fix (`dev/build31`)
+
+Stacked on Build 30 (`dev/build30` / PR #28, preserving all Build 28/29/30 diagnostics, speed test, raw LAN peer, ETA, and rename-layout work).
+
+- **Root causes targeted for the "8 MiB → wait → 8 MiB → wait" stall (35.33 s / 35.34 s for 32 MiB on Build 28)**:
+  1. `AMSMB2 4.0.3` issues a single synchronous 8 MiB stop-and-wait read/write per loop iteration with 3× 8 MiB copies and synchronous disk I/O (zero bytes on the wire between chunks, progress advancing only in 8 MiB jumps).
+  2. On Windows 11 24H2+ signed/encrypted shares, `libsmb2`'s `aes_apple.c` called `CCCryptorCreate`/`Update`/`Release` on every 16-byte block (524,288× per 8 MiB write for AES-CMAC, 1,048,576× for AES-CCM) and `smb2-signing.c` `malloc`ed + `memcpy`ed the full 8 MiB PDU before signing.
+- **Changes**:
+  - **Patched `libsmb2` + `AMSMB2` (`Scripts/prepare_amsmb2.sh`, `Scripts/libsmb2-pipelined.patch`, `Scripts/amsmb2-pipelined.patch`, preserving `Scripts/amsmb2-transfer-trace.patch`)**:
+    - Pinned `AMSMB2 4.0.3` (`1726aaaf7adf63d7d1d2a0c5d1b0e635028215c0`) + `libsmb2` (`aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03`).
+    - Added reusable `smb2_aes128_ecb_ctx` and batched 4 KiB hardware-accelerated `smb2_aes128_cbc_ctx` in `lib/aes_apple.{h,c}` / `lib/aes.{h,c}`, zero-copy scatter-gather `smb3_aes_cmac_128_iov` in `lib/smb2-signing.c`, and reused ECB cryptor in `lib/aes128ccm.c`.
+    - Fixed `MAX_CREDITS - smb2->credits` underflow in `lib/pdu.c`, capped received credits in `lib/socket.c`, set `SO_NOSIGPIPE` on Darwin sockets, and fixed `AMSMB2/Context.swift` `poll()` to inspect platform `Darwin.errno`/`Glibc.errno` (retrying on `EINTR` and `EAGAIN`).
+    - Added `smb2_pipeline_download` and `smb2_pipeline_upload` in `lib/smb2-pipeline.c` (`1 MiB` target chunks clamped to negotiated max / `64 KiB` on SMB 2.02, up to 8 concurrent in-flight requests, `<= 10 MiB` constant RAM with `+2` disk worker headroom, overlapped POSIX `pthread` `pread`/`pwrite` woken via self-pipe in `poll()`, credit accounting subtracting `outqueue`, short read/write retry, 2 s graceful cancel drain preserving the SMB session for `ShareRecovery`, and UAF-proof `pipeline_abort_context` on fatal disconnect/timeout).
+    - Added `SMB2FileHandle.closeAsync()`, `SMB2Client.invalidateBrokenContext()`, and `SMB2Manager.downloadItemPipelined` / `uploadItemPipelined` with Build 29/30-compatible session & timing `trace` output.
+  - **`SMBBackend` abstraction & engine selector (`App/SMBBackend.swift`, `App/Locations.swift`, `App/Transfer.swift`, `App/FileActions.swift`, `App/ShareRecovery.swift`, `App/Browser.swift`, `App/Views.swift`)**:
+    - Isolated `import AMSMB2` to `App/SMBBackend.swift`; routed all `Share`, `Transfer`, `FileActions`, `ShareRecovery`, `Pane`, and `ConnectionView` SMB calls through `any SMBBackend`.
+    - Added selectable `SMBEngine` (`.pipelined` = `Pipelined (Fast)` default, `.legacy` = `Legacy (8 MiB)`) persisted under `smbEngine.v1`, exposed in **⚙︎**, **Connect to Windows**, and **SMB speed test** (`ShareSpeedSheet`), plus average throughput (`avg`) in completion summary banners (`App/TransferCenter.swift`, `App/Browser.swift`).
+  - **Regression coverage (`Tests/SMBTransferTests.swift`)**: Added 3 tests verifying `SMBSettings` persistence, end-to-end `Transfer` + `ShareRecovery` + `FileActions` through a mock `SMBBackend` (upload, download, size-mismatch guard, mid-upload cancel preserving existing file and removing `.NX-` staging), and `Transfer.benchmark` + `TransferCenter.Report.averageBytesPerSecond`.
+- **Performance measurements (native Linux C loopback harness with ASan + UBSan + LeakSanitizer; separate from iPhone hardware)**:
+  - Strict `-Wall -Wextra -Werror` passed on `aes.c`, `aes128ccm.c`, `smb2-signing.c`, `smb2-pipeline.c` (`-Wall -Werror` on `pdu.c`, `socket.c`).
+  - All 12 native C protocol tests passed with 0 ASan/UBSan/leak errors (RFC 4493 AES-128-CMAC & multi-iovec equivalence, AES-128-CCM round-trip, 0 B / 17 B / 3.14 MiB / 18 MiB round-trips, 256 KiB short read/write cap, out-of-order batched replies, 12-credit low-budget throttling, signed CMAC-verified upload+download, SMB 2.02 single-credit 64 KiB, mid-transfer cancel keeping session alive for `smb2_echo`, sudden disconnect UAF/leak safety).
+  - 32 MiB loopback download benchmark (40 ms simulated idle RTT): legacy 8 MiB `325–550 ms` (`58–98 MB/s`) vs pipelined 8×1 MiB `79–189 ms` (`169–405 MB/s`) — **`2.9×–4.1×` faster** with ~100 smooth progress ticks (vs 4 choppy 8 MiB steps).
+- **Simulator results (source `ac54a48`, Attempt 1, zero simulator warnings)**:
+  - [Branch run 47562923861](https://github.com/aminmigo88/Newexplorer/actions/runs/47562923861): **PASS** across all **101** unit + UI tests (`0` skipped, `0` unexpected failures, `0` simulator failure warnings, `0` compiler warnings in `App/`, `AMSMB2/`, and `libsmb2/` including `aes_apple.c`; minor Swift 6 `NSLock` async-context warnings noted only in `Tests/SMBTransferTests.swift` mock).
+  - [PR #29 run 47562928536](https://github.com/aminmigo88/Newexplorer/actions/runs/47562928536) ([Draft PR #29](https://github.com/aminmigo88/Newexplorer/pull/29), stacked on `dev/build30` / PR #28): **PASS** across all **101** tests (`0` skipped, `0` simulator failure warnings).
+- **Package validation**:
+  - Artifact [`Newexplorer-v0.17.31-unsigned`](https://github.com/aminmigo88/Newexplorer/actions/runs/47562923861/artifacts/15950819748): `Newexplorer-v0.17.31-unsigned.ipa`, **`16,000,487` bytes**, SHA-256 `95cfd2f3cacb0b735df96eacc74a4dfc4dd6384b785b327b93863397dd91a290`.
+  - Downloaded and independently verified: ZIP integrity OK (`37` entries), `SHA256.txt` match OK, `CFBundleShortVersionString = 0.17.31`, `CFBundleVersion = 31`, custom `BUNDLE_ID` secret embedded, `ThirdPartyNotices.txt` present, `AMSMB2.framework/AMSMB2` (`1,086,320` bytes arm64) dependencies verified, and embedded arm64 symbols confirmed (`smb2_pipeline_download`, `smb2_pipeline_upload`, `smb2_aes128_cbc_update_blocks_apple`, `downloadItemPipelined`, `uploadItemPipelined`).
+- **Physical device check (next step — pending)**:
+  - Install `Newexplorer-v0.17.31-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
+  - Open `MSI/shared → ⋯ → SMB speed test` (32 MiB and 128 MiB) with **Pipelined (Fast)**, then toggle **SMB engine** to **Legacy (8 MiB)** in the same sheet and run again; compare both against **Raw LAN comparison** (`py -3 Scripts/lan_peer.py`) and record the **Request timings** (`Dialect`, `read/write max`, `credits`, `sign`, `seal`) and throughput.
+  - Also test a large normal file copy (e.g. ISO / video) in both directions to confirm smooth continuous progress/MB/s/ETA (no 8 MiB sawtooth stalls), mid-transfer Cancel + `ShareRecovery` cleanup, and rename field layout from Build 29. Keep PR #29 in draft until approved.
 
 ### Build 30 (0.17.30) · SMB read-size comparison
 

@@ -238,7 +238,7 @@ enum Transfer {
         if move, let item {
             try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: false,
                                                    replacing: replacing, prepare: { _ in try hooks.meter.check() }) { _ in
-                try await server.client.moveItem(atPath: item, toPath: final)
+                try await server.backend.moveItem(atPath: item, toPath: final)
             }
             hooks.meter.add(entry.bytes ?? 0)
             return true
@@ -327,7 +327,7 @@ enum Transfer {
     private static func removeSource(_ entry: Entry, _ origin: Location) async throws {
         switch origin {
         case let .share(server, path):
-            try await server.client.removeItem(atPath: server.child(path, try safeName(entry.name)))
+            try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name)))
         default:
             guard let source = diskSource(entry, origin) else { return }
             try await Task.detached { try withExtendedLifetime(origin) { try Files.remove(source) } }.value
@@ -376,7 +376,7 @@ enum Transfer {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
             let counter = ByteCounter()
             do {
-                try await server.client.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
+                try await server.backend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -413,6 +413,7 @@ enum Transfer {
         let uploadSeconds: TimeInterval
         let reads: [BenchmarkRead]
         let diagnostics: String
+        let engine: SMBEngine
         var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
     }
 
@@ -474,22 +475,23 @@ enum Transfer {
         defer { try? Files.fm.removeItem(at: directory) }
         let source = directory.appendingPathComponent("upload.bin")
         let target = directory.appendingPathComponent("download.bin")
+        let engine = server.backend.activeEngine
         await phase("Preparing random test data…")
         let expected = try await Task.detached { try benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
         try meter.check()
         let remote = SMBDirectory(server: server, path: path)
         return try await ShareRecovery.shared.withBenchmarkStage(in: ShareFolder(server, path), remote: remote) { stage in
             try meter.check()
-            await phase("Uploading to Windows…")
+            await phase("Uploading to Windows (\(engine.shortTitle))…")
             let log = BenchmarkLog()
             let start = ProcessInfo.processInfo.systemUptime
-            try await upload(source, server: server, path: server.child(path, stage), meter: meter, trace: { log.append("Upload", $0) })
+            try await upload(source, server: server, path: server.child(path, stage), meter: meter, trace: { log.append("Upload · \(engine.title)", $0) })
             let uploadSeconds = ProcessInfo.processInfo.systemUptime - start
             try meter.check()
             let entry = Entry(id: stage, name: stage, isFolder: false, bytes: bytes, date: nil)
             let passes = BenchmarkReadSize.passes(compare: compareReadSizes, smallFirst: Bool.random())
             let reads = try await verifiedBenchmarkReads(passes: passes, target: target, expected: expected, meter: meter) { size, pass in
-                let title = compareReadSizes ? "Download \(pass)/\(passes.count) · \(size.rawValue)" : "Downloading from Windows"
+                let title = compareReadSizes ? "Download \(pass)/\(passes.count) · \(size.rawValue)" : "Downloading from Windows (\(engine.shortTitle))"
                 await phase(title + "…")
                 let downloadStart = ProcessInfo.processInfo.systemUptime
                 try await download(entry, server: server, from: path, to: target, meter: meter, maximumReadSize: size.limit,
@@ -499,7 +501,7 @@ enum Transfer {
                 return seconds
             }
             await phase("Cleaning up…")
-            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, reads: reads, diagnostics: log.text)
+            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, reads: reads, diagnostics: log.text, engine: engine)
         }
     }
 
@@ -507,14 +509,14 @@ enum Transfer {
         try meter.check()
         let info = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
         if info.isDirectory == true {
-            try await server.client.createDirectory(atPath: path)
+            try await server.backend.createDirectory(atPath: path)
             for child in try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
                 try await upload(child, server: server, path: server.child(path, try windowsName(child.lastPathComponent)), meter: meter)
             }
         } else {
             let counter = ByteCounter()
             do {
-                try await server.client.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
+                try await server.backend.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -523,8 +525,7 @@ enum Transfer {
                 throw error
             }
             try meter.check()
-            let attrs = try await server.client.attributesOfItem(atPath: path)
-            guard let count = attrs[.fileSizeKey] as? NSNumber, count.int64Value == Int64(info.fileSize ?? -1) else {
+            guard let count = try await server.backend.fileSize(atPath: path), count == Int64(info.fileSize ?? -1) else {
                 throw ExplorerError("The uploaded file size could not be verified.")
             }
         }
