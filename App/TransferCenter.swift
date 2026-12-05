@@ -80,6 +80,13 @@ final class TransferCenter: ObservableObject {
         var cancelled = false
         var stopped = false
         var failure: String?
+        var bytes: Int64 = 0
+        var elapsed: TimeInterval = 0
+
+        var averageBytesPerSecond: Double? {
+            guard bytes > 0, elapsed >= 0.25 else { return nil }
+            return Double(bytes) / elapsed
+        }
     }
     @Published private(set) var running = false
     @Published private(set) var title = ""
@@ -149,7 +156,8 @@ final class TransferCenter: ObservableObject {
             if sizes.count == items.count && sizes.allSatisfy({ $0 != nil }) {
                 total = sizes.compactMap { $0 }.reduce(0, +)
             }
-            rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
                     self?.showProgress()
@@ -189,6 +197,8 @@ final class TransferCenter: ObservableObject {
                 }
             }
             ticker.cancel()
+            report.bytes = meter.bytes
+            report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt, 0)
             prompt = nil
             running = false
             timing = ""

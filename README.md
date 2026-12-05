@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.17.30 (build 30)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.31 (build 31)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -251,10 +251,10 @@ Keep the same bundle ID for every update. iOS treats a different bundle ID as a 
 
 The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
 
-1. It prepares the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
+1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.17.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.16.24-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/build31`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.17.31-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -262,7 +262,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
+1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SMB client, SFTP client and Manifold + Clipper2 CSG sources.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -278,7 +278,7 @@ Notes:
 - `Scripts/generate_project.py` generates the Xcode project, so make lasting project changes there. Running it again overwrites `project.pbxproj`.
 - The version and build numbers are set in `Scripts/generate_project.py` and checked by `Scripts/package_ipa.py`.
 - Xcode resolves these Swift packages:
-  - AMSMB2 4.0.3 for Windows shares (LGPL-2.1)
+  - AMSMB2 4.0.3 (patched with credit-aware pipelining, Apple CommonCrypto AES-CMAC/CCM batching and diagnostic tracing via `Scripts/prepare_amsmb2.sh`) for Windows shares (LGPL-2.1)
   - ZIPFoundation 0.9.20 for making ZIPs (MIT)
   - LibArchive 0.1.6 for reading archives (BSD)
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
@@ -297,7 +297,7 @@ Notes:
   - the On My iPhone and iCloud Drive lists and their deletes, and picked files
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
-  - share paths, case-only renames, and two connections to the same share
+  - share paths, case-only renames, SMB engine settings, mock SMB transfer/benchmark/recovery flows and two connections to the same share
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
@@ -319,6 +319,13 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.31 (build 31)
+
+- **Fast pipelined SMB transfers (`Pipelined (Fast)` engine, Milestone 1 / Option A)**:
+  - Replaces sequential 8 MiB stop-and-wait SMB reads and writes with credit-aware pipelining (`1 MiB` target chunks, up to 8 concurrent requests in flight / 8 MiB window, overlapped background disk I/O via POSIX `pread`/`pwrite`, and zero-copy scatter-gather SMB3 AES-128-CMAC signing using a reused CommonCrypto `CCCryptorRef` plus reused ECB cryptor for AES-128-CCM).
+  - Introduces the `SMBBackend` protocol abstraction and a selectable **SMB engine** (`Pipelined (Fast)` default vs `Legacy (8 MiB)` for direct A/B comparison) in **⚙︎**, **Connect to Windows**, and **SMB speed test**, while keeping Build 29/30's session & timing diagnostics and read-size comparison intact.
+  - Preserves `ShareRecovery` staging and cancellation semantics, draining in-flight chunks and closing remote handles cleanly on cancel, and appends average transfer speed to completion banners.
 
 ### 0.17.30 (build 30)
 

@@ -27,13 +27,13 @@ struct SMBDirectory: RecoveryDirectory {
     let server: Share
     let path: String
     func names() async throws -> [String] {
-        try await server.client.contentsOfDirectory(atPath: path).compactMap { $0[.nameKey] as? String }
+        try await server.backend.contentsOfDirectory(atPath: path).map(\.name)
     }
     func rename(_ from: String, to: String) async throws {
-        try await server.client.moveItem(atPath: server.child(path, from), toPath: server.child(path, to))
+        try await server.backend.moveItem(atPath: server.child(path, from), toPath: server.child(path, to))
     }
     func remove(_ name: String) async throws {
-        try await server.client.removeItem(atPath: server.child(path, name))
+        try await server.backend.removeItem(atPath: server.child(path, name))
     }
 }
 
