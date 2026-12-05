@@ -878,8 +878,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"INFOPLIST_FILE" = "App/Info.plist";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/Newexplorer-Bridging-Header.h";
@@ -907,8 +907,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"INFOPLIST_FILE" = "App/Info.plist";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/Newexplorer-Bridging-Header.h";
@@ -1106,8 +1106,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/Newexplorer.app/Newexplorer";
 				"BUNDLE_LOADER" = "$(TEST_HOST)";
 			};
@@ -1121,8 +1121,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/Newexplorer.app/Newexplorer";
 				"BUNDLE_LOADER" = "$(TEST_HOST)";
 			};
@@ -1206,8 +1206,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"TEST_TARGET_NAME" = "Newexplorer";
 			};
 		};
@@ -1220,8 +1220,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "0.17.29";
-				"CURRENT_PROJECT_VERSION" = "29";
+				"MARKETING_VERSION" = "0.17.30";
+				"CURRENT_PROJECT_VERSION" = "30";
 				"TEST_TARGET_NAME" = "Newexplorer";
 			};
 		};

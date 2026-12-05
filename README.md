@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.17.29 (build 29)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.30 (build 30)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -319,6 +319,11 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.30 (build 30)
+
+- In a Windows share, open the pane menu → **SMB speed test**, select **32 MiB**, enable **Compare SMB read sizes** and start. One upload stages a random file. Four downloads reuse it with two request sizes in balanced order. Compare elapsed seconds and the largest completed read in **Request timings**. The cap is 512 KiB or the negotiated maximum, whichever is smaller. The ordinary speed test and file copies continue to use the negotiated maximum.
+- Each download has an independent SHA-256 check outside the timed interval. Read times include file opening, local writes and close. The server may serve cached data. One outstanding read per pass isolates the effect of request size.
 
 ### 0.17.29 (build 29)
 - Ordinary file and folder Rename now uses a sheet. Both rename editors give the text room above and below its baseline and wrap long names.

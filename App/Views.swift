@@ -606,6 +606,7 @@ struct ShareSpeedSheet: View {
     let request: ShareSpeedRequest
     @Environment(\.dismiss) private var dismiss
     @State private var size = 32
+    @State private var compareReadSizes = false
     @State private var running = false
     @State private var meter = TransferMeter()
     @State private var phase = ""
@@ -626,6 +627,11 @@ struct ShareSpeedSheet: View {
                     Picker("Test size", selection: $size) {
                         ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
                     }.disabled(running || lanTask != nil)
+                    Toggle("Compare SMB read sizes", isOn: $compareReadSizes)
+                        .disabled(running || lanTask != nil)
+                    if compareReadSizes {
+                        Text("Downloads the same file four times, twice per request size. Each pass verifies the data.").font(.footnote)
+                    }
                     Text("Uploads and downloads random data through the existing SMB connection. Requires write access and temporarily uses this much space on Windows and twice as much on iPhone.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -650,7 +656,7 @@ struct ShareSpeedSheet: View {
                     Section {
                         Text(cancelling ? "Cancelling and cleaning up…" : phase)
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
-                            ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * 2 * 1024 * 1024)))
+                            ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * (compareReadSizes ? 5 : 2) * 1024 * 1024)))
                         }
                         Button("Cancel test", role: .destructive) {
                             cancelling = true
@@ -661,7 +667,11 @@ struct ShareSpeedSheet: View {
                 if let result {
                     Section("Measured SMB throughput") {
                         metric("iPhone → Windows", rate: result.uploadRate, seconds: result.uploadSeconds)
-                        metric("Windows → iPhone", rate: result.downloadRate, seconds: result.downloadSeconds)
+                        ForEach(result.reads.indices, id: \.self) { index in
+                            let sample = result.reads[index]
+                            let title = result.reads.count == 1 ? "Windows → iPhone" : "Download \(index + 1) · \(sample.size.rawValue)"
+                            metric(title, rate: Double(result.bytes) / max(sample.seconds, 0.001), seconds: sample.seconds)
+                        }
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
                             .foregroundStyle(.green).font(.footnote)
                     }
@@ -703,7 +713,7 @@ struct ShareSpeedSheet: View {
         Task {
             defer { running = false; cancelling = false }
             do {
-                result = try await Transfer.benchmark(server: request.server, path: request.path, bytes: bytes, meter: current) { phase = $0 }
+                result = try await Transfer.benchmark(server: request.server, path: request.path, bytes: bytes, meter: current, compareReadSizes: compareReadSizes) { phase = $0 }
             } catch is CancellationError {
                 self.error = "Test cancelled."
             } catch {

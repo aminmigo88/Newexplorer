@@ -364,19 +364,19 @@ enum Transfer {
         }
         return name
     }
-    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil) async throws {
+    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil) async throws {
         try meter.check()
         let path = server.child(parent, try safeName(entry.name))
         if entry.isFolder {
             try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
             for child in try await server.entries(path) {
-                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter)
+                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter, maximumReadSize: maximumReadSize, trace: trace)
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
             let counter = ByteCounter()
             do {
-                try await server.client.downloadItem(atPath: path, to: output, trace: trace, progress: { bytes, _ in
+                try await server.client.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -390,13 +390,30 @@ enum Transfer {
             }
         }
     }
+    enum BenchmarkReadSize: String {
+        case negotiated = "Server maximum"
+        case small = "512 KiB cap"
+
+        var limit: Int? { self == .small ? 512 * 1024 : nil }
+
+        // Reverse the order on half the runs to reduce cache and ordering bias.
+        static func passes(compare: Bool, smallFirst: Bool) -> [Self] {
+            guard compare else { return [.negotiated] }
+            return smallFirst ? [.small, .negotiated, .negotiated, .small] : [.negotiated, .small, .small, .negotiated]
+        }
+    }
+
+    struct BenchmarkRead {
+        let size: BenchmarkReadSize
+        let seconds: TimeInterval
+    }
+
     struct BenchmarkResult {
         let bytes: Int64
         let uploadSeconds: TimeInterval
-        let downloadSeconds: TimeInterval
-        var diagnostics = ""
+        let reads: [BenchmarkRead]
+        let diagnostics: String
         var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
-        var downloadRate: Double { Double(bytes) / max(downloadSeconds, 0.001) }
     }
 
     // Generate genuinely random bytes so compression does not inflate measured throughput.
@@ -434,7 +451,24 @@ enum Transfer {
         return digest.finalize()
     }
 
-    static func benchmark(server: Share, path: String, bytes: Int64, meter: TransferMeter,
+    static func verifiedBenchmarkReads(passes: [BenchmarkReadSize], target: URL, expected: SHA256.Digest,
+                                       meter: TransferMeter,
+                                       read: (BenchmarkReadSize, Int) async throws -> TimeInterval) async throws -> [BenchmarkRead] {
+        var samples: [BenchmarkRead] = []
+        for (index, size) in passes.enumerated() {
+            try meter.check()
+            let seconds = try await read(size, index + 1)
+            try meter.check()
+            let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
+            guard expected == actual else { throw ExplorerError("SHA-256 verification failed on download \(index + 1) (\(size.rawValue)).") }
+            try Files.fm.removeItem(at: target)
+            samples.append(BenchmarkRead(size: size, seconds: seconds))
+        }
+        try meter.check()
+        return samples
+    }
+
+    static func benchmark(server: Share, path: String, bytes: Int64, meter: TransferMeter, compareReadSizes: Bool = false,
                           phase: @escaping @MainActor (String) -> Void) async throws -> BenchmarkResult {
         let directory = try Files.workspace()
         defer { try? Files.fm.removeItem(at: directory) }
@@ -452,16 +486,20 @@ enum Transfer {
             try await upload(source, server: server, path: server.child(path, stage), meter: meter, trace: { log.append("Upload", $0) })
             let uploadSeconds = ProcessInfo.processInfo.systemUptime - start
             try meter.check()
-            await phase("Downloading from Windows…")
             let entry = Entry(id: stage, name: stage, isFolder: false, bytes: bytes, date: nil)
-            let downloadStart = ProcessInfo.processInfo.systemUptime
-            try await download(entry, server: server, from: path, to: target, meter: meter, trace: { log.append("Download", $0) })
-            let downloadSeconds = ProcessInfo.processInfo.systemUptime - downloadStart
-            await phase("Verifying data and cleaning up…")
-            let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
-            guard expected == actual else { throw ExplorerError("The downloaded test data did not match its SHA-256 checksum.") }
-            try meter.check()
-            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, downloadSeconds: downloadSeconds, diagnostics: log.text)
+            let passes = BenchmarkReadSize.passes(compare: compareReadSizes, smallFirst: Bool.random())
+            let reads = try await verifiedBenchmarkReads(passes: passes, target: target, expected: expected, meter: meter) { size, pass in
+                let title = compareReadSizes ? "Download \(pass)/\(passes.count) · \(size.rawValue)" : "Downloading from Windows"
+                await phase(title + "…")
+                let downloadStart = ProcessInfo.processInfo.systemUptime
+                try await download(entry, server: server, from: path, to: target, meter: meter, maximumReadSize: size.limit,
+                                   trace: { log.append(title, $0) })
+                let seconds = ProcessInfo.processInfo.systemUptime - downloadStart
+                await phase("Verifying downloaded data…")
+                return seconds
+            }
+            await phase("Cleaning up…")
+            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, reads: reads, diagnostics: log.text)
         }
     }
 
