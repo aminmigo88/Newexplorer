@@ -570,6 +570,45 @@ extension DailyPolishTests {
         func setDisconnected(_ value: Bool) { disconnected = value }
     }
 
+    func testBenchmarkReadSizeOrderAndIndependentVerification() async throws {
+        typealias Size = Transfer.BenchmarkReadSize
+        XCTAssertEqual(Size.passes(compare: false, smallFirst: true), [.negotiated])
+        XCTAssertEqual(Size.passes(compare: true, smallFirst: true), [.small, .negotiated, .negotiated, .small])
+        let passes = Size.passes(compare: true, smallFirst: false)
+        XCTAssertEqual(passes, [.negotiated, .small, .small, .negotiated])
+        XCTAssertNil(Size.negotiated.limit)
+        XCTAssertEqual(Size.small.limit, 524_288)
+
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let target = root.appendingPathComponent("download")
+        let data = Data("benchmark bytes".utf8)
+        let digest = SHA256.hash(data: data)
+        let samples = try await Transfer.verifiedBenchmarkReads(passes: passes, target: target, expected: digest,
+                                                                meter: TransferMeter()) { _, pass in
+            XCTAssertFalse(Files.fm.fileExists(atPath: target.path))
+            try data.write(to: target)
+            return Double(pass)
+        }
+        XCTAssertEqual(samples.map(\.size), passes)
+        XCTAssertEqual(samples.map(\.seconds), [1, 2, 3, 4])
+        XCTAssertFalse(Files.fm.fileExists(atPath: target.path))
+
+        var lastPass = 0
+        do {
+            _ = try await Transfer.verifiedBenchmarkReads(passes: passes, target: target, expected: digest,
+                                                         meter: TransferMeter()) { _, pass in
+                lastPass = pass
+                try (pass == 3 ? Data(repeating: 0, count: data.count) : data).write(to: target)
+                return 1
+            }
+            XCTFail("An equal-length corrupt third download must invalidate the comparison")
+        } catch let error as ExplorerError {
+            XCTAssertTrue(error.localizedDescription.contains("SHA-256"))
+        }
+        XCTAssertEqual(lastPass, 3)
+    }
+
     func testBenchmarkRandomPayloadDigestAndCancellation() throws {
         let root = try Files.workspace()
         defer { try? Files.fm.removeItem(at: root) }

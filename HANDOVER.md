@@ -14,6 +14,14 @@
 
 ## Current work
 
+### Build 30 (0.17.30) · SMB read-size comparison
+
+Branch `dev/build30` from Build 29 (`3cdb344`). Main and both earlier candidates retain their histories. Amine reported roughly 8 MiB progress increments from Windows on Build 28. The pinned AMSMB2 read loop asks for the negotiated maximum, waits for completion, writes locally and reports progress once. libsmb2 can reduce the wire request according to available credits. Request size and a single outstanding read are separate possible throughput limits. The 5-second ISO rate and the whole-file benchmark rate use different averaging intervals.
+
+The optional comparison uses the existing transfer and journal path. Upload once, read the same staged file four times in ABBA or BAAB order (random start), measure each complete download and verify every digest. A uses the negotiated read size, B caps each application read at 512 KiB. Compare the actual sizes reported because some servers already negotiate small reads. Raw LAN and the original speed test remain available.
+
+On the iPhone use MSI/shared → SMB speed test → 32 MiB → Compare SMB read sizes. Save pass times and request timings. If both capped runs consistently win, repeat at 128 MiB before trying a cap on ordinary copies. If request counts rise and times are flat or slower, compare a bounded credit-aware pipeline with the same request size and check raw LAN and local stream time. Keep signing, encryption, digest, cancellation and recovery semantics. Upload scheduling is a separate experiment. Rust is a candidate if profiling or a controlled transport comparison justifies the integration. Device throughput and the Build 29 rename fix await owner results.
+
 ### Build 29 (0.17.29) · Rename layout and transfer diagnostics
 
 Branched from Build 28 a99d83a. Amine tested build 28 on iPhone 17 Pro Max. The two SMB benchmark directions, speed/ETA, Delta and Brave automatic names and persistent folder permissions passed. File/folder Rename showed clipped tops and bottoms of letters with the keyboard open. A regular item previously used a system alert while shortcut aliases used a sheet. Check accented capitals and descenders in both editors on device.
