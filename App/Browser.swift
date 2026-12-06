@@ -111,10 +111,10 @@ final class Pane: ObservableObject {
         let files = listed.filter { !$0.isFolder && (homes[$0.id]?.sameContainer(as: folder) == true) }
         return (files, files.firstIndex { $0.id == row.id } ?? 0, folder)
     }
-    // A row's own Delete menu item targets only that row without altering marked items; Delete selected uses the selection.
+    // A row's own Delete menu item targets only that row without altering marked items; Delete selected uses the visible selection.
     func deleteTargets(forContextRow row: Entry?) -> [Entry] {
         if let row { return [row] }
-        return rows.filter { marked.contains($0.id) }
+        return listed.filter { marked.contains($0.id) }
     }
     // iOS gives no sizes for photos, so the Photos list offers the other keys.
     var sortKeys: [SortKey] { isPhotos ? [.name, .date, .kind] : SortKey.allCases }
@@ -161,7 +161,7 @@ final class Pane: ObservableObject {
     }
     var favoriteSpot: PaneSpot? {
         if case .archive = location { return nil }
-        return spot(for: location)
+        return spot(for: location, requireRestoreKey: false)
     }
     func openFavorite(_ favorite: FavoriteLocation) async {
         do {
@@ -171,17 +171,15 @@ final class Pane: ObservableObject {
                 guard PaneSpot.path(from: grant.url, to: url) == favorite.spot.path else {
                     throw ExplorerError("The saved folder is unavailable.")
                 }
-                await useFolder(grant, saveBookmark: true)
-                if !favorite.spot.path.isEmpty, message == nil, case let .folder(current, _) = location, current === grant {
-                    await open(.folder(grant, url))
-                }
+                // Open directly without overwriting the pane's saved "Reopen" bookmark.
+                await open(.folder(grant, url))
             } else {
                 var note: String?
                 if !(await restore(favorite.spot, note: &note)) { info = note ?? "This favorite is unavailable." }
             }
         } catch { info = error.localizedDescription }
     }
-    private func spot(for location: Location) -> PaneSpot? {
+    private func spot(for location: Location, requireRestoreKey: Bool = true) -> PaneSpot? {
         switch location {
         case let .folder(grant, url):
             guard let path = PaneSpot.path(from: grant.url, to: url) else { return nil }
@@ -194,7 +192,9 @@ final class Pane: ObservableObject {
             }
             if documents { return PaneSpot(kind: .appFiles, path: path) }
             // The pane's own Files folder, reopened from its bookmark.
-            guard UserDefaults.standard.bool(forKey: restoreKey) else { return nil }
+            if requireRestoreKey {
+                guard UserDefaults.standard.bool(forKey: restoreKey) else { return nil }
+            }
             return PaneSpot(kind: .folder, path: path)
         case let .place(place):
             return PaneSpot(kind: .place, place: place.rawValue)
@@ -253,15 +253,25 @@ final class Pane: ObservableObject {
     @discardableResult
     func connect(_ saved: SavedShare, path: [String] = []) async throws -> Bool {
         guard let password = SavedShares.shared.password(for: saved) else { return false }
+        let ticket = generation
         busy = true
-        defer { busy = false }
+        defer { if generation == ticket { busy = false } }
         let server = try Share(host: saved.host, share: saved.share, user: saved.user, password: password)
         try await Share.checkAnswering(server.host)
+        guard generation == ticket else { return false }
         try await server.backend.connect(share: server.name)
+        guard generation == ticket else {
+            try? await server.backend.disconnect()
+            return false
+        }
         var known = saved
         if known.name == nil, LocalNetwork.isAddress(saved.host), let name = await LocalNetwork.netbiosName(saved.host) {
             known.name = name
             SavedShares.shared.update(known)
+        }
+        guard generation == ticket else {
+            try? await server.backend.disconnect()
+            return false
         }
         server.displayName = known.name ?? saved.host
         busy = false
@@ -500,7 +510,7 @@ struct ExplorerView: View {
                                 do { try await FileActions.clearTemporaryFiles(); notice = "Temporary transfer files cleared." }
                                 catch { notice = error.localizedDescription }
                             }
-                        }.disabled(transfers.running)
+                        }.disabled(transfers.running || shareSpeed != nil)
                     } label: { Image(systemName: "gearshape") }.disabled(working)
                 }.padding(.horizontal, 16)
                 if tabMode {
@@ -604,13 +614,13 @@ struct ExplorerView: View {
                 incomingPreviewDiscard = nil
             }
         }) { preview in
-            ViewerView(request: preview.request, other: currentActivePane)
+            ViewerView(request: preview.request, other: currentActivePane, transfers: transfers)
         }
         .alert("Newexplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
         .sheet(item: $reportSession) { session in
-            ReportView(session: session, otherPane: reportOtherPane ?? second) {
+            ReportView(session: session, otherPane: reportOtherPane ?? second, transfers: transfers) {
                 await reloadScannedPanes(for: session.roots)
             }
         }
@@ -635,7 +645,7 @@ struct ExplorerView: View {
 
     private func pane(_ model: Pane, label: String) -> some View {
         let other = model === first ? second : first
-        return PaneView(pane: model, other: other, label: label, canPaste: shelf != nil,
+        return PaneView(pane: model, other: other, transfers: transfers, label: label, canPaste: shelf != nil,
                         canTestSpeed: !transfers.running && !working && shareSpeed == nil,
                         testSpeed: { server, path in
                             guard !transfers.running, !working, shareSpeed == nil else { return }
@@ -682,9 +692,14 @@ struct ExplorerView: View {
             do {
                 if Incoming.isInbox(url) {
                     let tempFolder = try Files.workspace()
-                    let moved = tempFolder.appendingPathComponent(try safeName(url.lastPathComponent))
-                    try Files.fm.moveItem(at: url, to: moved)
-                    await target.open(.archive(ArchiveRef(url: moved, parent: target.location), ""))
+                    do {
+                        let moved = tempFolder.appendingPathComponent(try safeName(url.lastPathComponent))
+                        try Files.fm.moveItem(at: url, to: moved)
+                        await target.open(.archive(ArchiveRef(url: moved, parent: target.location, temporaryWorkspace: tempFolder), ""))
+                    } catch {
+                        try? Files.fm.removeItem(at: tempFolder)
+                        throw error
+                    }
                 } else {
                     let grant = FolderGrant(url)
                     await target.open(.archive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])), ""))
@@ -712,7 +727,7 @@ struct ExplorerView: View {
         case .share: return true
         case .photos:
             return urls.allSatisfy { url in
-                UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .audiovisualContent) } ?? false
+                UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .movie) } ?? false
             }
         case .selectedFiles, .archive: return false
         }
@@ -879,6 +894,7 @@ struct ExplorerView: View {
                 try await Task.detached {
                     try withExtendedLifetime(keep) {
                         let item = folder.appendingPathComponent(row.name)
+                        if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
                         if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item) }
                     }
                 }.value
@@ -938,6 +954,7 @@ struct PaneView: View {
     @ObservedObject var places = Places.shared
     @ObservedObject var shares = SavedShares.shared
     @ObservedObject var other: Pane
+    @ObservedObject var transfers: TransferCenter
     let label: String
     let canPaste: Bool
     let canTestSpeed: Bool
@@ -1187,7 +1204,7 @@ struct PaneView: View {
                             let rows = selectedRows
                             zipName = rows.count == 1 ? rows[0].name + ".zip" : "Archive.zip"
                             zipNaming = true
-                        }.disabled(pane.marked.isEmpty || pane.found != nil)
+                        }.disabled(selectedRows.isEmpty || pane.found != nil)
                     }
                     if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
                         Button("New folder", systemImage: "folder.badge.plus") {
@@ -1204,7 +1221,7 @@ struct PaneView: View {
                     }
                     Button("Delete selected…", systemImage: "trash", role: .destructive) {
                         deleteTargets = pane.deleteTargets(forContextRow: nil)
-                    }.disabled(pane.marked.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
+                    }.disabled(selectedRows.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
                     if local || currentPlace != nil {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
@@ -1354,10 +1371,10 @@ struct PaneView: View {
             }
             Divider()
             HStack(spacing: 16) {
-                Button { copy(false) } label: { Label(pane.marked.isEmpty ? "Copy" : "Copy \(pane.marked.count)", systemImage: "doc.on.doc") }
-                    .disabled(pane.marked.isEmpty).accessibilityIdentifier("copy-" + label)
+                Button { copy(false) } label: { Label(selectedRows.isEmpty ? "Copy" : "Copy \(selectedRows.count)", systemImage: "doc.on.doc") }
+                    .disabled(selectedRows.isEmpty).accessibilityIdentifier("copy-" + label)
                 Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }
-                    .disabled(pane.marked.isEmpty || !Transfer.canMove(from: pane.location)).accessibilityIdentifier("cut-" + label)
+                    .disabled(selectedRows.isEmpty || !Transfer.canMove(from: pane.location)).accessibilityIdentifier("cut-" + label)
                 Spacer()
                 Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
                     .disabled(!canPaste || pane.busy || pane.message != nil || pane.location.isFileSelection || archiveLocation)
@@ -1377,11 +1394,14 @@ struct PaneView: View {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true { Task { await pane.reload() } }
             viewerOutcome = nil
         }) { request in
-            ViewerView(request: request, other: other)
+            ViewerView(request: request, other: other, transfers: transfers)
         }
         .sheet(item: $info) { InfoView($0) }
         .sheet(item: $sharing, onDismiss: {
-            if let temporary = shareTemporary { try? Files.fm.removeItem(at: temporary) }
+            if let temporary = shareTemporary {
+                Files.releaseWorkspace(temporary)
+                try? Files.fm.removeItem(at: temporary)
+            }
             shareTemporary = nil
         }) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
         .alert("Compress selected items", isPresented: $zipNaming) {
@@ -1389,14 +1409,15 @@ struct PaneView: View {
             Button("Cancel", role: .cancel) { }
             Button("Create ZIP") { compress(selectedRows, zipName) }
                 .disabled(zipName.trimmingCharacters(in: .whitespaces).isEmpty)
-        } message: { Text("One ZIP with the \(pane.marked.count) selected items is made in this folder.") }
+        } message: { Text("One ZIP with the \(selectedRows.count) selected items is made in this folder.") }
         .sheet(item: $renaming) { row in
             ItemRenameSheet(name: row.name) { action(.rename(row, $0)) }
         }
         .alert("New folder", isPresented: $naming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { }
-            Button("Save") { action(.createFolder(newName)) }.disabled(newName.isEmpty)
+            Button("Save") { action(.createFolder(newName.trimmingCharacters(in: .whitespacesAndNewlines))) }
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .alert("New text file", isPresented: $creatingFile) {
             TextField("File name (e.g. notes.txt or printer.cfg)", text: $newFileName)
@@ -1490,6 +1511,7 @@ struct PaneView: View {
             defer { downloading = nil }
             do {
                 let (url, temporary) = try await Transfer.localFile(row, from: home(row) ?? location)
+                if let temporary { Files.protectWorkspace(temporary) }
                 shareTemporary = temporary
                 sharing = SharedFile(url: url)
             } catch {

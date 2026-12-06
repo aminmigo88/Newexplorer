@@ -139,17 +139,20 @@ enum SCADDocument {
     }
 
     static func evaluate(url: URL, overrides: [String: SCADValue] = [:],
+                         preview: Bool = true,
                          cancellation: CADCancellation? = nil) throws -> SCADRenderOutput {
         let doc = try PlainTextFile.load(url)
         return try evaluate(source: doc.text, folder: url.deletingLastPathComponent(),
-                            overrides: overrides, cancellation: cancellation)
+                            overrides: overrides, preview: preview, cancellation: cancellation)
     }
 
     static func evaluate(source: String, folder: URL?, overrides: [String: SCADValue] = [:],
+                         preview: Bool = true,
                          cancellation: CADCancellation? = nil) throws -> SCADRenderOutput {
         let parameters = SCADCustomizerParser.parse(source)
         let program = try SCADParser.parse(source)
-        let evaluator = SCADEvaluator(backend: SCADManifoldBackend(), folder: folder, overrides: overrides, cancellation: cancellation)
+        let evaluator = SCADEvaluator(backend: SCADManifoldBackend(), folder: folder, overrides: overrides,
+                                      isPreview: preview, cancellation: cancellation)
         let builtScene = try evaluator.buildScene(program)
         let meshPtr = withExtendedLifetime((builtScene, cancellation)) {
             SCADFastSceneToMesh(builtScene.rawScene, Model3D.maxTriangles, cancellation?.token)
@@ -172,14 +175,22 @@ enum SCADDocument {
             try exportSTEP(source: output.source, folder: output.folder, overrides: output.overrides,
                            to: destination, cancellation: cancellation)
         case .stl:
-            try writeBinarySTL(output.model, to: destination, cancellation: cancellation)
+            let model: Model3D
+            if output.source.contains("$preview") {
+                model = try evaluate(source: output.source, folder: output.folder, overrides: output.overrides,
+                                     preview: false, cancellation: cancellation).model
+            } else {
+                model = output.model
+            }
+            try writeBinarySTL(model, to: destination, cancellation: cancellation)
         }
     }
 
     private static func exportSTEP(source: String, folder: URL?, overrides: [String: SCADValue],
                                    to destination: URL, cancellation: CADCancellation?) throws {
         let program = try SCADParser.parse(source)
-        let evaluator = SCADEvaluator(backend: SCADBRepBackend(), folder: folder, overrides: overrides, cancellation: cancellation)
+        let evaluator = SCADEvaluator(backend: SCADBRepBackend(), folder: folder, overrides: overrides,
+                                      isPreview: false, cancellation: cancellation)
         let brepScene = try evaluator.buildScene(program)
         var errBuf = [CChar](repeating: 0, count: 512)
         let code = withExtendedLifetime((brepScene, cancellation)) {
@@ -206,7 +217,7 @@ enum SCADDocument {
                 preparedOutput = output
                 preparedSource = nil
             } else if format == .stl {
-                preparedOutput = try evaluate(url: sourceURL, overrides: overrides, cancellation: cancellation)
+                preparedOutput = try evaluate(url: sourceURL, overrides: overrides, preview: false, cancellation: cancellation)
                 preparedSource = nil
             } else {
                 preparedOutput = nil
@@ -231,6 +242,10 @@ enum SCADDocument {
     }
 
     static func writeBinarySTL(_ model: Model3D, to url: URL, cancellation: CADCancellation? = nil) throws {
+        func isCancelled() -> Bool {
+            Task.isCancelled || CADCancelIsRequested(cancellation?.token) != 0
+        }
+        if isCancelled() { throw CancellationError() }
         let totalTriangles = model.triangleCount
         guard totalTriangles > 0 else {
             throw ExplorerError("This OpenSCAD model has no 3D triangles to export as STL.")
@@ -266,7 +281,7 @@ enum SCADDocument {
                 var i = 0
                 var triIndex = 0
                 while i + 8 < floats.count {
-                    if (triIndex & 1023) == 0 && Task.isCancelled {
+                    if (triIndex & 1023) == 0 && isCancelled() {
                         cancelled = true
                         break
                     }
@@ -300,8 +315,7 @@ enum SCADDocument {
                 }
             }
             if let writeError { throw writeError }
-            if cancelled { throw CancellationError() }
-            if cancellation != nil && Task.isCancelled { throw CancellationError() }
+            if cancelled || isCancelled() { throw CancellationError() }
         }
         if !chunk.isEmpty {
             try handle.write(contentsOf: chunk)
@@ -363,30 +377,64 @@ private enum SCADCustomizerParser {
                 continue
             }
             if trimmed.hasPrefix("module ") || trimmed.hasPrefix("function ") {
-                // OpenSCAD Customizer stops scanning once modules/geometry start, except functions/modules may precede?
-                // Actually OpenSCAD stops Customizer parameter scanning at the first module definition or module instantiation.
+                // OpenSCAD stops Customizer parameter scanning at the first module/function definition or geometry call.
                 break
             }
 
             // Look for top-level assignment: identifier = literal ; // optional comment
             guard let assign = parseSimpleAssignment(rawLine, lineUTF16Start: utf16Offset) else {
+                // Non-literal top-level assignments (e.g. `half = width / 2;`) do not end the Customizer header;
+                // only module instantiations or non-assignment statements do.
+                if isTopLevelAssignmentLine(rawLine) {
+                    pendingComment = nil
+                    continue
+                }
                 break
             }
             if group.caseInsensitiveCompare("Hidden") != .orderedSame && !assign.name.hasPrefix("$") {
                 let control = inferControl(defaultValue: assign.value, trailingComment: assign.trailingComment)
                 let caption = cleanCaption(trailing: assign.trailingComment, preceding: pendingComment, hasSpec: control != defaultControl(for: assign.value))
-                parameters.append(SCADParameter(
+                let entry = SCADParameter(
                     name: assign.name,
                     group: group,
                     caption: caption,
                     defaultValue: assign.value,
                     control: control,
                     valueUTF16Range: assign.valueUTF16Range
-                ))
+                )
+                if let existingIndex = parameters.firstIndex(where: { $0.name == assign.name }) {
+                    parameters[existingIndex] = entry
+                } else {
+                    parameters.append(entry)
+                }
             }
             pendingComment = nil
         }
         return parameters
+    }
+
+    private static func isTopLevelAssignmentLine(_ line: String) -> Bool {
+        let ns = line as NSString
+        var i = 0
+        let n = ns.length
+        func isSpace(_ c: unichar) -> Bool { c == 32 || c == 9 || c == 13 }
+        while i < n && isSpace(ns.character(at: i)) { i += 1 }
+        guard i < n else { return false }
+        let first = ns.character(at: i)
+        guard (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95 || first == 36 else { return false }
+        let nameStart = i
+        i += 1
+        while i < n {
+            let c = ns.character(at: i)
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { i += 1 }
+            else { break }
+        }
+        let name = ns.substring(with: NSRange(location: nameStart, length: i - nameStart))
+        if ["module", "function", "include", "use", "for", "if", "let"].contains(name) { return false }
+        while i < n && isSpace(ns.character(at: i)) { i += 1 }
+        guard i < n, ns.character(at: i) == 61 else { return false }
+        if i + 1 < n && ns.character(at: i + 1) == 61 { return false }
+        return true
     }
 
     private struct ParsedLineAssignment {
@@ -516,16 +564,19 @@ private enum SCADCustomizerParser {
             let colonParts = spec.split(separator: ":", omittingEmptySubsequences: false).map {
                 $0.trimmingCharacters(in: .whitespaces)
             }
-            if colonParts.count == 2, let hi = Double(colonParts[1]) {
-                let lo = colonParts[0].isEmpty ? min(0, defNum) : (Double(colonParts[0]) ?? 0)
-                if lo < hi {
+            if colonParts.count == 2, let hi = Double(colonParts[1]), hi.isFinite {
+                let lo = colonParts[0].isEmpty ? min(0, defNum) : (Double(colonParts[0]) ?? .nan)
+                if lo.isFinite && lo < hi {
                     let step = defaultStep(min: lo, max: hi, current: defNum)
-                    return .slider(min: lo, step: step, max: hi)
+                    if step.isFinite && step > 0 {
+                        return .slider(min: lo, step: step, max: hi)
+                    }
                 }
             } else if colonParts.count == 3,
                       let lo = Double(colonParts[0]),
                       let step = Double(colonParts[1]),
                       let hi = Double(colonParts[2]),
+                      lo.isFinite, step.isFinite, hi.isFinite,
                       lo < hi, step > 0 {
                 return .slider(min: lo, step: step, max: hi)
             }
@@ -540,7 +591,7 @@ private enum SCADCustomizerParser {
                     let rawVal = String(item[..<colon]).trimmingCharacters(in: .whitespaces)
                     let label = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                     let val: SCADValue
-                    if case .number = defaultValue, let d = Double(rawVal) {
+                    if case .number = defaultValue, let d = Double(rawVal), d.isFinite {
                         val = .number(d)
                     } else {
                         val = .string(rawVal.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
@@ -549,7 +600,7 @@ private enum SCADCustomizerParser {
                 } else {
                     let clean = item.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                     let val: SCADValue
-                    if case .number = defaultValue, let d = Double(clean) {
+                    if case .number = defaultValue, let d = Double(clean), d.isFinite {
                         val = .number(d)
                     } else {
                         val = .string(clean)
@@ -1131,27 +1182,27 @@ private final class SCADParser {
     }
 
     private func parseMultiplicative() throws -> SCADExpr {
-        var lhs = try parsePower()
+        var lhs = try parseUnary()
         while true {
-            if match(.star) { lhs = .binary(.mul, lhs, try parsePower()) }
-            else if match(.slash) { lhs = .binary(.div, lhs, try parsePower()) }
-            else if match(.percent) { lhs = .binary(.mod, lhs, try parsePower()) }
+            if match(.star) { lhs = .binary(.mul, lhs, try parseUnary()) }
+            else if match(.slash) { lhs = .binary(.div, lhs, try parseUnary()) }
+            else if match(.percent) { lhs = .binary(.mod, lhs, try parseUnary()) }
             else { break }
         }
         return lhs
-    }
-
-    private func parsePower() throws -> SCADExpr {
-        let base = try parseUnary()
-        if match(.caret) { return .binary(.pow, base, try parsePower()) }
-        return base
     }
 
     private func parseUnary() throws -> SCADExpr {
         if match(.minus) { return .unary(.negate, try parseUnary()) }
         if match(.plus) { return .unary(.plus, try parseUnary()) }
         if match(.bang) { return .unary(.not, try parseUnary()) }
-        return try parsePostfix()
+        return try parsePower()
+    }
+
+    private func parsePower() throws -> SCADExpr {
+        let base = try parsePostfix()
+        if match(.caret) { return .binary(.pow, base, try parseUnary()) }
+        return base
     }
 
     private func parsePostfix() throws -> SCADExpr {
@@ -1324,7 +1375,7 @@ private protocol SCADGeometryBackend: AnyObject {
     func fromTriangles(_ positions: UnsafeBufferPointer<Float>) -> OpaquePointer?
     func makeCircle2D(r: Double, segments: Int32) -> OpaquePointer?
     func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer?
-    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer?
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32, nonZeroFill: Bool) -> OpaquePointer?
     func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
                        scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer?
     func rotateExtrude(_ shape2D: OpaquePointer, angle: Double, segments: Int32, token: OpaquePointer?) -> OpaquePointer?
@@ -1365,11 +1416,12 @@ private final class SCADManifoldBackend: SCADGeometryBackend {
     func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer? {
         SCADFastMakeSquare2D(dx, dy, centered ? 1 : 0)
     }
-    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer? {
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32, nonZeroFill: Bool) -> OpaquePointer? {
+        let fill: Int32 = nonZeroFill ? 1 : 0
         if let indices, let counts {
-            return SCADFastMakePolygon2D(points, pointCount, indices, counts, ringCount)
+            return SCADFastMakePolygon2D(points, pointCount, indices, counts, ringCount, fill)
         }
-        return SCADFastMakePolygon2D(points, pointCount, nil, nil, 0)
+        return SCADFastMakePolygon2D(points, pointCount, nil, nil, 0, fill)
     }
     func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
                        scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer? {
@@ -1435,11 +1487,12 @@ private final class SCADBRepBackend: SCADGeometryBackend {
     func makeSquare2D(dx: Double, dy: Double, centered: Bool) -> OpaquePointer? {
         SCADMakeSquare2D(dx, dy, centered ? 1 : 0)
     }
-    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32) -> OpaquePointer? {
+    func makePolygon2D(points: [Double], pointCount: Int32, indices: [Int32]?, counts: [Int32]?, ringCount: Int32, nonZeroFill: Bool) -> OpaquePointer? {
+        let fill: Int32 = nonZeroFill ? 1 : 0
         if let indices, let counts {
-            return SCADMakePolygon2D(points, pointCount, indices, counts, ringCount)
+            return SCADMakePolygon2D(points, pointCount, indices, counts, ringCount, fill)
         }
-        return SCADMakePolygon2D(points, pointCount, nil, nil, 0)
+        return SCADMakePolygon2D(points, pointCount, nil, nil, 0, fill)
     }
     func linearExtrude(_ shape2D: OpaquePointer, height: Double, centered: Bool, twist: Double,
                        scaleX: Double, scaleY: Double, slices: Int32, token: OpaquePointer?) -> OpaquePointer? {
@@ -1531,7 +1584,38 @@ private struct SCADChildContext {
     let env: SCADEnv
 }
 
+private final class SCADEnvArena {
+    private var cyclicEnvs: [SCADEnv] = []
+    private var trackedIDs = Set<ObjectIdentifier>()
+
+    func track(_ env: SCADEnv) {
+        if trackedIDs.insert(ObjectIdentifier(env)).inserted {
+            cyclicEnvs.append(env)
+        }
+    }
+
+    func clearAll() {
+        for env in cyclicEnvs {
+            env.vars.removeAll(keepingCapacity: false)
+            env.functions.removeAll(keepingCapacity: false)
+            env.modules.removeAll(keepingCapacity: false)
+            env.childContext = nil
+        }
+        cyclicEnvs.removeAll(keepingCapacity: false)
+        trackedIDs.removeAll(keepingCapacity: false)
+    }
+}
+
 private final class SCADEnv {
+    private static let countLock = NSLock()
+    private static var liveCount = 0
+
+    static var activeCount: Int {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return liveCount
+    }
+
     var vars: [String: SCADValue]
     var functions: [String: SCADFunctionClosure]
     var modules: [String: SCADModuleClosure]
@@ -1545,6 +1629,15 @@ private final class SCADEnv {
         self.functions = functions
         self.modules = modules
         self.childContext = childContext
+        Self.countLock.lock()
+        Self.liveCount += 1
+        Self.countLock.unlock()
+    }
+
+    deinit {
+        Self.countLock.lock()
+        Self.liveCount -= 1
+        Self.countLock.unlock()
     }
 
     func childScope() -> SCADEnv {
@@ -1560,11 +1653,18 @@ private final class SCADEnv {
     }
 }
 
+extension SCADDocument {
+    // Regression-test hook for verifying that SCADEnv ↔ closure retain cycles are broken after evaluation.
+    static var liveEnvCountForTesting: Int { SCADEnv.activeCount }
+}
+
 private final class SCADEvaluator {
     private let backend: any SCADGeometryBackend
     private let folder: URL?
     private let overrides: [String: SCADValue]
+    private let isPreview: Bool
     private let cancellation: CADCancellation?
+    private let envArena = SCADEnvArena()
     private var includedPaths = Set<String>()
     private var steps = 0
     private var expressionSteps = 0
@@ -1576,10 +1676,12 @@ private final class SCADEvaluator {
     private(set) var console: [String] = []
     private var rngState: UInt64 = 0x9E37_79B9_7F4A_7C15
 
-    init(backend: any SCADGeometryBackend, folder: URL?, overrides: [String: SCADValue], cancellation: CADCancellation?) {
+    init(backend: any SCADGeometryBackend, folder: URL?, overrides: [String: SCADValue],
+         isPreview: Bool, cancellation: CADCancellation?) {
         self.backend = backend
         self.folder = folder
         self.overrides = overrides
+        self.isPreview = isPreview
         self.cancellation = cancellation
     }
 
@@ -1600,6 +1702,7 @@ private final class SCADEvaluator {
     }
 
     func buildScene(_ stmts: [SCADStmt]) throws -> SCADEvaluatedScene {
+        defer { envArena.clearAll() }
         try checkCancellation()
         let rootEnv = SCADEnv(vars: [
             "PI": .number(.pi),
@@ -1607,9 +1710,10 @@ private final class SCADEvaluator {
             "$fa": .number(12),
             "$fs": .number(2),
             "$t": .number(0),
-            "$preview": .bool(!backend.usesAnalyticalCurvedBRep),
+            "$preview": .bool(isPreview),
             "$children": .number(0)
         ])
+        envArena.track(rootEnv)
         let expanded = try expandIncludes(stmts, in: folder, into: rootEnv, isTopLevel: true)
         let nodes = try evalBlock(expanded, env: rootEnv, applyTopOverrides: true)
 
@@ -1694,6 +1798,7 @@ private final class SCADEvaluator {
                 let doc = try PlainTextFile.load(fileURL)
                 let parsed = try SCADParser.parse(doc.text)
                 let useEnv = SCADEnv(vars: env.vars)
+                envArena.track(useEnv)
                 let sub = try expandIncludes(parsed, in: fileURL.deletingLastPathComponent(), into: useEnv, isTopLevel: false)
                 try registerDefinitionsAndVars(sub, env: useEnv, applyOverrides: false)
                 for (k, fn) in useEnv.functions { env.functions[k] = fn }
@@ -1708,16 +1813,20 @@ private final class SCADEvaluator {
 
     private func registerDefinitionsAndVars(_ stmts: [SCADStmt], env: SCADEnv, applyOverrides: Bool) throws {
         // Pre-register functions and modules so forward references inside the same scope work.
+        var definedClosure = false
         for stmt in stmts {
             switch stmt {
             case let .functionDef(name, params, body):
                 env.functions[name] = SCADFunctionClosure(params: params, body: body, lexicalEnv: env)
+                definedClosure = true
             case let .moduleDef(name, params, body):
                 env.modules[name] = SCADModuleClosure(params: params, body: body, lexicalEnv: env)
+                definedClosure = true
             default:
                 break
             }
         }
+        if definedClosure { envArena.track(env) }
         // Evaluate all assignments in this scope in order (so later assignments and Customizer overrides win).
         for stmt in stmts {
             if case let .assignment(name, expr) = stmt {
@@ -1746,13 +1855,31 @@ private final class SCADEvaluator {
         return out
     }
 
+    private func groupIfMultiple(_ nodes: [SCADNodeResult], name: String) -> [SCADNodeResult] {
+        guard nodes.count > 1 else { return nodes }
+        let active = nodes.filter { !$0.isBackground }
+        let bg = nodes.filter(\.isBackground)
+        guard active.count > 1 else { return active + bg }
+        let group = SCADNodeResult(
+            shape: nil,
+            color: nil,
+            name: name,
+            isRoot: active.contains(where: \.isRoot),
+            isBackground: false,
+            children: active
+        )
+        return [group] + bg
+    }
+
     private func evalStmt(_ stmt: SCADStmt, env: SCADEnv) throws -> [SCADNodeResult] {
         try tick()
         switch stmt {
         case .empty, .assignment, .functionDef, .moduleDef, .includeFile, .useFile:
             return []
         case let .block(list):
-            return try evalBlock(list, env: env)
+            // A `{ ... }` block is an implicit union group so `difference()`/`intersection()` treat it as one child.
+            let nodes = try evalBlock(list, env: env)
+            return groupIfMultiple(nodes, name: "group")
         case let .ifStmt(cond, thenBranch, elseBranch):
             if try evalExpr(cond, env: env).isTruthy {
                 return try evalStmt(thenBranch, env: env.childScope())
@@ -1773,7 +1900,8 @@ private final class SCADEvaluator {
                 if !stepNodes.isEmpty { iterations.append(stepNodes) }
             }
             if !intersection {
-                return iterations.flatMap { $0 }
+                // OpenSCAD `for(...)` produces a single implicit union group when used as a child of `difference()`/`intersection()`.
+                return groupIfMultiple(iterations.flatMap { $0 }, name: "for")
             }
             guard !iterations.isEmpty else { return [] }
             var shapes: [SCADShapeBox] = []
@@ -1945,7 +2073,12 @@ private final class SCADEvaluator {
             }
             callEnv.vars["$children"] = .number(Double(children.count))
             callEnv.childContext = SCADChildContext(stmts: children, env: env)
-            let innerNodes = try evalStmt(userMod.body, env: callEnv)
+            let innerNodes: [SCADNodeResult]
+            if case let .block(bodyStmts) = userMod.body {
+                innerNodes = try evalBlock(bodyStmts, env: callEnv)
+            } else {
+                innerNodes = try evalStmt(userMod.body, env: callEnv)
+            }
             guard !innerNodes.isEmpty else { return [] }
             if innerNodes.count == 1 && innerNodes[0].children.isEmpty {
                 let single = innerNodes[0]
@@ -1976,13 +2109,13 @@ private final class SCADEvaluator {
                 }
                 var picked: [SCADNodeResult] = []
                 for idx in indices where idx >= 0 && idx < ctx.stmts.count {
-                    picked.append(contentsOf: try evalStmt(ctx.stmts[idx], env: ctx.env.childScope()))
+                    picked.append(contentsOf: try evalStmt(ctx.stmts[idx], env: ctx.env.dynamicCallScope(from: callScope)))
                 }
                 return picked
             }
             var all: [SCADNodeResult] = []
             for s in ctx.stmts {
-                all.append(contentsOf: try evalStmt(s, env: ctx.env.childScope()))
+                all.append(contentsOf: try evalStmt(s, env: ctx.env.dynamicCallScope(from: callScope)))
             }
             return all
 
@@ -2018,25 +2151,32 @@ private final class SCADEvaluator {
 
         case "cylinder":
             let h = bound.double(0, "h", default: 1.0)
+            // OpenSCAD accepts both cylinder(h, r1, r2, center) and cylinder(h, r, center).
+            let thirdIsBool: Bool = {
+                guard bound.positional.count == 3, case .bool = bound.positional[2] else { return false }
+                return true
+            }()
             let baseR: Double = {
                 if let d = bound.named["d"]?.numberValue { return d * 0.5 }
                 if let r = bound.named["r"]?.numberValue { return r }
-                if bound.positional.count >= 2, bound.positional.count < 3, let r = bound.positional[1].numberValue { return r }
+                if bound.positional.count >= 2, (bound.positional.count < 3 || thirdIsBool),
+                   let r = bound.positional[1].numberValue { return r }
                 return 1.0
             }()
             let r1: Double = {
                 if let d1 = bound.named["d1"]?.numberValue { return d1 * 0.5 }
                 if let r1 = bound.named["r1"]?.numberValue { return r1 }
-                if bound.positional.count >= 3, let p1 = bound.positional[1].numberValue { return p1 }
+                if bound.positional.count >= 3, !thirdIsBool, let p1 = bound.positional[1].numberValue { return p1 }
                 return baseR
             }()
             let r2: Double = {
                 if let d2 = bound.named["d2"]?.numberValue { return d2 * 0.5 }
                 if let r2 = bound.named["r2"]?.numberValue { return r2 }
-                if bound.positional.count >= 3, let p2 = bound.positional[2].numberValue { return p2 }
+                if bound.positional.count >= 3, !thirdIsBool, let p2 = bound.positional[2].numberValue { return p2 }
                 return baseR
             }()
-            let centered = bound.named["center"]?.isTruthy ?? (bound.positional.count >= 4 ? bound.positional[3].isTruthy : false)
+            let centered = bound.named["center"]?.isTruthy
+                ?? (thirdIsBool ? bound.positional[2].isTruthy : (bound.positional.count >= 4 ? bound.positional[3].isTruthy : false))
             let segs = curvedSegments(radius: max(r1, r2), env: callScope)
             let box = try SCADShapeBox(backend.makeCylinder(h: h, r1: r1, r2: r2, centered: centered, segments: segs), backend: backend)
             return box.isEmpty ? [] : [leafNode(box, name: "cylinder")]
@@ -2109,13 +2249,13 @@ private final class SCADEvaluator {
                     for v in rawPaths { indices.append(Int32((v.numberValue ?? 0).rounded())) }
                 }
                 let box = try SCADShapeBox(
-                    backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: indices, counts: counts, ringCount: Int32(counts.count)),
+                    backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: indices, counts: counts, ringCount: Int32(counts.count), nonZeroFill: false),
                     backend: backend
                 )
                 return box.isEmpty ? [] : [leafNode(box, name: "polygon")]
             }
             let box = try SCADShapeBox(
-                backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: nil, counts: nil, ringCount: 0),
+                backend.makePolygon2D(points: pts, pointCount: Int32(rawPts.count), indices: nil, counts: nil, ringCount: 0, nonZeroFill: false),
                 backend: backend
             )
             return box.isEmpty ? [] : [leafNode(box, name: "polygon")]
@@ -2155,11 +2295,11 @@ private final class SCADEvaluator {
             guard !childNodes.isEmpty else { return [] }
             let base2D = try combineNodes(childNodes, op: 0)
             let h = bound.double(0, "height", default: 100.0)
-            let centered = bound.named["center"]?.isTruthy ?? false
-            let twist = bound.named["twist"]?.numberValue ?? 0.0
-            let slices = Int32((bound.named["slices"]?.numberValue ?? 0).rounded())
+            let centered = bound.bool(1, "center", default: false)
+            let twist = bound.double(3, "twist", default: 0.0)
+            let slices = Int32((bound.double(4, "slices", default: 0.0)).rounded())
             var sx = 1.0, sy = 1.0
-            if let sc = bound.named["scale"] {
+            if let sc = bound.get(5, "scale") {
                 if let n = sc.numberValue { sx = n; sy = n }
                 else if case let .list(v) = sc {
                     sx = v.indices.contains(0) ? (v[0].numberValue ?? 1) : 1
@@ -2171,6 +2311,7 @@ private final class SCADEvaluator {
                                       scaleX: sx, scaleY: sy, slices: slices, token: cancellation?.token)
             }
             let box = try SCADShapeBox(ptr, backend: backend)
+            try checkCancellation()
             return box.isEmpty ? [] : [leafNode(box, name: "linear_extrude", color: firstColor(childNodes))]
 
         case "rotate_extrude":
@@ -2182,6 +2323,7 @@ private final class SCADEvaluator {
                 backend.rotateExtrude(base2D.ptr, angle: angle, segments: explicitSegments(callScope), token: cancellation?.token)
             }
             let box = try SCADShapeBox(ptr, backend: backend)
+            try checkCancellation()
             return box.isEmpty ? [] : [leafNode(box, name: "rotate_extrude", color: firstColor(childNodes))]
 
         case "offset":
@@ -2205,6 +2347,7 @@ private final class SCADEvaluator {
                 backend.offset2D(base2D.ptr, delta: delta, roundJoin: roundJoin, segments: segs, token: cancellation?.token)
             }
             let box = try SCADShapeBox(ptr, backend: backend)
+            try checkCancellation()
             return box.isEmpty ? [] : [leafNode(box, name: "offset", color: firstColor(childNodes))]
 
         case "projection":
@@ -2216,6 +2359,7 @@ private final class SCADEvaluator {
                 backend.projection2D(base3D.ptr, cut: cut, token: cancellation?.token)
             }
             let box = try SCADShapeBox(ptr, backend: backend)
+            try checkCancellation()
             return box.isEmpty ? [] : [leafNode(box, name: "projection", color: firstColor(childNodes))]
 
         // Transforms & Color
@@ -2350,6 +2494,7 @@ private final class SCADEvaluator {
                 try backend.hull(shapes: leaves, token: cancellation?.token)
             }
             let box = try SCADShapeBox(ptr, backend: backend)
+            try checkCancellation()
             return box.isEmpty ? [] : [leafNode(box, name: "hull", color: firstColor(active))]
 
         case "minkowski":
@@ -2362,6 +2507,7 @@ private final class SCADEvaluator {
                     backend.minkowski(acc.ptr, rhs.ptr, token: cancellation?.token)
                 }
                 acc = try SCADShapeBox(ptr, backend: backend)
+                try checkCancellation()
             }
             return acc.isEmpty ? [] : [leafNode(acc, name: "minkowski", color: firstColor(childNodes))]
 
@@ -2442,7 +2588,9 @@ private final class SCADEvaluator {
         let ptr = try withExtendedLifetime(cancellation) {
             try backend.boolean(op: op, shapes: shapes, token: cancellation?.token)
         }
-        return try SCADShapeBox(ptr, backend: backend)
+        let box = try SCADShapeBox(ptr, backend: backend)
+        try checkCancellation()
+        return box
     }
 
     private func transformNodes(_ nodes: [SCADNodeResult], matrix: [Double]) throws -> [SCADNodeResult] {
@@ -2713,7 +2861,7 @@ private final class SCADEvaluator {
                 totalPts += 1
             }
         }
-        let ptr = backend.makePolygon2D(points: flatPts, pointCount: Int32(totalPts), indices: indices, counts: counts, ringCount: Int32(counts.count))
+        let ptr = backend.makePolygon2D(points: flatPts, pointCount: Int32(totalPts), indices: indices, counts: counts, ringCount: Int32(counts.count), nonZeroFill: true)
         return try SCADShapeBox(ptr, backend: backend)
     }
 
@@ -3115,8 +3263,7 @@ private final class SCADEvaluator {
             }
             return .list(out)
         case "is_undef":
-            let v = args.first.flatMap { try? evalExpr($0.expr, env: env) } ?? .undef
-            return .bool(v == .undef)
+            return .bool((bound.positional.first ?? .undef) == .undef)
         case "is_bool":
             if case .bool? = bound.get(0) { return .bool(true) }
             return .bool(false)

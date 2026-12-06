@@ -63,8 +63,8 @@ final class Places: ObservableObject {
                 if let root = try? setRoot(url) { result.roots.append(root) } else { result.failed += 1 }
                 continue
             }
-            let path = url.standardizedFileURL.path
-            if (folders[place] ?? []).contains(where: { $0.grant?.url.standardizedFileURL.path == path }) {
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if (folders[place] ?? []).contains(where: { $0.grant?.url.standardizedFileURL.resolvingSymlinksInPath().path == path }) {
                 result.already += 1
                 continue
             }
@@ -208,7 +208,8 @@ final class Places: ObservableObject {
             let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty, candidate != name, !needsAlias(candidate) else { continue }
             // Container names describe the app, not an arbitrary subfolder in its Documents.
-            if needsAlias(name) || candidate == values?.localizedName { return candidate }
+            let localized = values?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if needsAlias(name) || candidate == localized { return candidate }
         }
         if needsAlias(name), let identifier = await providerItemIdentifier(for: url),
            let resolved = nameFromProviderIdentifier(identifier) { return resolved }

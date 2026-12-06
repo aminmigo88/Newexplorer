@@ -286,14 +286,9 @@ final class Model3DViewController: UIViewController {
         }
     }
 
-    // Indices 0, 1, 2… for vertices that are listed in drawing order.
+    // Sequential vertices need no explicit index buffer; SceneKit reads 0, 1, 2… directly.
     private static func element(_ vertexCount: Int, _ primitive: SCNGeometryPrimitiveType, primitives: Int) -> SCNGeometryElement {
-        var indices = Data(count: vertexCount * 4)
-        indices.withUnsafeMutableBytes { raw in
-            let list = raw.bindMemory(to: UInt32.self)
-            for i in 0..<vertexCount { list[i] = UInt32(i) }
-        }
-        return SCNGeometryElement(data: indices, primitiveType: primitive, primitiveCount: primitives, bytesPerIndex: 4)
+        SCNGeometryElement(data: nil, primitiveType: primitive, primitiveCount: primitives, bytesPerIndex: 0)
     }
 
     private static func source(_ data: Data, _ semantic: SCNGeometrySource.Semantic, count: Int) -> SCNGeometrySource {

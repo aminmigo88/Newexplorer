@@ -294,14 +294,34 @@ enum CADReader {
 // 3MF files (3D printing): a ZIP with XML model files. Objects can be built from components in other model files,
 // as Bambu Studio and PrusaSlicer write them; colors come from base materials and color groups.
 enum ThreeMFReader {
+    static let maxEntryBytes = 64 * 1024 * 1024
+    static let maxTotalBytes = 128 * 1024 * 1024
+
     static func read(_ url: URL) throws -> [Model3D.Surface] {
         let archive: Archive
         do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.") }
+        var totalBytes = 0
+        var sizeLimitExceeded = false
         func contents(_ path: String) -> Data? {
             let name = path.hasPrefix("/") ? String(path.dropFirst()) : path
             guard let item = archive[name] else { return nil }
+            if item.uncompressedSize > maxEntryBytes || totalBytes + Int(min(item.uncompressedSize, UInt64(maxTotalBytes + 1))) > maxTotalBytes {
+                sizeLimitExceeded = true
+                return nil
+            }
             var data = Data()
-            do { _ = try archive.extract(item, consumer: { data.append($0) }) } catch { return nil }
+            do {
+                _ = try archive.extract(item, consumer: { chunk in
+                    if data.count + chunk.count > maxEntryBytes || totalBytes + chunk.count > maxTotalBytes {
+                        sizeLimitExceeded = true
+                        throw ExplorerError("This 3MF file is too large to preview.")
+                    }
+                    totalBytes += chunk.count
+                    data.append(chunk)
+                })
+            } catch {
+                return nil
+            }
             return data
         }
         var parts: [String: ThreeMFPart] = [:]
@@ -315,7 +335,11 @@ enum ThreeMFReader {
         }
         // The relationships file names the main model file.
         let root = contents("_rels/.rels").flatMap { ThreeMFRelations($0).model } ?? "3D/3dmodel.model"
-        guard let model = part(root) else { throw ExplorerError("This 3MF file has no 3D model in it.") }
+        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
+        guard let model = part(root) else {
+            if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
+            throw ExplorerError("This 3MF file has no 3D model in it.")
+        }
 
         var groups: [DXFInk?: [Float]] = [:]
         var triangles = 0
@@ -352,6 +376,7 @@ enum ThreeMFReader {
             }
         }
         for item in model.items { add(item.object, in: root, item.transform, depth: 0) }
+        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
         if overflow { throw ExplorerError("This model has too many triangles to show here (over 6 million).") }
         return groups.map { Model3D.Surface(positions: $0.value, ink: $0.key) }
     }

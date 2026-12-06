@@ -17,6 +17,7 @@ struct ConnectionView: View {
     @State private var shares: [String] = []
     @State private var picked: FoundDevice?
     @State private var attempt: Task<Void, Never>?
+    @State private var listTask: Task<Void, Never>?
     let connected: (Share) -> Void
 
     init(prefill: SavedShare? = nil, connected: @escaping (Share) -> Void) {
@@ -108,9 +109,9 @@ struct ConnectionView: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .navigationTitle("Windows share")
             // Cancel and swipe-down work even while connecting; the attempt is dropped.
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); listTask?.cancel(); dismiss() } } }
         }
-        .onDisappear { finder.stop(); attempt?.cancel() }
+        .onDisappear { finder.stop(); attempt?.cancel(); listTask?.cancel() }
     }
 
     // A saved share connects at once when its password is in the Keychain; otherwise it fills the form.
@@ -159,16 +160,21 @@ struct ConnectionView: View {
         }
     }
     private func listShares() {
+        listTask?.cancel()
         listing = true
         error = nil
         let host = self.host.trimmingCharacters(in: .whitespacesAndNewlines), user = self.user, password = self.password
-        Task {
+        listTask = Task {
             defer { listing = false }
             do {
-                shares = try await Share.list(host: host, user: user, password: password)
+                let found = try await Share.list(host: host, user: user, password: password)
+                guard !Task.isCancelled else { return }
+                shares = found
                 if shares.isEmpty { error = "No shared folders were found on \(host)." }
                 else if shares.count == 1 { share = shares[0] }
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
         }
     }
 }
@@ -258,22 +264,37 @@ struct PhotoThumbnail: View {
             if let picture { Image(uiImage: picture).resizable().scaledToFill() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }.frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 5))
-        .onAppear {
-            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+        .task(id: id) {
+            picture = nil
+            let assetID = id
+            let asset = await Task.detached(priority: .utility) {
+                PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject
+            }.value
+            guard !Task.isCancelled, let asset else { return }
             let options = PHImageRequestOptions()
-            options.deliveryMode = .fastFormat
+            options.deliveryMode = .opportunistic
+            options.isNetworkAccessAllowed = true
             request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 108, height: 108),
                                                             contentMode: .aspectFill, options: options) { image, _ in
-                DispatchQueue.main.async { picture = image }
+                guard let image else { return }
+                DispatchQueue.main.async {
+                    if id == assetID { picture = image }
+                }
             }
         }
-        .onDisappear { PHImageManager.default().cancelImageRequest(request) }
+        .onDisappear {
+            if request != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(request)
+                request = PHInvalidImageRequestID
+            }
+        }
     }
 }
 
 struct ReportView: View {
     let session: ReportSession
     @ObservedObject var otherPane: Pane
+    @ObservedObject var transfers: TransferCenter
     let onChanged: @MainActor () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var report: ScanReport
@@ -285,9 +306,10 @@ struct ReportView: View {
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
 
-    init(session: ReportSession, otherPane: Pane, onChanged: @escaping @MainActor () async -> Void) {
+    init(session: ReportSession, otherPane: Pane, transfers: TransferCenter, onChanged: @escaping @MainActor () async -> Void) {
         self.session = session
         _otherPane = ObservedObject(wrappedValue: otherPane)
+        _transfers = ObservedObject(wrappedValue: transfers)
         self.onChanged = onChanged
         _report = State(initialValue: session.initial)
     }
@@ -521,7 +543,7 @@ struct ReportView: View {
             }
             viewerOutcome = nil
         }) { request in
-            ViewerView(request: request, other: otherPane)
+            ViewerView(request: request, other: otherPane, transfers: transfers)
         }
     }
 
@@ -657,7 +679,7 @@ struct ShareSpeedSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Raw LAN comparison") {
-                    Text("Run py -3 lan_peer.py on the Windows computer. Allow TCP 49729 on your private LAN.").font(.footnote)
+                    Text("Run py -3 Scripts/lan_peer.py on the Windows computer. Allow TCP 49729 on your private LAN.").font(.footnote)
                     if lanTask != nil {
                         Button("Cancel LAN test") { lanTask?.cancel() }
                     } else {
@@ -791,9 +813,11 @@ struct FolderAliasSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        Places.shared.rename(id: request.id, in: request.place, to: name)
+                        let cleaned = RenameNameField.sanitized(name)
+                        guard !cleaned.isEmpty else { return }
+                        Places.shared.rename(id: request.id, in: request.place, to: cleaned)
                         advance()
-                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.disabled(RenameNameField.sanitized(name).isEmpty)
                     .accessibilityIdentifier("alias-save")
                 }
             }
@@ -837,6 +861,12 @@ private struct RenameNameField: View {
     let prompt: String
     @Binding var name: String
 
+    static func sanitized(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         TextField(prompt, text: $name, axis: .vertical)
             .font(.title2)
@@ -846,6 +876,11 @@ private struct RenameNameField: View {
             .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
+            .onChange(of: name) { _, updated in
+                if updated.contains("\n") || updated.contains("\r") {
+                    name = updated.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+                }
+            }
     }
 }
 
@@ -872,8 +907,13 @@ struct ItemRenameSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { dismiss(); save(name) }
-                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.contains("\n"))
+                    Button("Save") {
+                        let cleaned = RenameNameField.sanitized(name)
+                        guard !cleaned.isEmpty else { return }
+                        dismiss()
+                        save(cleaned)
+                    }
+                    .disabled(RenameNameField.sanitized(name).isEmpty)
                 }
             }
         }

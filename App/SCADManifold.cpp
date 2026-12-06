@@ -194,9 +194,8 @@ extern "C" SCADFastShape *SCADFastMakePolyhedron(const double *points, int point
             if (!ok || ring.size() < 3) continue;
             // OpenSCAD polyhedron faces wind CW from outside; reverse to CCW.
             std::reverse(ring.begin(), ring.end());
-            for (size_t k = 1; k + 1 < ring.size(); ++k) {
-                int a = ring[0], b = ring[k], c = ring[k + 1];
-                if (a == b || b == c || c == a) continue;
+            auto emitTri = [&](int a, int b, int c) {
+                if (a == b || b == c || c == a) return;
                 mesh.triVerts.push_back(static_cast<uint64_t>(a));
                 mesh.triVerts.push_back(static_cast<uint64_t>(b));
                 mesh.triVerts.push_back(static_cast<uint64_t>(c));
@@ -204,6 +203,67 @@ extern "C" SCADFastShape *SCADFastMakePolyhedron(const double *points, int point
                     fallback.push_back(static_cast<float>(points[vi * 3]));
                     fallback.push_back(static_cast<float>(points[vi * 3 + 1]));
                     fallback.push_back(static_cast<float>(points[vi * 3 + 2]));
+                }
+            };
+            if (ring.size() == 3) {
+                emitTri(ring[0], ring[1], ring[2]);
+            } else {
+                // Compute Newell normal and project onto the face plane for concave-safe triangulation.
+                double nx = 0, ny = 0, nz = 0;
+                const size_t rn = ring.size();
+                for (size_t k = 0; k < rn; ++k) {
+                    int i0 = ring[k], i1 = ring[(k + 1) % rn];
+                    double x0 = points[i0 * 3], y0 = points[i0 * 3 + 1], z0 = points[i0 * 3 + 2];
+                    double x1 = points[i1 * 3], y1 = points[i1 * 3 + 1], z1 = points[i1 * 3 + 2];
+                    nx += (y0 - y1) * (z0 + z1);
+                    ny += (z0 - z1) * (x0 + x1);
+                    nz += (x0 - x1) * (y0 + y1);
+                }
+                double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                bool triangulated = false;
+                if (nlen > 1e-12) {
+                    nx /= nlen; ny /= nlen; nz /= nlen;
+                    double ax = std::abs(nx) < 0.9 ? 1.0 : 0.0;
+                    double ay = std::abs(nx) < 0.9 ? 0.0 : 1.0;
+                    double az = 0.0;
+                    // U = normalize(A x N), V = N x U so (U, V, N) is right-handed (U x V = N).
+                    double ux = ay * nz - az * ny;
+                    double uy = az * nx - ax * nz;
+                    double uz = ax * ny - ay * nx;
+                    double ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
+                    if (ulen > 1e-12) {
+                        ux /= ulen; uy /= ulen; uz /= ulen;
+                        double vx = ny * uz - nz * uy;
+                        double vy = nz * ux - nx * uz;
+                        double vz = nx * uy - ny * ux;
+                        double ox = points[ring[0] * 3];
+                        double oy = points[ring[0] * 3 + 1];
+                        double oz = points[ring[0] * 3 + 2];
+                        manifold::SimplePolygon poly2D;
+                        poly2D.reserve(rn);
+                        for (int idx : ring) {
+                            double dx = points[idx * 3] - ox;
+                            double dy = points[idx * 3 + 1] - oy;
+                            double dz = points[idx * 3 + 2] - oz;
+                            poly2D.push_back({dx * ux + dy * uy + dz * uz, dx * vx + dy * vy + dz * vz});
+                        }
+                        auto tris = manifold::Triangulate({poly2D});
+                        if (!tris.empty()) {
+                            for (const auto &t : tris) {
+                                if (t[0] >= 0 && static_cast<size_t>(t[0]) < rn &&
+                                    t[1] >= 0 && static_cast<size_t>(t[1]) < rn &&
+                                    t[2] >= 0 && static_cast<size_t>(t[2]) < rn) {
+                                    emitTri(ring[t[0]], ring[t[1]], ring[t[2]]);
+                                }
+                            }
+                            triangulated = true;
+                        }
+                    }
+                }
+                if (!triangulated) {
+                    for (size_t k = 1; k + 1 < rn; ++k) {
+                        emitTri(ring[0], ring[k], ring[k + 1]);
+                    }
                 }
             }
         }
@@ -280,7 +340,8 @@ extern "C" SCADFastShape *SCADFastMakeSquare2D(double dx, double dy, int centere
 }
 
 extern "C" SCADFastShape *SCADFastMakePolygon2D(const double *points, int pointCount,
-                                                const int *ringIndices, const int *ringCounts, int ringCount) {
+                                                const int *ringIndices, const int *ringCounts, int ringCount,
+                                                int nonZeroFill) {
     if (!points || pointCount < 3) return emptyFast(true);
     try {
         manifold::Polygons polys;
@@ -302,7 +363,8 @@ extern "C" SCADFastShape *SCADFastMakePolygon2D(const double *points, int pointC
                 if (ring.size() >= 3) polys.push_back(std::move(ring));
             }
         }
-        return wrapSection(manifold::CrossSection(polys, manifold::CrossSection::FillRule::EvenOdd));
+        auto rule = nonZeroFill ? manifold::CrossSection::FillRule::NonZero : manifold::CrossSection::FillRule::EvenOdd;
+        return wrapSection(manifold::CrossSection(polys, rule));
     } catch (...) {
         return emptyFast(true);
     }
@@ -317,8 +379,10 @@ extern "C" SCADFastShape *SCADFastLinearExtrude(const SCADFastShape *shape2D, do
     if (isCancelled(token)) return emptyFast(false);
     if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || scaleX < 0 || scaleY < 0) return emptyFast(false);
     try {
+        // Manifold::Extrude adds 1 internally (nDivisions = extra intermediate cross-sections),
+        // so slices == 1 -> nDivisions = 0, slices == N -> nDivisions = N - 1.
         int divs = 0;
-        if (slices > 1) {
+        if (slices > 0) {
             divs = std::clamp(slices - 1, 0, 240);
         } else if (std::abs(twistDegrees) > 1e-6) {
             divs = std::clamp(static_cast<int>(std::ceil(std::abs(twistDegrees) / 8.0)) - 1, 0, 240);
@@ -403,8 +467,9 @@ extern "C" SCADFastShape *SCADFastTransform(const SCADFastShape *shape, const do
         if (!std::isfinite(m[i])) return emptyFast(shape->is2D);
     }
     try {
+        // Pure 2D transforms ignore Z translation (m[11]) in OpenSCAD so 2D shapes stay extrudable in XY.
         bool stays2D = shape->is2D &&
-            std::abs(m[8]) <= 1e-9 && std::abs(m[9]) <= 1e-9 && std::abs(m[11]) <= 1e-9 &&
+            std::abs(m[8]) <= 1e-9 && std::abs(m[9]) <= 1e-9 &&
             std::abs(m[2]) <= 1e-9 && std::abs(m[6]) <= 1e-9;
         if (stays2D) {
             manifold::mat2x3 m2({m[0], m[4]}, {m[1], m[5]}, {m[3], m[7]});
@@ -471,14 +536,26 @@ extern "C" void SCADFastListFree(SCADFastList *list) {
 extern "C" SCADFastShape *SCADFastBoolean(int op, const SCADFastList *list, const CADCancel *token) {
     if (!list || list->items.empty() || isCancelled(token)) return emptyFast(false);
     const auto &shapes = list->items;
+    auto hasGeometry = [](const SCADFastShape *s) {
+        if (!s) return false;
+        return s->is2D ? !s->section.IsEmpty() : (!s->solid.IsEmpty() || !s->fallbackTriangles.empty());
+    };
     bool is2D = shapes[0] ? shapes[0]->is2D : false;
+    if (op == 0) {
+        for (const auto *s : shapes) {
+            if (hasGeometry(s)) {
+                is2D = s->is2D;
+                break;
+            }
+        }
+    }
     try {
-        if (op == 1 && (!shapes[0] || (is2D ? shapes[0]->section.IsEmpty() : shapes[0]->solid.IsEmpty()))) {
+        if (op == 1 && !hasGeometry(shapes[0])) {
             return emptyFast(is2D);
         }
         if (op == 2) {
             for (const auto *s : shapes) {
-                if (!s || (is2D ? s->section.IsEmpty() : s->solid.IsEmpty())) return emptyFast(is2D);
+                if (!hasGeometry(s)) return emptyFast(is2D);
             }
         }
         if (is2D) {
@@ -492,20 +569,21 @@ extern "C" SCADFastShape *SCADFastBoolean(int op, const SCADFastList *list, cons
         }
         std::vector<manifold::Manifold> solids;
         solids.reserve(shapes.size());
-        std::vector<float> fallbackUnion;
-        for (const auto *s : shapes) {
+        std::vector<float> fallbackSoup;
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            const auto *s = shapes[i];
             if (!s || s->is2D) continue;
             if (!s->solid.IsEmpty()) solids.push_back(s->solid);
-            if (op == 0 && !s->fallbackTriangles.empty()) {
-                fallbackUnion.insert(fallbackUnion.end(), s->fallbackTriangles.begin(), s->fallbackTriangles.end());
+            if (!s->fallbackTriangles.empty() && (op == 0 || (op == 1 && i == 0))) {
+                fallbackSoup.insert(fallbackSoup.end(), s->fallbackTriangles.begin(), s->fallbackTriangles.end());
             }
         }
-        if (solids.empty() && fallbackUnion.empty()) return emptyFast(false);
+        if (solids.empty() && fallbackSoup.empty()) return emptyFast(false);
         SCADFastShape *out = solids.empty()
             ? emptyFast(false)
             : wrapSolid(manifold::Manifold::BatchBoolean(solids, toOpType(op)));
-        if (out && !fallbackUnion.empty()) {
-            out->fallbackTriangles = std::move(fallbackUnion);
+        if (out && !fallbackSoup.empty()) {
+            out->fallbackTriangles = std::move(fallbackSoup);
         }
         return out;
     } catch (...) {

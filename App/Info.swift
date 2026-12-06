@@ -141,6 +141,7 @@ struct InfoView: View {
         if !force, let known = target.bytes, known > MediaInfo.autoChecksumLimit { return }
         hashing = true
         checksumError = nil
+        let meter = TransferMeter()
         hashTask = Task {
             defer { hashing = false }
             do {
@@ -149,9 +150,11 @@ struct InfoView: View {
                    Int64(size) > MediaInfo.autoChecksumLimit {
                     return
                 }
-                let digests = try await Task.detached(priority: .utility) {
-                    try MediaInfo.checksums(url)
-                }.value
+                let digests = try await withTaskCancellationHandler {
+                    try await Task.detached(priority: .utility) {
+                        try MediaInfo.checksums(url, meter: meter)
+                    }.value
+                } onCancel: { meter.cancel() }
                 guard !Task.isCancelled else { return }
                 checksumRows = [InfoRow(label: "SHA-256", value: digests.sha256),
                                 InfoRow(label: "MD5", value: digests.md5)]
@@ -166,13 +169,14 @@ struct InfoView: View {
 enum MediaInfo {
     static let autoChecksumLimit: Int64 = 64 * 1024 * 1024
 
-    static func checksums(_ url: URL) throws -> (sha256: String, md5: String) {
+    static func checksums(_ url: URL, meter: TransferMeter? = nil) throws -> (sha256: String, md5: String) {
         try Files.read(url) { item in
             let handle = try FileHandle(forReadingFrom: item)
             defer { try? handle.close() }
             var sha = SHA256()
             var md5 = Insecure.MD5()
             while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                try meter?.check()
                 try Task.checkCancellation()
                 sha.update(data: chunk)
                 md5.update(data: chunk)
@@ -270,9 +274,19 @@ enum MediaInfo {
     static func shareMeasure(_ server: Share, _ path: String) async throws -> Files.Measure {
         var result = Files.Measure()
         var pending = [path]
+        var visited = 0
         while let next = pending.popLast() {
             try Task.checkCancellation()
-            for child in try await server.entries(next) {
+            visited += 1
+            let children: [Entry]
+            do {
+                children = try await server.entries(next)
+            } catch {
+                // Skip unreadable nested subfolders (e.g. $RECYCLE.BIN) instead of aborting the whole measure.
+                if visited == 1 { throw error }
+                continue
+            }
+            for child in children {
                 if child.isFolder {
                     result.folders += 1
                     pending.append(server.child(next, child.name))
@@ -324,11 +338,20 @@ enum MediaInfo {
             }
             media = try? await mediaSection(video)
         } else {
-            let data = try await imageData(asset)
-            bytes = Int64(data.count)
-            if let source = CGImageSourceCreateWithData(data as CFData, nil),
+            if let fileURL = await imageFileURL(asset),
+               let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
                let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                if let length = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                    bytes = Int64(length)
+                }
                 media = imageSection(properties)
+            } else {
+                let data = try await imageData(asset)
+                bytes = Int64(data.count)
+                if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                    media = imageSection(properties)
+                }
             }
         }
         // Photos keeps a location even when the file itself has none.
@@ -341,6 +364,16 @@ enum MediaInfo {
             ("Created", date(asset.creationDate)), ("Modified", date(asset.modificationDate)), ("Where", place)]))]
         if let media { sections.append(media) }
         return sections
+    }
+
+    private static func imageFileURL(_ asset: PHAsset) async -> URL? {
+        let options = PHContentEditingInputRequestOptions()
+        options.isNetworkAccessAllowed = true
+        return await withCheckedContinuation { continuation in
+            asset.requestContentEditingInput(with: options) { input, _ in
+                continuation.resume(returning: input?.fullSizeImageURL)
+            }
+        }
     }
 
     private static func imageData(_ asset: PHAsset) async throws -> Data {

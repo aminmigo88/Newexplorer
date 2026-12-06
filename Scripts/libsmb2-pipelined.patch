@@ -1,8 +1,8 @@
 diff --git a/include/smb2/libsmb2.h b/include/smb2/libsmb2.h
-index a5a43c0..70b6a5d 100644
+index a5a43c0..241087e 100644
 --- a/include/smb2/libsmb2.h
 +++ b/include/smb2/libsmb2.h
-@@ -906,6 +906,33 @@ int smb2_pwrite_async(struct smb2_context *smb2, struct smb2fh *fh,
+@@ -906,6 +906,46 @@ int smb2_pwrite_async(struct smb2_context *smb2, struct smb2fh *fh,
  int smb2_pwrite(struct smb2_context *smb2, struct smb2fh *fh,
                  const uint8_t *buf, uint32_t count, uint64_t offset);
  
@@ -15,14 +15,26 @@ index a5a43c0..70b6a5d 100644
 +                                         uint64_t total_bytes,
 +                                         void *cb_data);
 +
++struct smb2_pipeline_stats {
++        uint64_t calls;
++        uint64_t requested_bytes;
++        uint64_t returned_bytes;
++        uint32_t largest_io;
++        uint32_t chunk_size;
++        int max_inflight;
++        int peak_inflight;
++};
++
 +int smb2_pipeline_download(struct smb2_context *smb2,
 +                           struct smb2fh *fh,
 +                           int local_fd,
 +                           uint64_t file_size,
++                           uint32_t max_chunk_size,
 +                           int timeout_ms,
 +                           smb2_pipeline_progress_cb progress_cb,
 +                           void *progress_data,
-+                           int *connection_broken);
++                           int *connection_broken,
++                           struct smb2_pipeline_stats *stats);
 +
 +int smb2_pipeline_upload(struct smb2_context *smb2,
 +                         struct smb2fh *fh,
@@ -31,7 +43,8 @@ index a5a43c0..70b6a5d 100644
 +                         int timeout_ms,
 +                         smb2_pipeline_progress_cb progress_cb,
 +                         void *progress_data,
-+                         int *connection_broken);
++                         int *connection_broken,
++                         struct smb2_pipeline_stats *stats);
 +
  /*
   * READ
@@ -170,7 +183,7 @@ index 3d93b2c..f5ae041 100644
 +
  #endif
 diff --git a/lib/aes128ccm.c b/lib/aes128ccm.c
-index 126318f..a6e9873 100644
+index 126318f..765bcd6 100644
 --- a/lib/aes128ccm.c
 +++ b/lib/aes128ccm.c
 @@ -62,7 +62,7 @@ static inline void bxory(unsigned char *b, unsigned char *y, size_t num)
@@ -251,7 +264,7 @@ index 126318f..a6e9873 100644
                  bxory(&p[j * 16], &s[0], l);
  
                  j++;
-@@ -157,13 +158,18 @@ void aes128ccm_encrypt(unsigned char *key,
+@@ -157,13 +158,24 @@ void aes128ccm_encrypt(unsigned char *key,
                         unsigned char *p, size_t plen,
                         unsigned char *m, size_t mlen)
  {
@@ -261,6 +274,12 @@ index 126318f..a6e9873 100644
 -        ccm_generate_T(key, nonce, nlen, aad, alen, p, plen, m, mlen);
 -        ccm_generate_s(key, nonce, nlen, plen, 0, &s[0]);
 +        if (smb2_aes128_ecb_init(&aes, key) < 0) {
++                if (p != NULL && plen > 0) {
++                        memset(p, 0, plen);
++                }
++                if (m != NULL && mlen > 0) {
++                        memset(m, 0, mlen);
++                }
 +                return;
 +        }
 +        ccm_generate_T(&aes, nonce, nlen, aad, alen, p, plen, m, mlen);
@@ -273,7 +292,7 @@ index 126318f..a6e9873 100644
  }
  
  int aes128ccm_decrypt(unsigned char *key,
-@@ -172,14 +178,19 @@ int aes128ccm_decrypt(unsigned char *key,
+@@ -172,14 +184,19 @@ int aes128ccm_decrypt(unsigned char *key,
                        unsigned char *p, size_t plen,
                        unsigned char *m, size_t mlen)
  {
@@ -497,10 +516,10 @@ index cb757fe..7ffb312 100644
          case SMB2_NEGOTIATE:
 diff --git a/lib/smb2-pipeline.c b/lib/smb2-pipeline.c
 new file mode 100644
-index 0000000..8fa64f0
+index 0000000..1f888c4
 --- /dev/null
 +++ b/lib/smb2-pipeline.c
-@@ -0,0 +1,1309 @@
+@@ -0,0 +1,1398 @@
 +/* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 +/*
 +   Pipelined SMB2/3 file transfer engine for libsmb2.
@@ -603,7 +622,7 @@ index 0000000..8fa64f0
 +}
 +
 +static uint32_t
-+pipeline_pick_chunk_size(struct smb2_context *smb2, int is_write)
++pipeline_pick_chunk_size(struct smb2_context *smb2, int is_write, uint32_t max_chunk_size)
 +{
 +        uint32_t server_max = is_write ? smb2->max_write_size : smb2->max_read_size;
 +        uint32_t chunk;
@@ -613,11 +632,17 @@ index 0000000..8fa64f0
 +        }
 +        if (smb2->dialect <= SMB2_VERSION_0202) {
 +                chunk = server_max < 65536U ? server_max : 65536U;
++                if (max_chunk_size > 0 && chunk > max_chunk_size) {
++                        chunk = max_chunk_size;
++                }
 +        } else {
 +                uint32_t credit_cap = (uint32_t)(MAX_CREDITS - 16) * 65536U;
 +                chunk = server_max;
 +                if (chunk > PIPELINE_TARGET_CHUNK) {
 +                        chunk = PIPELINE_TARGET_CHUNK;
++                }
++                if (max_chunk_size > 0 && chunk > max_chunk_size) {
++                        chunk = max_chunk_size;
 +                }
 +                if (chunk > credit_cap) {
 +                        chunk = credit_cap;
@@ -764,6 +789,7 @@ index 0000000..8fa64f0
 +        int disk_abort;
 +        int disk_err;
 +        int wake_pipe[2];
++        struct smb2_pipeline_stats stats;
 +};
 +
 +static void
@@ -959,6 +985,21 @@ index 0000000..8fa64f0
 +                return;
 +        }
 +
++        if ((uint32_t)status > slot->target_len - slot->done) {
++                smb2_set_error(st->smb2, "SMB read response exceeded requested size");
++                if (st->err == 0 && !st->cancelled) {
++                        st->err = -EIO;
++                }
++                st->abort_all = 1;
++                dl_push_free(st, slot);
++                return;
++        }
++
++        st->stats.returned_bytes += (uint64_t)status;
++        if ((uint32_t)status > st->stats.largest_io) {
++                st->stats.largest_io = (uint32_t)status;
++        }
++
 +        slot->done += (uint32_t)status;
 +        st->bytes_received += (uint64_t)status;
 +        if (st->bytes_received > st->file_size) {
@@ -1038,6 +1079,11 @@ index 0000000..8fa64f0
 +                        break;
 +                }
 +                st->inflight++;
++                st->stats.calls++;
++                st->stats.requested_bytes += (uint64_t)send_len;
++                if (st->inflight > st->stats.peak_inflight) {
++                        st->stats.peak_inflight = st->inflight;
++                }
 +        }
 +}
 +
@@ -1046,10 +1092,12 @@ index 0000000..8fa64f0
 +                       struct smb2fh *fh,
 +                       int local_fd,
 +                       uint64_t file_size,
++                       uint32_t max_chunk_size,
 +                       int timeout_ms,
 +                       smb2_pipeline_progress_cb progress_cb,
 +                       void *progress_data,
-+                       int *connection_broken)
++                       int *connection_broken,
++                       struct smb2_pipeline_stats *stats)
 +{
 +        struct dl_state st;
 +        struct dl_slot *slots = NULL;
@@ -1062,6 +1110,9 @@ index 0000000..8fa64f0
 +
 +        if (connection_broken != NULL) {
 +                *connection_broken = 0;
++        }
++        if (stats != NULL) {
++                memset(stats, 0, sizeof(*stats));
 +        }
 +        if (smb2 == NULL || fh == NULL || local_fd < 0) {
 +                return -EINVAL;
@@ -1081,8 +1132,10 @@ index 0000000..8fa64f0
 +        st.fh = fh;
 +        st.local_fd = local_fd;
 +        st.file_size = file_size;
-+        st.chunk_size = pipeline_pick_chunk_size(smb2, 0);
++        st.chunk_size = pipeline_pick_chunk_size(smb2, 0, max_chunk_size);
 +        st.max_inflight = pipeline_pick_concurrency(st.chunk_size, file_size);
++        st.stats.chunk_size = st.chunk_size;
++        st.stats.max_inflight = st.max_inflight;
 +        st.timeout_ms = timeout_ms > 0 ? timeout_ms : 60000;
 +        st.progress_cb = progress_cb;
 +        st.progress_data = progress_data;
@@ -1154,6 +1207,16 @@ index 0000000..8fa64f0
 +
 +                dl_submit_slots(&st);
 +                if (st.inflight == 0 && (st.abort_all || ((st.eof_seen || st.next_offset >= st.file_size) && st.retry_head == NULL))) {
++                        break;
++                }
++                if (st.inflight == 0 && !st.abort_all &&
++                    smb2->dialect > SMB2_VERSION_0202 && smb2->credits <= 0 &&
++                    smb2->outqueue == NULL && smb2->waitqueue == NULL) {
++                        smb2_set_error(smb2, "SMB server granted no credits");
++                        if (st.err == 0) {
++                                st.err = -EIO;
++                        }
++                        st.abort_all = 1;
 +                        break;
 +                }
 +
@@ -1259,6 +1322,10 @@ index 0000000..8fa64f0
 +                free(slots);
 +        }
 +
++        if (stats != NULL) {
++                *stats = st.stats;
++        }
++
 +        return st.cancelled ? -ECANCELED : st.err;
 +}
 +
@@ -1309,6 +1376,7 @@ index 0000000..8fa64f0
 +        int disk_eof;
 +        int disk_err;
 +        int wake_pipe[2];
++        struct smb2_pipeline_stats stats;
 +};
 +
 +static void
@@ -1521,6 +1589,21 @@ index 0000000..8fa64f0
 +                return;
 +        }
 +
++        if ((uint32_t)status > slot->len - slot->done) {
++                smb2_set_error(st->smb2, "SMB write response exceeded requested size");
++                if (st->err == 0 && !st->cancelled) {
++                        st->err = -EIO;
++                }
++                st->abort_all = 1;
++                ul_push_free(st, slot);
++                return;
++        }
++
++        st->stats.returned_bytes += (uint64_t)status;
++        if ((uint32_t)status > st->stats.largest_io) {
++                st->stats.largest_io = (uint32_t)status;
++        }
++
 +        slot->done += (uint32_t)status;
 +        st->bytes_written += (uint64_t)status;
 +        if (st->bytes_written > st->file_size) {
@@ -1581,6 +1664,11 @@ index 0000000..8fa64f0
 +                        break;
 +                }
 +                st->inflight++;
++                st->stats.calls++;
++                st->stats.requested_bytes += (uint64_t)send_len;
++                if (st->inflight > st->stats.peak_inflight) {
++                        st->stats.peak_inflight = st->inflight;
++                }
 +        }
 +}
 +
@@ -1592,7 +1680,8 @@ index 0000000..8fa64f0
 +                     int timeout_ms,
 +                     smb2_pipeline_progress_cb progress_cb,
 +                     void *progress_data,
-+                     int *connection_broken)
++                     int *connection_broken,
++                     struct smb2_pipeline_stats *stats)
 +{
 +        struct ul_state st;
 +        struct ul_slot *slots = NULL;
@@ -1605,6 +1694,9 @@ index 0000000..8fa64f0
 +
 +        if (connection_broken != NULL) {
 +                *connection_broken = 0;
++        }
++        if (stats != NULL) {
++                memset(stats, 0, sizeof(*stats));
 +        }
 +        if (smb2 == NULL || fh == NULL || local_fd < 0) {
 +                return -EINVAL;
@@ -1624,8 +1716,10 @@ index 0000000..8fa64f0
 +        st.fh = fh;
 +        st.local_fd = local_fd;
 +        st.file_size = file_size;
-+        st.chunk_size = pipeline_pick_chunk_size(smb2, 1);
++        st.chunk_size = pipeline_pick_chunk_size(smb2, 1, 0);
 +        st.max_inflight = pipeline_pick_concurrency(st.chunk_size, file_size);
++        st.stats.chunk_size = st.chunk_size;
++        st.stats.max_inflight = st.max_inflight;
 +        st.timeout_ms = timeout_ms > 0 ? timeout_ms : 60000;
 +        st.progress_cb = progress_cb;
 +        st.progress_data = progress_data;
@@ -1706,6 +1800,16 @@ index 0000000..8fa64f0
 +                pthread_mutex_unlock(&st.mu);
 +
 +                if (st.inflight == 0 && (st.abort_all || (disk_eof_now && !has_ready && st.retry_head == NULL))) {
++                        break;
++                }
++                if (st.inflight == 0 && !st.abort_all && (has_ready || st.retry_head != NULL) &&
++                    smb2->dialect > SMB2_VERSION_0202 && smb2->credits <= 0 &&
++                    smb2->outqueue == NULL && smb2->waitqueue == NULL) {
++                        smb2_set_error(smb2, "SMB server granted no credits");
++                        if (st.err == 0) {
++                                st.err = -EIO;
++                        }
++                        st.abort_all = 1;
 +                        break;
 +                }
 +
@@ -1806,6 +1910,10 @@ index 0000000..8fa64f0
 +                        free(slots[i].buf);
 +                }
 +                free(slots);
++        }
++
++        if (stats != NULL) {
++                *stats = st.stats;
 +        }
 +
 +        return st.cancelled ? -ECANCELED : st.err;

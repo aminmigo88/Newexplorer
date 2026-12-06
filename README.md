@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.17.31 (build 31)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.32 (build 32)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -33,7 +33,8 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Selected files | Single files chosen with **Browse Files locations**, for this session. |
 | Photos | The photo library in folders: All, Pictures, Videos, Screenshots, Others and your albums. |
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
-| Archive | A ZIP, RAR, TAR, TGZ or ISO file, opened read-only. |
+| SFTP server | A remote SSH/SFTP server opened from **⚙︎ → SFTP connection…**, with trusted host-key verification and upload/download to **App files**. |
+| Archive | A ZIP, RAR, TAR, TGZ or ISO file opened read-only (plus local `.7z` and password-protected `.7z`/`.zip` extraction via **Extract here** / **Extract with password…**). |
 
 What you can do in each:
 
@@ -44,6 +45,7 @@ What you can do in each:
 | Selected files | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Photos | ✅ | ✅ ³ | ❌ | ✅ ⁴ | ❌ | ❌ | ✅ |
 | Windows share | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| SFTP server | ✅ ⁶ | ✅ ⁶ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Archive | ✅ ⁵ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 
 1. Paste and New folder act on the top level. Inside an added app folder, the pane works like a Files folder.
@@ -51,6 +53,7 @@ What you can do in each:
 3. Images and videos only. Pasting into an album folder also adds them to that album.
 4. iOS asks you to confirm. With iCloud Photos on, they're deleted on your other devices too.
 5. Copy then Paste unpacks only the selected items.
+6. Downloads into **App files** and uploads from **App files** or Files via **⚙︎ → SFTP connection…**.
 
 ### On My iPhone and iCloud Drive
 
@@ -253,8 +256,8 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/build31`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.17.31-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/build32`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.17.32-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -319,6 +322,20 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.32 (build 32)
+
+- **SMB, transfer diagnostics & networking fixes**:
+  - **Compare SMB read sizes** now runs both the 512 KiB and server-maximum passes through the active SMB engine (including pipelined chunk-size capping and detailed call/request/peak-inflight timings) instead of mixing Pipelined vs Legacy.
+  - Hardened pipelined SMB transfers against oversized server I/O counts and zero-credit deadlocks, fixed lock-gap races when invalidating broken sessions, zeroized failed AES-CCM encryptions, and added automatic SMB share reconnection so recovery and refreshes succeed after a dropped pipelined transfer.
+  - Fixed `TransferRate` stall-recovery spikes, excluded conflict-prompt wait time and metadata-only moves from average transfer speed, preserved benchmark run errors if cleanup also fails, added a fast 10 s connect timeout to **Test LAN connection** (with corrected `py -3 Scripts/lan_peer.py` hint), improved Find Devices over USB-C Ethernet and first-time Local Network permission prompts, and added SFTP cancellation, relaxed file-type detection, and coordinated iCloud uploads.
+- **Files, viewer, iCloud, search, favorites, archives & text editor fixes**:
+  - Replaced SwiftUI's smart-quote `TextEditor` with a code-safe `UITextView` (`smartQuotesType = .no`, `smartDashesType = .no`) with debounced stats and POSIX permission/creation-date preservation on save.
+  - Fixed symlink path normalization across Storage review, breadcrumbs and subfolder search; extended folder-grant lifetimes through SHA-256 hashing; hardened SMB/local tree copies and ZIP creation against symlinks, `.NX-` staging files, and nested undownloaded iCloud stubs.
+  - Protected active viewer, share, OpenSCAD export and Inbox archive temp workspaces from **Clear temporary transfer files**, cleaned up Inbox archive temp folders when closed, deduplicated subfolder search results by canonical path, skipped unreadable SMB subfolders during search/Info, deduplicated Files favorites and saved shares cleanly without overwriting **Reopen**, matched **Delete selected…** to visible filtered items, enabled audio playback with the silent switch on, deduplicated/cancelled viewer downloads, made **ⓘ Info** hashing and Photos export genuinely cancellable, and tightened single-line rename / New folder inputs.
+- **OpenSCAD, CAD Inspector, 3D models & DXF fixes**:
+  - Eliminated the `SCADEnv` closure retain cycle on every `.scad` evaluation, fixed `for(...)` / `{ ... }` grouping inside `difference()` and `intersection()`, propagated dynamic `$`-variables into `children()`, fixed `-2^2` precedence, `cylinder(h, r, center)`, `linear_extrude` positional args, `$preview = false` on STL export, STL/C++ cancellation, and Customizer continuation/deduplication/negative-slider input/save-conflict recovery.
+  - Fixed concave `polyhedron` triangulation, overlapping variable-font glyph rendering (`NonZero` fill rule), Z-translated 2D shapes staying 2D, OCCT thread locking and mirrored 2D face orientation, CAD Inspector isolation/deselection, 3MF XML size limits, zero-overhead sequential 3D index buffers, and DXF `230`-only normals and CR-only line endings.
 
 ### 0.17.31 (build 31)
 

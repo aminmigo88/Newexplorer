@@ -258,12 +258,23 @@ enum PlainTextFile {
             let staged = target.deletingLastPathComponent().appendingPathComponent(".NX-" + UUID().uuidString)
             try encoded.write(to: staged, options: .withoutOverwriting)
             defer { try? Files.fm.removeItem(at: staged) }
-            // Collect the next revision before publishing, so a successful commit has no fallible follow-up.
-            let (_, next) = try readVersion(staged)
             let (_, current) = try readVersion(target)
             guard current == expected else {
                 throw ExplorerError("This file changed after opening. Your edits are still here. Reopen the file before saving.")
             }
+            // Preserve original POSIX permissions and creation date across atomic replacement.
+            var targetStat = stat()
+            if Darwin.stat(target.path, &targetStat) == 0 {
+                _ = Darwin.chmod(staged.path, targetStat.st_mode & 0o7777)
+            }
+            if let created = try? target.resourceValues(forKeys: [.creationDateKey]).creationDate {
+                var attrs = URLResourceValues()
+                attrs.creationDate = created
+                var stagedURL = staged
+                try? stagedURL.setResourceValues(attrs)
+            }
+            // Collect the next revision before publishing, so a successful commit has no fallible follow-up.
+            let (_, next) = try readVersion(staged)
             try Task.checkCancellation()
             // Same-directory rename atomically replaces a regular file and cannot replace a directory.
             guard Darwin.rename(staged.path, target.path) == 0 else {
@@ -367,6 +378,59 @@ final class TextPreviewController: UIViewController {
     }
 }
 
+// UITextView wrapper that disables iOS Smart Quotes and Smart Dashes so code, JSON, SCAD and config files aren't corrupted.
+private struct CodeTextEditor: UIViewRepresentable {
+    @Binding var text: String
+    let monospaced: Bool
+    let onChanged: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .systemBackground
+        view.textColor = .label
+        view.alwaysBounceVertical = true
+        view.keyboardDismissMode = .interactive
+        view.isFindInteractionEnabled = true
+        view.autocapitalizationType = .none
+        view.autocorrectionType = monospaced ? .no : .default
+        view.spellCheckingType = monospaced ? .no : .default
+        view.smartQuotesType = .no
+        view.smartDashesType = .no
+        view.smartInsertDeleteType = .no
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 16, right: 10)
+        view.font = monospaced
+            ? UIFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+            : UIFont.preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.accessibilityIdentifier = "text-editor-body"
+        view.text = text
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if !context.coordinator.updating && view.text != text {
+            view.text = text
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: CodeTextEditor
+        var updating = false
+        init(_ parent: CodeTextEditor) { self.parent = parent }
+        func textViewDidChange(_ textView: UITextView) {
+            updating = true
+            let current = textView.text ?? ""
+            parent.text = current
+            parent.onChanged(current)
+            updating = false
+        }
+    }
+}
+
 struct TextEditorRequest: Identifiable {
     let id = UUID()
     let url: URL
@@ -379,16 +443,16 @@ struct TextEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var document: PlainTextDocument?
     @State private var text = ""
+    @State private var isDirty = false
+    @State private var lineCount = 1
+    @State private var charCount = 0
+    @State private var statsTask: Task<Void, Never>?
     @State private var saving = false
     @State private var failure: String?
     @State private var loadError: String?
     @State private var confirmingDiscard = false
 
     private var name: String { request.url.lastPathComponent }
-    private var isDirty: Bool {
-        guard let document else { return false }
-        return text != document.text
-    }
 
     var body: some View {
         NavigationStack {
@@ -399,16 +463,12 @@ struct TextEditorSheet: View {
                     }.padding(24)
                 } else if let document {
                     VStack(spacing: 0) {
-                        TextEditor(text: $text)
-                            .font(PlainTextFile.isMonospaced(name) ? .system(size: 14, design: .monospaced) : .body)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(PlainTextFile.isMonospaced(name))
-                            .padding(.horizontal, 8)
-                            .accessibilityIdentifier("text-editor-body")
+                        CodeTextEditor(text: $text, monospaced: PlainTextFile.isMonospaced(name)) { updated in
+                            scheduleStatsUpdate(updated)
+                        }
                         Divider()
                         HStack {
-                            let lines = max(1, text.isEmpty ? 1 : text.utf8.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) })
-                            Text("\(lines.formatted()) \(lines == 1 ? "line" : "lines") · \(text.count.formatted()) chars")
+                            Text("\(lineCount.formatted()) \(lineCount == 1 ? "line" : "lines") · \(charCount.formatted()) chars")
                             Spacer()
                             Text("\(document.encoding.label) · \(document.lineEnding.label)")
                         }
@@ -447,6 +507,7 @@ struct TextEditorSheet: View {
         .alert("Couldn’t save \(name)", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
+        .onDisappear { statsTask?.cancel() }
         .task {
             let url = request.url
             let keep = request.keep
@@ -456,9 +517,35 @@ struct TextEditorSheet: View {
                 }.value
                 document = loaded
                 text = loaded.text
+                isDirty = false
+                lineCount = loaded.lineCount
+                charCount = loaded.text.count
             } catch {
                 loadError = error.localizedDescription
             }
+        }
+    }
+
+    private func scheduleStatsUpdate(_ current: String) {
+        if let document {
+            // Fast mark dirty without scanning entire multi-MB buffer synchronously on every keystroke.
+            if !isDirty { isDirty = current != document.text }
+        }
+        statsTask?.cancel()
+        let baseline = document?.text
+        statsTask = Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .utility) { () -> (Int, Int, Bool) in
+                let lines = max(1, current.isEmpty ? 1 : current.utf8.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) })
+                let chars = current.count
+                let dirty = baseline.map { current != $0 } ?? false
+                return (lines, chars, dirty)
+            }.value
+            guard !Task.isCancelled else { return }
+            lineCount = computed.0
+            charCount = computed.1
+            isDirty = computed.2
         }
     }
 
@@ -476,6 +563,7 @@ struct TextEditorSheet: View {
                 }.value
                 document = saved
                 text = saved.text
+                isDirty = false
                 request.onSaved()
                 dismiss()
             } catch {

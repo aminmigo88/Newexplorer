@@ -181,23 +181,91 @@ enum PhotosAccess {
     }
 
     private static func originals(_ asset: PHAsset) -> [PHAssetResource] {
-        PHAssetResource.assetResources(for: asset).filter {
-            [.photo, .video, .pairedVideo, .alternatePhoto, .audio].contains($0.type)
-        }
+        let priority: [PHAssetResourceType] = asset.mediaType == .video
+            ? [.video, .photo, .pairedVideo, .alternatePhoto, .audio]
+            : [.photo, .alternatePhoto, .video, .pairedVideo, .audio]
+        return PHAssetResource.assetResources(for: asset)
+            .filter { priority.contains($0.type) }
+            .sorted { (priority.firstIndex(of: $0.type) ?? 99) < (priority.firstIndex(of: $1.type) ?? 99) }
     }
     // Exports one file as Photos shows it: the edited version when there is one,
-    // and only the still image of a Live Photo.
-    static func export(_ entry: Entry, into folder: URL) async throws -> URL {
+    // and only the still image of a Live Photo. Supports cancellation via cancelDataRequest.
+    static func export(_ entry: Entry, into folder: URL, meter: TransferMeter? = nil) async throws -> URL {
+        try meter?.check()
+        try Task.checkCancellation()
         let (resource, name) = try exportChoice(entry)
         let url = folder.appendingPathComponent(try safeName(name))
+        guard Files.fm.createFile(atPath: url.path, contents: nil) else {
+            throw ExplorerError("Couldn’t create “\(name)”.")
+        }
+        let handle = try FileHandle(forWritingTo: url)
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        let lock = NSLock()
+        var requestID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+        var writeError: Error?
+        var finished = false
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { chunk in
+                        lock.lock()
+                        defer { lock.unlock() }
+                        guard !finished, writeError == nil else { return }
+                        if meter?.isCancelled == true {
+                            writeError = CancellationError()
+                            if requestID != PHInvalidAssetResourceDataRequestID {
+                                PHAssetResourceManager.default().cancelDataRequest(requestID)
+                            }
+                            return
+                        }
+                        do {
+                            try handle.write(contentsOf: chunk)
+                        } catch {
+                            writeError = error
+                            if requestID != PHInvalidAssetResourceDataRequestID {
+                                PHAssetResourceManager.default().cancelDataRequest(requestID)
+                            }
+                        }
+                    }, completionHandler: { error in
+                        lock.lock()
+                        guard !finished else { lock.unlock(); return }
+                        finished = true
+                        let captured = writeError
+                        lock.unlock()
+                        try? handle.close()
+                        if let captured {
+                            continuation.resume(throwing: captured)
+                        } else if meter?.isCancelled == true {
+                            continuation.resume(throwing: CancellationError())
+                        } else if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    })
+                    lock.lock()
+                    requestID = id
+                    if meter?.isCancelled == true {
+                        PHAssetResourceManager.default().cancelDataRequest(id)
+                    }
+                    lock.unlock()
+                }
+            } onCancel: {
+                meter?.cancel()
+                lock.lock()
+                let id = requestID
+                lock.unlock()
+                if id != PHInvalidAssetResourceDataRequestID {
+                    PHAssetResourceManager.default().cancelDataRequest(id)
+                }
             }
+            return url
+        } catch {
+            try? handle.close()
+            try? Files.fm.removeItem(at: url)
+            throw error
         }
-        return url
     }
     // The name an exported item gets, known before anything is written.
     static func exportFileName(_ entry: Entry) throws -> String { try exportChoice(entry).1 }

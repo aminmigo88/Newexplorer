@@ -17,6 +17,7 @@ struct SFTPBrowser: View {
     @State private var directory = "."
     @State private var entries: [SFTPPathComponent] = []
     @State private var busy = false
+    @State private var activeTask: Task<Void, Never>?
     @State private var choosing = false
     @State private var message: String?
 
@@ -39,7 +40,7 @@ struct SFTPBrowser: View {
                                     else { try await download(session, name: item.filename, path: path) }
                                 }
                             } label: { Label(item.filename, systemImage: isFolder ? "folder" : "arrow.down.doc") }
-                            .disabled(kind != 0o100000 && !isFolder)
+                            .disabled(kind != 0 && kind != 0o100000 && !isFolder)
                         }
                     }
                 } else {
@@ -55,16 +56,27 @@ struct SFTPBrowser: View {
                             .font(.footnote)
                     }
                     Button("Connect") { run { try await connect() } }
-                        .disabled(host.isEmpty || user.isEmpty || publicKey.isEmpty)
+                        .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(busy)
             .navigationTitle("SFTP")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .cancellationAction) {
+                    if busy {
+                        Button("Cancel") {
+                            activeTask?.cancel()
+                            if session == nil { dismiss() }
+                        }
+                    } else {
+                        Button("Done") { dismiss() }
+                    }
+                }
                 if busy { ToolbarItem(placement: .primaryAction) { ProgressView() } }
             }
-            .interactiveDismissDisabled(busy)
+            .interactiveDismissDisabled(busy && session != nil)
             .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
                 if let session { run { try await upload(try result.get(), to: session) } }
             }
@@ -72,6 +84,8 @@ struct SFTPBrowser: View {
                 Button("OK") { message = nil }
             } message: { Text(message ?? "") }
             .onDisappear {
+                activeTask?.cancel()
+                activeTask = nil
                 let connection = ssh
                 Task { try? await connection?.close() }
             }
@@ -81,17 +95,29 @@ struct SFTPBrowser: View {
     @MainActor private func run(_ body: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
-        Task {
-            defer { busy = false }
-            do { try await body() } catch { message = error.localizedDescription }
+        activeTask = Task {
+            defer {
+                busy = false
+                activeTask = nil
+            }
+            do { try await body() }
+            catch is CancellationError { }
+            catch { if !Task.isCancelled { message = error.localizedDescription } }
         }
     }
     @MainActor private func connect() async throws {
-        guard let port = Int(port), (1...65535).contains(port) else { throw ExplorerError("Enter a port from 1 to 65535.") }
-        let client = try await SFTPFiles.connect(host: host, port: port, user: user, password: password, publicKey: publicKey)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let portNumber = Int(trimmedPort), (1...65535).contains(portNumber) else {
+            throw ExplorerError("Enter a port from 1 to 65535.")
+        }
+        let client = try await SFTPFiles.connect(host: trimmedHost, port: portNumber, user: trimmedUser, password: password, publicKey: publicKey)
         do {
+            try Task.checkCancellation()
             let sftp = try await client.openSFTP()
             try await list(sftp, path: ".")
+            try Task.checkCancellation()
             ssh = client
             session = sftp
             password = ""
@@ -119,8 +145,10 @@ enum SFTPFiles {
         (directory == "/" ? "/" : directory + "/") + (try safeName(name))
     }
     static func connect(host: String, port: Int, user: String, password: String, publicKey: String) async throws -> SSHClient {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = try NIOSSHPublicKey(openSSHPublicKey: publicKey.trimmingCharacters(in: .whitespacesAndNewlines))
-        return try await SSHClient.connect(host: host, port: port, authenticationMethod: .passwordBased(username: user, password: password),
+        return try await SSHClient.connect(host: cleanHost, port: port, authenticationMethod: .passwordBased(username: cleanUser, password: password),
                                                  hostKeyValidator: .trustedKeys([key]), reconnect: .never)
     }
 
@@ -134,6 +162,7 @@ enum SFTPFiles {
             defer { try? writer.close() }
             var offset: UInt64 = 0
             while true {
+                try Task.checkCancellation()
                 let buffer = try await file.read(from: offset, length: 32768)
                 if buffer.readableBytes == 0 { break }
                 try writer.write(contentsOf: Data(buffer.readableBytesView))
@@ -141,6 +170,7 @@ enum SFTPFiles {
             }
             try writer.synchronize()
         }
+        try Task.checkCancellation()
         let chosen = Files.uniqueName(name, isFolder: false) { Files.fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
         try Files.publish(output, into: folder, as: chosen, replacing: false)
         return chosen
@@ -149,14 +179,28 @@ enum SFTPFiles {
     static func upload(_ url: URL, to session: SFTPClient, directory: String) async throws {
         let grant = FolderGrant(url)
         defer { withExtendedLifetime(grant) {} }
+        let staging = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: staging) }
+        // Coordinate local/iCloud reads so undownloaded ubiquitous items download cleanly before streaming.
+        let localCopy = staging.appendingPathComponent(try safeName(url.lastPathComponent))
+        try await Task.detached {
+            try withExtendedLifetime(grant) {
+                try? Files.fm.startDownloadingUbiquitousItem(at: url)
+                try Files.read(url) { coordinated in
+                    try Files.copyTree(coordinated, to: localCopy, clone: Files.sameVolume(coordinated, staging), meter: nil)
+                }
+            }
+        }.value
+        try Task.checkCancellation()
         let target = try child(url.lastPathComponent, in: directory)
         let temporary = try child(".NX-" + UUID().uuidString, in: directory)
         let remote = try await session.openFile(filePath: temporary, flags: [.write, .create, .forceCreate])
         do {
-            let reader = try FileHandle(forReadingFrom: url)
+            let reader = try FileHandle(forReadingFrom: localCopy)
             defer { try? reader.close() }
             var offset: UInt64 = 0
             while let data = try reader.read(upToCount: 32768), !data.isEmpty {
+                try Task.checkCancellation()
                 try await remote.write(ByteBuffer(bytes: data), at: offset)
                 offset += UInt64(data.count)
             }

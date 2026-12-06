@@ -31,7 +31,10 @@ import simd
         }
     }
 
-    func node(for index: Int?) -> SCNNode? { index.map { nodes[$0] } }
+    func node(for index: Int?) -> SCNNode? {
+        guard let index, nodes.indices.contains(index) else { return nil }
+        return nodes[index]
+    }
 
     func install(after doubleTap: UITapGestureRecognizer) {
         guard let scene, let view = host?.view else { return }
@@ -90,17 +93,17 @@ import simd
     }
 
     func hideSelected() {
-        guard let id = selected else { return }
-        nodes[id].isHidden = true
+        guard let id = selected, let target = node(for: id) else { return }
+        target.isHidden = true
         select(nil)
     }
 
     func isolateSelected() {
-        guard let id = selected else { return }
-        nodes.forEach { $0.isHidden = false }
-        var current = nodes[id]
+        guard let id = selected, let target = node(for: id) else { return }
+        root.enumerateChildNodes { child, _ in child.isHidden = false }
+        var current = target
         while let parent = current.parent {
-            for sibling in parent.childNodes where sibling !== current && sibling.name?.hasPrefix("cad-") == true {
+            for sibling in parent.childNodes where sibling !== current {
                 sibling.isHidden = true
             }
             if parent === root { break }
@@ -111,7 +114,7 @@ import simd
     }
 
     func showAll() {
-        nodes.forEach { $0.isHidden = false }
+        root.enumerateChildNodes { child, _ in child.isHidden = false }
         select(nil)
     }
 
@@ -137,7 +140,11 @@ import simd
     }
 
     @objc private func pick(_ gesture: UITapGestureRecognizer) {
-        guard let scene, let hit = scene.hitTest(gesture.location(in: scene), options: [.categoryBitMask: 1]).first else { return }
+        guard let scene else { return }
+        guard let hit = scene.hitTest(gesture.location(in: scene), options: [.categoryBitMask: 1]).first else {
+            if !measuring && selected != nil { select(nil) }
+            return
+        }
         handle(hit)
     }
 

@@ -15,8 +15,8 @@ struct PaneSpot: Codable, Equatable {
 
     // The folder names from base down to url, or nil when url isn't inside base.
     static func path(from base: URL, to url: URL) -> [String]? {
-        let top = base.standardizedFileURL.pathComponents
-        let inner = url.standardizedFileURL.pathComponents
+        let top = base.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let inner = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         guard inner.count >= top.count, Array(inner.prefix(top.count)) == top else { return nil }
         return Array(inner.dropFirst(top.count))
     }

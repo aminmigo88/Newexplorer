@@ -45,6 +45,28 @@ final class ThumbnailCache {
     func store(_ image: UIImage, _ key: String) { images.setObject(image, forKey: key as NSString) }
 }
 
+private actor DXFThumbnailGate {
+    static let shared = DXFThumbnailGate()
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if active < 2 {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        } else {
+            active = max(0, active - 1)
+        }
+    }
+}
+
 // A QuickLook thumbnail for a photo, video or PDF on this iPhone, otherwise the icon for its type.
 // Files still in iCloud keep their icon, so listing a folder never downloads them.
 struct FileThumbnail: View {
@@ -75,11 +97,15 @@ struct FileThumbnail: View {
     private func load() async {
         guard let key, let url else { picture = nil; return }
         if let cached = ThumbnailCache.shared.image(key) { picture = cached; return }
+        picture = nil
         if DXFDrawing.handles(row.name) {
             // Very large drawings keep their icon rather than being read for a thumbnail.
             guard (row.bytes ?? 0) <= 20_000_000 else { return }
             let side = 36 * scale
             let dark = scheme == .dark
+            await DXFThumbnailGate.shared.acquire()
+            defer { Task { await DXFThumbnailGate.shared.release() } }
+            guard !Task.isCancelled else { return }
             guard let made = await Task.detached(priority: .utility, operation: {
                 DXFThumbnail.image(url, side: side, dark: dark)
             }).value else { return }

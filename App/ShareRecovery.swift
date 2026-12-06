@@ -127,6 +127,9 @@ actor ShareRecovery {
         catch { result = .failure(error) }
         do { try await reconcile(record, remote) }
         catch {
+            if case let .failure(runError) = result {
+                throw ExplorerError("Speed test failed (\(runError.localizedDescription)). Cleanup is pending — reopen this shared folder to remove the temporary file. " + error.localizedDescription)
+            }
             throw ExplorerError("Speed-test cleanup is pending. Reopen this shared folder to recover the temporary file. " + error.localizedDescription)
         }
         return try result.get()

@@ -72,11 +72,20 @@ final class ArchiveRef {
     let url: URL
     // Where the archive file lives; holds the folder access while the archive is browsed.
     let parent: Location
+    private let temporaryWorkspace: URL?
     private let lock = NSLock()
     private var cached: [ArchiveItem]?
-    init(url: URL, parent: Location) {
+    init(url: URL, parent: Location, temporaryWorkspace: URL? = nil) {
         self.url = url
         self.parent = parent
+        self.temporaryWorkspace = temporaryWorkspace
+        if let temporaryWorkspace { Files.protectWorkspace(temporaryWorkspace) }
+    }
+    deinit {
+        if let temporaryWorkspace {
+            Files.releaseWorkspace(temporaryWorkspace)
+            try? Files.fm.removeItem(at: temporaryWorkspace)
+        }
     }
     var name: String { url.lastPathComponent }
     func items() throws -> [ArchiveItem] {
@@ -187,6 +196,13 @@ extension ArchiveTools {
                 ? "“\(entry.name)” is password-protected. Use Extract with password from the ZIP file’s menu."
                 : "“\(entry.name)” is password-protected. Encrypted \(ext.uppercased()) archives aren’t supported.")
         }
+        var seenTargets = Set<String>()
+        for (_, destination) in files {
+            let key = destination.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
+            guard seenTargets.insert(key).inserted else {
+                throw ExplorerError("The archive contains conflicting or duplicate paths.")
+            }
+        }
         let needed = files.reduce(Int64(0)) { $0 + $1.0.size }
         if let free = availableBytes(at: folder.deletingLastPathComponent()), needed >= free {
             throw ExplorerError("There is not enough free space to open “\(entry.name)”.")
@@ -213,6 +229,9 @@ extension ArchiveTools {
                             continue
                         }
                         try Files.fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        guard !Files.fm.fileExists(atPath: output.path) else {
+                            throw ExplorerError("The archive contains conflicting or duplicate paths.")
+                        }
                         try Data().write(to: output, options: .withoutOverwriting)
                         _ = try writeEntryData(from: archive, entry: header, to: output, meter: meter, limit: nil)
                         applyModificationDate(item.date ?? modificationDate(header), to: output)

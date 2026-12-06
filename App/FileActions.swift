@@ -145,7 +145,7 @@ enum FileActions {
     static func clearTemporaryFiles() async throws {
         try await Task.detached {
             for url in try Files.fm.contentsOfDirectory(at: Files.fm.temporaryDirectory, includingPropertiesForKeys: nil) {
-                guard url.lastPathComponent.hasPrefix("NX-") else { continue }
+                guard url.lastPathComponent.hasPrefix("NX-"), !Files.isProtectedWorkspace(url) else { continue }
                 try Files.fm.removeItem(at: url)
             }
         }.value

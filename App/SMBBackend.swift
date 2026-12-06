@@ -87,6 +87,9 @@ protocol SMBBackend: AnyObject, Sendable {
 final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
     private let manager: SMB2Manager
     private let modeProvider: @Sendable () -> SMBEngine
+    private let stateLock = NSLock()
+    private var connectedShare: String?
+    private var needsReconnect = false
 
     var activeEngine: SMBEngine { modeProvider() }
 
@@ -103,11 +106,78 @@ final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
         self.modeProvider = modeProvider
     }
 
+    private func currentShare() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return connectedShare
+    }
+
+    private func consumeNeedsReconnect() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard needsReconnect, let share = connectedShare else { return nil }
+        needsReconnect = false
+        return share
+    }
+
+    private func markReconnectNeeded() {
+        stateLock.lock()
+        if connectedShare != nil { needsReconnect = true }
+        stateLock.unlock()
+    }
+
+    private static func isNotConnected(_ error: Error) -> Bool {
+        if let posix = error as? POSIXError {
+            return posix.code == .ENOTCONN || posix.code == .EPIPE || posix.code == .ECONNRESET || posix.code == .ECONNABORTED
+        }
+        let ns = error as NSError
+        return ns.domain == NSPOSIXErrorDomain && [Int(ENOTCONN), Int(EPIPE), Int(ECONNRESET), Int(ECONNABORTED)].contains(ns.code)
+    }
+
+    private static func mayHaveInvalidatedContext(_ error: Error) -> Bool {
+        if isNotConnected(error) { return true }
+        if let posix = error as? POSIXError {
+            return posix.code == .ETIMEDOUT || posix.code == .EIO || posix.code == .ENETDOWN || posix.code == .ENETRESET || posix.code == .EHOSTUNREACH
+        }
+        let ns = error as NSError
+        return ns.domain == NSPOSIXErrorDomain && [Int(ETIMEDOUT), Int(EIO), Int(ENETDOWN), Int(ENETRESET), Int(EHOSTUNREACH)].contains(ns.code)
+    }
+
+    private func ensureConnected() async throws {
+        if let share = consumeNeedsReconnect() {
+            do {
+                try await manager.connectShare(name: share)
+            } catch {
+                markReconnectNeeded()
+                throw error
+            }
+        }
+    }
+
+    private func withReconnect<T>(_ operation: () async throws -> T) async throws -> T {
+        try await ensureConnected()
+        do {
+            return try await operation()
+        } catch {
+            guard Self.isNotConnected(error), let share = currentShare() else { throw error }
+            try await manager.connectShare(name: share)
+            return try await operation()
+        }
+    }
+
     func connect(share: String) async throws {
         try await manager.connectShare(name: share)
+        stateLock.lock()
+        connectedShare = share
+        needsReconnect = false
+        stateLock.unlock()
     }
 
     func disconnect() async throws {
+        stateLock.lock()
+        connectedShare = nil
+        needsReconnect = false
+        stateLock.unlock()
         try await manager.disconnectShare()
     }
 
@@ -116,61 +186,104 @@ final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
     }
 
     func contentsOfDirectory(atPath path: String) async throws -> [SMBRemoteEntry] {
-        try await manager.contentsOfDirectory(atPath: path).compactMap { row in
-            guard let name = row[.nameKey] as? String else { return nil }
-            let type = row[.fileResourceTypeKey] as? URLFileResourceType
-            guard type == .directory || type == .regular else { return nil }
-            return SMBRemoteEntry(
-                name: name,
-                isDirectory: type == .directory,
-                size: (row[.fileSizeKey] as? NSNumber)?.int64Value,
-                modified: row[.contentModificationDateKey] as? Date
-            )
+        try await withReconnect {
+            try await manager.contentsOfDirectory(atPath: path).compactMap { row in
+                guard let name = row[.nameKey] as? String else { return nil }
+                let type = row[.fileResourceTypeKey] as? URLFileResourceType
+                guard type == .directory || type == .regular else { return nil }
+                return SMBRemoteEntry(
+                    name: name,
+                    isDirectory: type == .directory,
+                    size: (row[.fileSizeKey] as? NSNumber)?.int64Value,
+                    modified: row[.contentModificationDateKey] as? Date
+                )
+            }
         }
     }
 
     func fileSize(atPath path: String) async throws -> Int64? {
-        let attrs = try await manager.attributesOfItem(atPath: path)
-        return (attrs[.fileSizeKey] as? NSNumber)?.int64Value
+        try await withReconnect {
+            let attrs = try await manager.attributesOfItem(atPath: path)
+            return (attrs[.fileSizeKey] as? NSNumber)?.int64Value
+        }
     }
 
     func createDirectory(atPath path: String) async throws {
-        try await manager.createDirectory(atPath: path)
+        try await withReconnect {
+            try await manager.createDirectory(atPath: path)
+        }
     }
 
     func moveItem(atPath source: String, toPath destination: String) async throws {
-        try await manager.moveItem(atPath: source, toPath: destination)
+        try await withReconnect {
+            try await manager.moveItem(atPath: source, toPath: destination)
+        }
     }
 
     func removeItem(atPath path: String) async throws {
-        try await manager.removeItem(atPath: path)
+        try await withReconnect {
+            try await manager.removeItem(atPath: path)
+        }
     }
 
     func downloadItem(atPath path: String, to localURL: URL,
                       maximumReadSize: Int? = nil,
                       trace: (@Sendable (String) -> Void)? = nil,
                       progress: @Sendable @escaping (_ bytes: Int64, _ total: Int64) -> Bool) async throws {
-        // Explicit read-size cap benchmarks compare sequential AMSMB2 request sizes directly.
-        if let maximumReadSize {
-            try await manager.downloadItem(atPath: path, to: localURL, maximumReadSize: maximumReadSize, trace: trace, progress: progress)
-            return
+        try await ensureConnected()
+        let attempt = { @Sendable () async throws in
+            switch self.modeProvider() {
+            case .pipelined:
+                try await self.manager.downloadItemPipelined(atPath: path, to: localURL, maximumReadSize: maximumReadSize, trace: trace, progress: progress)
+            case .legacy:
+                try await self.manager.downloadItem(atPath: path, to: localURL, maximumReadSize: maximumReadSize, trace: trace, progress: progress)
+            }
         }
-        switch modeProvider() {
-        case .pipelined:
-            try await manager.downloadItemPipelined(atPath: path, to: localURL, trace: trace, progress: progress)
-        case .legacy:
-            try await manager.downloadItem(atPath: path, to: localURL, maximumReadSize: nil, trace: trace, progress: progress)
+        do {
+            try await attempt()
+        } catch {
+            if Self.isNotConnected(error), let share = currentShare() {
+                try await manager.connectShare(name: share)
+                do {
+                    try await attempt()
+                    return
+                } catch {
+                    if Self.mayHaveInvalidatedContext(error) { markReconnectNeeded() }
+                    throw error
+                }
+            }
+            if Self.mayHaveInvalidatedContext(error) { markReconnectNeeded() }
+            throw error
         }
     }
 
     func uploadItem(at localURL: URL, toPath path: String,
                     trace: (@Sendable (String) -> Void)? = nil,
                     progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws {
-        switch modeProvider() {
-        case .pipelined:
-            try await manager.uploadItemPipelined(at: localURL, toPath: path, trace: trace, progress: progress)
-        case .legacy:
-            try await manager.uploadItem(at: localURL, toPath: path, trace: trace, progress: progress)
+        try await ensureConnected()
+        let attempt = { @Sendable () async throws in
+            switch self.modeProvider() {
+            case .pipelined:
+                try await self.manager.uploadItemPipelined(at: localURL, toPath: path, trace: trace, progress: progress)
+            case .legacy:
+                try await self.manager.uploadItem(at: localURL, toPath: path, trace: trace, progress: progress)
+            }
+        }
+        do {
+            try await attempt()
+        } catch {
+            if Self.isNotConnected(error), let share = currentShare() {
+                try await manager.connectShare(name: share)
+                do {
+                    try await attempt()
+                    return
+                } catch {
+                    if Self.mayHaveInvalidatedContext(error) { markReconnectNeeded() }
+                    throw error
+                }
+            }
+            if Self.mayHaveInvalidatedContext(error) { markReconnectNeeded() }
+            throw error
         }
     }
 }

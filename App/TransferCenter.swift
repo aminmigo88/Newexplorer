@@ -24,7 +24,10 @@ struct TransferRate {
             return
         }
         if bytes > lastBytes {
-            if stalled { reset(bytes: lastBytes, now: now) }
+            if stalled {
+                reset(bytes: bytes, now: now)
+                return
+            }
             lastAdvance = now
         }
         lastBytes = bytes
@@ -107,6 +110,8 @@ final class TransferCenter: ObservableObject {
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
     private var meter = TransferMeter()
+    private var promptStartedAt: TimeInterval?
+    private var pausedDuration: TimeInterval = 0
 
     struct Waiting: Identifiable {
         let id = UUID()
@@ -135,6 +140,8 @@ final class TransferCenter: ObservableObject {
         }
         running = true
         always = nil
+        promptStartedAt = nil
+        pausedDuration = 0
         meter = TransferMeter()
         self.items = items
         position = 0
@@ -151,7 +158,7 @@ final class TransferCenter: ObservableObject {
             var sizes: [Int64?] = []
             for item in items {
                 if meter.isCancelled { break }
-                sizes.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin))
+                sizes.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter))
             }
             if sizes.count == items.count && sizes.allSatisfy({ $0 != nil }) {
                 total = sizes.compactMap { $0 }.reduce(0, +)
@@ -197,8 +204,9 @@ final class TransferCenter: ObservableObject {
                 }
             }
             ticker.cancel()
-            report.bytes = meter.bytes
-            report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt, 0)
+            endPromptPause()
+            report.bytes = meter.transferredBytes
+            report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt - pausedDuration, 0)
             prompt = nil
             running = false
             timing = ""
@@ -214,6 +222,7 @@ final class TransferCenter: ObservableObject {
 
     func choose(_ choice: ConflictChoice, forAll: Bool) {
         if forAll { always = choice }
+        endPromptPause()
         prompt = nil
         rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
         let waiting = answer
@@ -221,11 +230,19 @@ final class TransferCenter: ObservableObject {
         waiting?.resume(returning: choice)
     }
 
+    private func endPromptPause() {
+        if let pausedAt = promptStartedAt {
+            pausedDuration += max(ProcessInfo.processInfo.systemUptime - pausedAt, 0)
+            promptStartedAt = nil
+        }
+    }
+
     private func ask(_ name: String, place: String, more: Bool) async -> ConflictChoice {
         if let always { return always }
         if meter.isCancelled { return .stop }
         return await withCheckedContinuation { continuation in
             answer = continuation
+            promptStartedAt = ProcessInfo.processInfo.systemUptime
             prompt = Prompt(name: name, place: place, more: more)
         }
     }
