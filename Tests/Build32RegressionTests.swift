@@ -22,42 +22,29 @@ final class Build32RegressionTests: XCTestCase {
     func testTransferMeterSeparatesTransferredBytesFromMetadataMoves() {
         let meter = TransferMeter()
         meter.add(5_000_000, transferred: false)
-        XCTAssertEqual(meter.done, 5_000_000)
+        XCTAssertEqual(meter.bytes, 5_000_000)
         XCTAssertEqual(meter.transferredBytes, 0)
         meter.add(1_250_000)
-        XCTAssertEqual(meter.done, 6_250_000)
+        XCTAssertEqual(meter.bytes, 6_250_000)
         XCTAssertEqual(meter.transferredBytes, 1_250_000)
     }
 
     func testBenchmarkStagePreservesOriginalRunErrorWhenCleanupFails() async throws {
-        final class FailingCleanupDirectory: RecoveryDirectory {
-            private let lock = NSLock()
+        actor FailingCleanupDirectory: RecoveryDirectory {
             private var stored: Set<String> = []
-            var failRemove = false
+            private var failRemove = false
 
-            func names() async throws -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return Array(stored)
-            }
+            func names() async throws -> [String] { Array(stored) }
             func rename(_ from: String, to: String) async throws {
-                lock.lock()
-                defer { lock.unlock() }
                 stored.remove(from)
                 stored.insert(to)
             }
             func remove(_ name: String) async throws {
-                lock.lock()
-                let shouldFail = failRemove
-                if !shouldFail { stored.remove(name) }
-                lock.unlock()
-                if shouldFail { throw POSIXError(.ENOTCONN) }
+                if failRemove { throw POSIXError(.ENOTCONN) }
+                stored.remove(name)
             }
-            func add(_ name: String) {
-                lock.lock()
-                stored.insert(name)
-                lock.unlock()
-            }
+            func add(_ name: String) { stored.insert(name) }
+            func setFailRemove(_ fail: Bool) { failRemove = fail }
         }
 
         let journalDir = try Files.workspace()
@@ -69,8 +56,8 @@ final class Build32RegressionTests: XCTestCase {
 
         do {
             _ = try await recovery.withBenchmarkStage(in: folder, remote: remote) { stage -> Int in
-                remote.add(stage)
-                remote.failRemove = true
+                await remote.add(stage)
+                await remote.setFailRemove(true)
                 throw ExplorerError("SHA-256 verification failed.")
             }
             XCTFail("Expected benchmark stage to throw")
