@@ -149,6 +149,7 @@ final class Build32RegressionTests: XCTestCase {
         XCTAssertTrue(Files.fm.fileExists(atPath: dst.appendingPathComponent("good.txt").path))
         XCTAssertFalse(Files.fm.fileExists(atPath: dst.appendingPathComponent(".NX-staging.tmp").path))
         XCTAssertFalse(Files.fm.fileExists(atPath: dst.appendingPathComponent("loop").path))
+        XCTAssertThrowsError(try Files.copyTree(src.appendingPathComponent("loop"), to: base.appendingPathComponent("directLink")))
     }
 
     func testPlainTextSavePreservesPOSIXPermissions() throws {

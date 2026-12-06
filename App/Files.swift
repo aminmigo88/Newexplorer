@@ -58,19 +58,25 @@ enum Files {
     // On the same volume files are cloned, which is instant and takes no extra space.
     // Across volumes, such as a USB drive, they are streamed in chunks so progress and Cancel work.
     static func copyTree(_ source: URL, to target: URL, clone: Bool = true, meter: TransferMeter? = nil) throws {
+        try copyTreeNode(source, to: target, clone: clone, meter: meter, isRoot: true)
+    }
+    private static func copyTreeNode(_ source: URL, to target: URL, clone: Bool, meter: TransferMeter?, isRoot: Bool) throws {
         try meter?.check()
         let rawName = source.lastPathComponent
         if let realName = Directory.cloudStubName(rawName) {
             let realURL = source.deletingLastPathComponent().appendingPathComponent(realName)
             try? fm.startDownloadingUbiquitousItem(at: realURL)
             try read(realURL) { coordinated in
-                try copyTree(coordinated, to: target, clone: clone, meter: meter)
+                try copyTreeNode(coordinated, to: target, clone: clone, meter: meter, isRoot: isRoot)
             }
             return
         }
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
         let info = try source.resourceValues(forKeys: keys)
-        guard info.isSymbolicLink != true else { throw ExplorerError("Copying symbolic links is unsupported.") }
+        if info.isSymbolicLink == true {
+            if isRoot { throw ExplorerError("Copying symbolic links is unsupported.") }
+            return
+        }
         if info.isDirectory == true {
             try fm.createDirectory(at: target, withIntermediateDirectories: false)
             let items = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
@@ -82,7 +88,7 @@ enum Files {
                 if name.hasPrefix(".NX-") { continue }
                 let logical = Directory.cloudStubName(name) ?? name
                 guard seen.insert(logical.lowercased()).inserted else { continue }
-                try copyTree(item, to: target.appendingPathComponent(try safeName(logical)), clone: clone, meter: meter)
+                try copyTreeNode(item, to: target.appendingPathComponent(try safeName(logical)), clone: clone, meter: meter, isRoot: false)
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {
@@ -102,7 +108,9 @@ enum Files {
             } else {
                 try streamCopy(source, to: target, meter: meter)
             }
-        } else { throw ExplorerError("Unsupported file type.") }
+        } else if isRoot {
+            throw ExplorerError("Unsupported file type.")
+        }
     }
     static func streamCopy(_ source: URL, to target: URL, meter: TransferMeter?) throws {
         guard fm.createFile(atPath: target.path, contents: nil) else { throw ExplorerError("Couldn’t create “\(target.lastPathComponent)”.") }
