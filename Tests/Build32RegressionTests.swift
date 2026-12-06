@@ -40,11 +40,11 @@ final class Build32RegressionTests: XCTestCase {
                 defer { lock.unlock() }
                 return Array(stored)
             }
-            func move(from source: String, to destination: String) async throws {
+            func rename(_ from: String, to: String) async throws {
                 lock.lock()
                 defer { lock.unlock() }
-                stored.remove(source)
-                stored.insert(destination)
+                stored.remove(from)
+                stored.insert(to)
             }
             func remove(_ name: String) async throws {
                 lock.lock()
@@ -64,7 +64,8 @@ final class Build32RegressionTests: XCTestCase {
         defer { try? Files.fm.removeItem(at: journalDir) }
         let recovery = ShareRecovery(directory: journalDir)
         let remote = FailingCleanupDirectory()
-        let folder = ShareRecovery.ShareFolder(host: "test-host", share: "Share", path: "/")
+        let server = try Share(host: "test-host", share: "Share", user: "tester", password: "secret")
+        let folder = ShareFolder(server, "/")
 
         do {
             _ = try await recovery.withBenchmarkStage(in: folder, remote: remote) { stage -> Int in
