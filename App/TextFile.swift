@@ -264,7 +264,7 @@ enum PlainTextFile {
             }
             // Preserve original POSIX permissions and creation date across atomic replacement.
             var targetStat = stat()
-            if Darwin.stat(target.path, &targetStat) == 0 {
+            if lstat(target.path, &targetStat) == 0 {
                 _ = Darwin.chmod(staged.path, targetStat.st_mode & 0o7777)
             }
             if let created = try? target.resourceValues(forKeys: [.creationDateKey]).creationDate {

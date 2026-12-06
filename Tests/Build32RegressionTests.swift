@@ -142,8 +142,8 @@ final class Build32RegressionTests: XCTestCase {
         // ScanReport via symlinked root must resolve relative paths and detect duplicates cleanly.
         let root = ScanRoot(label: "Alias", url: aliasRoot)
         let report = try ScanReport.scan([root])
-        XCTAssertEqual(report.duplicates.count, 1)
-        let paths = Set(report.duplicates[0].paths)
+        XCTAssertEqual(report.groups.count, 1)
+        let paths = Set(report.groups[0])
         XCTAssertEqual(paths, ["Alias/a.bin", "Alias/Sub/Leaf/b.bin"])
     }
 
@@ -157,7 +157,7 @@ final class Build32RegressionTests: XCTestCase {
         try Data("temp".utf8).write(to: src.appendingPathComponent(".NX-staging.tmp"))
         try Files.fm.createSymbolicLink(at: src.appendingPathComponent("loop"), withDestinationURL: src)
 
-        try Files.copyTree(from: src, to: dst)
+        try Files.copyTree(src, to: dst)
         XCTAssertTrue(Files.fm.fileExists(atPath: dst.appendingPathComponent("good.txt").path))
         XCTAssertFalse(Files.fm.fileExists(atPath: dst.appendingPathComponent(".NX-staging.tmp").path))
         XCTAssertFalse(Files.fm.fileExists(atPath: dst.appendingPathComponent("loop").path))
@@ -213,14 +213,14 @@ final class Build32RegressionTests: XCTestCase {
         try makeTar([("dir/Readme.txt", Data("A".utf8)), ("dir/readme.txt", Data("B".utf8))]).write(to: tarURL)
 
         let ref = ArchiveRef(url: tarURL, parent: .local(base))
-        let top = try ArchiveTools.entries(in: ref, at: "")
+        let top = ArchiveTools.children(of: "", in: try ref.items())
         let dirEntry = try XCTUnwrap(top.first(where: { $0.name == "dir" && $0.isFolder }))
         let outDir = base.appendingPathComponent("out")
         try Files.fm.createDirectory(at: outDir, withIntermediateDirectories: true)
 
         XCTAssertThrowsError(try ArchiveTools.unpack(dirEntry, from: ref, into: outDir)) { error in
             XCTAssertTrue(error is ExplorerError, "Expected ExplorerError, got \(error)")
-            XCTAssertTrue(error.localizedDescription.contains("two entries"))
+            XCTAssertTrue(error.localizedDescription.contains("conflicting"))
         }
     }
 
@@ -401,7 +401,7 @@ final class Build32RegressionTests: XCTestCase {
             "0", "ENDSEC",
             "0", "EOF"
         ].joined(separator: "\r") + "\r"
-        let tags = try DXFReader.read(Data(crDXF.utf8))
+        let tags = try DXFReader.tags(from: Data(crDXF.utf8))
         let doc = DXFDocument(tags)
         XCTAssertEqual(doc.model.count, 1)
         XCTAssertEqual(doc.model[0].type, "LINE")
