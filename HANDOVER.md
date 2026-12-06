@@ -15,6 +15,21 @@
 
 ## Current work
 
+### Build 33 (0.17.33) · Formatted Markdown preview with GFM tables and Preview | Raw toggle (`dev/build33`)
+
+Stacked on Build 32 (`dev/build32` / Draft PR #30). Amine tested Build 32 on iPhone 17 Pro Max and reported that `.md` files (e.g., `MIGRATION_PLAN_v0...md` containing wide 7-column GFM pipe tables, bold text, inline code paths, and emoji) rendered as unformatted plain text.
+
+- **Formatted Markdown viewer (`App/MarkdownView.swift`, `App/Viewer.swift`)**:
+  - Added offline, XSS-safe pure-Swift GitHub-Flavored Markdown (GFM) → HTML renderer (`MarkdownDocument`) handling `.md`, `.markdown`, `.mdown`, `.mkd`, and `.mkdn` files while keeping `PlainTextFile.canEdit` intact so the top-right **Edit** button and atomic `CodeTextEditor` continue to work and immediately refresh the rendered preview on save.
+  - Supports horizontally scrollable rounded GFM pipe tables (`.table-wrap` with column alignments, escaped `\|`, pipes inside inline backticks, `<br>` breaks, and compact wrapped columns so 7+ column tables scroll smoothly inside the viewer without conflicting with file paging), ATX & Setext headings with anchor slugs, fenced/indented code blocks with language labels, nested ordered/unordered lists, GFM task lists (`[x]` / `[ ]`), blockquotes and GitHub callout alerts (`[!NOTE]`..`[!CAUTION]`), YAML frontmatter cards, inline bold/italic/strikethrough with intraword-underscore preservation (`MIGRATION_PLAN_v0`, `Agrikoda-Amine_laptop`), reference & autolinks, and safe local sibling image embedding (blocking parent traversal and symlinks).
+  - Hardened `MarkdownPreviewController` (`WKWebView`): JavaScript disabled (`allowsContentJavaScript = false`), strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:`), no remote network requests, external `http`/`https`/`mailto` links opened via `UIApplication.shared.open`, native Light/Dark mode CSS (`prefers-color-scheme`), Find-in-page enabled, and a compact **Preview | Raw** segmented toggle in the status bar alongside the line/encoding/line-ending footer.
+- **Regression coverage (`Tests/MarkdownTests.swift`)**: Added 5 unit tests covering `.md` detection/editability, 7-column GFM tables with inline formatting and code pipes, headings/frontmatter/lists/task lists/callouts/code blocks, intraword underscores/links/XSS/local-image traversal protection, and `MarkdownPreviewController` Preview | Raw toggling.
+- **Simulator results**: Pending CI run on `dev/build33`.
+- **Package validation**: Pending `Newexplorer-v0.17.33-unsigned.ipa` build on `dev/build33`.
+- **Physical device check (next step — pending)**:
+  - Install `Newexplorer-v0.17.33-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
+  - Open `MIGRATION_PLAN_v0...md` (and other `.md` files) in both Light and Dark Mode to verify GFM table layout, horizontal table scrolling vs swipe-between-files paging, **Preview | Raw** toggle, **Edit** round-trip refresh, and external link taps, alongside the pending Build 32 SMB/LAN checks. Keep PR in draft until approved.
+
 ### Build 32 (0.17.32) · Full codebase bug-fix sweep across SMB, transfers, files, UI, OpenSCAD, CAD, 3D & DXF (`dev/build32`)
 
 Stacked on Build 31 (`dev/build31` / Draft PR #29). Addresses all 27 bugs identified in the full `v0.17.31` audit across both the new `0.17.28–0.17.31` SMB/transfer/alias code and pre-existing subsystems, without altering working UI or file behavior.

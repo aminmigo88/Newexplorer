@@ -132,6 +132,16 @@ final class ViewerModel: ObservableObject {
         if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audiovisualContent) {
             return .video(AVPlayerItem(url: url))
         }
+        if MarkdownDocument.handles(url.lastPathComponent) {
+            let folder = sourceFolder(for: entry)
+            if let rendered = try? await Task.detached(priority: .userInitiated, operation: { () -> (PlainTextDocument, String) in
+                let doc = try PlainTextFile.load(url)
+                let html = MarkdownDocument.renderHTML(doc.text, sourceFolder: folder)
+                return (doc, html)
+            }).value {
+                return .markdown(rendered.0, rendered.1)
+            }
+        }
         if PlainTextFile.handles(url.lastPathComponent),
            let doc = try? await Task.detached(priority: .userInitiated, operation: { try PlainTextFile.load(url) }).value {
             return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent))
@@ -484,6 +494,7 @@ struct PagerView: UIViewControllerRepresentable {
 enum PageContent {
     case file(URL)
     case text(PlainTextDocument, Bool)
+    case markdown(PlainTextDocument, String)
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
@@ -557,6 +568,8 @@ final class PageController: UIViewController {
             embed(preview)
         case let .text(doc, mono):
             embed(TextPreviewController(document: doc, monospaced: mono))
+        case let .markdown(doc, html):
+            embed(MarkdownPreviewController(document: doc, html: html))
         case let .image(image):
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):
