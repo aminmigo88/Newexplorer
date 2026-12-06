@@ -81,7 +81,7 @@ enum PlainTextFile {
     ]
 
     private static let textExtensions: Set<String> = [
-        "txt", "text", "md", "markdown", "rst", "log",
+        "txt", "text", "md", "markdown", "mdown", "mkd", "mkdn", "rst", "log",
         "cfg", "conf", "config", "ini", "toml", "yaml", "yml", "env", "properties",
         "json", "jsonl", "ndjson", "geojson", "xml", "plist", "csv", "tsv",
         "gcode", "gco", "g", "nc", "cnc", "tap", "mpf",
@@ -120,7 +120,7 @@ enum PlainTextFile {
         let lower = name.lowercased()
         if exactNames.contains(lower) { return lower != "readme" && lower != "authors" && lower != "changelog" }
         let ext = (lower as NSString).pathExtension
-        return !["txt", "text", "md", "markdown", "rst"].contains(ext)
+        return !["txt", "text", "md", "markdown", "mdown", "mkd", "mkdn", "rst"].contains(ext)
     }
 
     static func load(_ url: URL) throws -> PlainTextDocument {
