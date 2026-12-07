@@ -61,7 +61,7 @@ enum Model3DThumbnail {
             return render(surfaces: surfaces, zUp: true, side: side, dark: dark)
         case "obj":
             guard let positions = loadOBJPositions(url), positions.count >= 9 else { return nil }
-            return render(surfaces: [Model3D.Surface(positions: positions, ink: nil)], zUp: false, side: side, dark: dark)
+            return render(surfaces: [Model3D.Surface(storage: positions, ink: nil)], zUp: false, side: side, dark: dark)
         default:
             return nil
         }
@@ -69,7 +69,7 @@ enum Model3DThumbnail {
 
     // Fast pure-Swift OBJ vertex + face parser for thumbnail previews.
     static func loadOBJPositions(_ url: URL) -> MeshPositions? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) ?? String(contentsOf: url, encoding: .isoLatin1) else {
+        guard let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else {
             return nil
         }
         var verts: [(Float, Float, Float)] = []

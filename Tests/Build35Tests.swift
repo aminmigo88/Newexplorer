@@ -416,7 +416,7 @@ final class Build35Tests: XCTestCase {
         viewer.setSectionCut(.x, fraction: 0.5)
         let matsActive = collectMaterials()
         XCTAssertTrue(matsActive.allSatisfy { $0.shaderModifiers?[.fragment] != nil })
-        XCTAssertEqual((matsActive.first?.value(forKey: "nxClipAxis") as? NSNumber)?.floatValue, 1.0)
+        XCTAssertEqual((matsActive.first?.value(forKey: "nxClipAxis") as? NSNumber)?.floatValue, Float(1.0))
 
         // Disabling section cut strips the shader modifier back to nil.
         viewer.setSectionCut(.off)
