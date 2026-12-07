@@ -730,6 +730,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     private let urlSession: URLSession
     private let delegate: WebDAVSessionDelegate
+    private let sessionLock = NSLock()
+    private var isDisconnected = false
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -747,7 +749,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     deinit {
-        urlSession.invalidateAndCancel()
+        disconnect()
     }
 
     // MARK: Path Helpers
@@ -844,17 +846,40 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func sendData(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        do {
-            let (data, response) = try await urlSession.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw ExplorerError("Unexpected non-HTTP response from WebDAV server.")
+        let taskHolder = TaskBox<URLSessionDataTask>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let created: URLSessionDataTask? = sessionLock.withLock {
+                    guard !isDisconnected else { return nil }
+                    let task = urlSession.dataTask(with: req) { [delegate] data, response, error in
+                        if let error {
+                            if let challenge = delegate.consumeCertificateChallenge() {
+                                continuation.resume(throwing: challenge)
+                            } else {
+                                continuation.resume(throwing: error)
+                            }
+                            return
+                        }
+                        guard let http = response as? HTTPURLResponse else {
+                            continuation.resume(throwing: ExplorerError("Unexpected non-HTTP response from WebDAV server."))
+                            return
+                        }
+                        continuation.resume(returning: (data ?? Data(), http))
+                    }
+                    taskHolder.set(task)
+                    task.resume()
+                    return task
+                }
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
-            return (data, http)
-        } catch {
-            if let challenge = delegate.consumeCertificateChallenge() {
-                throw challenge
-            }
-            throw error
+        } onCancel: {
+            taskHolder.get()?.cancel()
         }
     }
 
@@ -1013,7 +1038,11 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func disconnect() {
-        urlSession.invalidateAndCancel()
+        sessionLock.withLock {
+            guard !isDisconnected else { return }
+            isDisconnected = true
+            urlSession.invalidateAndCancel()
+        }
     }
 
     // MARK: Directory Listing & Metadata
@@ -1255,13 +1284,24 @@ final class WebDAVSession: @unchecked Sendable {
         let taskHolder = TaskBox<URLSessionDataTask>()
         let (_, bytesWritten) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
-                let task = urlSession.dataTask(with: req)
-                taskHolder.set(task)
-                let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
-                    continuation.resume(with: result)
+                let created: URLSessionDataTask? = sessionLock.withLock {
+                    guard !isDisconnected else { return nil }
+                    let task = urlSession.dataTask(with: req)
+                    taskHolder.set(task)
+                    let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
+                        continuation.resume(with: result)
+                    }
+                    delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
+                    task.resume()
+                    return task
                 }
-                delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
-                task.resume()
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
         } onCancel: {
             taskHolder.get()?.cancel()
@@ -1425,42 +1465,53 @@ final class WebDAVSession: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let taskIDHolder = TaskBox<Int>()
-                let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
-                    cancelWatcher.get()?.cancel()
-                    if let tid = taskIDHolder.get() {
-                        delegate.unregisterUploadProgress(taskID: tid)
+                let created: URLSessionUploadTask? = sessionLock.withLock {
+                    guard !isDisconnected else { return nil }
+                    let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
+                        cancelWatcher.get()?.cancel()
+                        if let tid = taskIDHolder.get() {
+                            delegate.unregisterUploadProgress(taskID: tid)
+                        }
+                        if let error {
+                            continuation.resume(throwing: error)
+                            return
+                        }
+                        guard let http = response as? HTTPURLResponse else {
+                            continuation.resume(throwing: ExplorerError("Unexpected response from WebDAV server."))
+                            return
+                        }
+                        continuation.resume(returning: (data ?? Data(), http))
                     }
-                    if let error {
-                        continuation.resume(throwing: error)
-                        return
-                    }
-                    guard let http = response as? HTTPURLResponse else {
-                        continuation.resume(throwing: ExplorerError("Unexpected response from WebDAV server."))
-                        return
-                    }
-                    continuation.resume(returning: (data ?? Data(), http))
-                }
-                let tid = task.taskIdentifier
-                taskIDHolder.set(tid)
-                taskHolder.set(task)
-                delegate.registerUploadProgress(taskID: tid) { sent, _ in
-                    if meter?.isCancelled == true {
-                        task.cancel()
-                        return
-                    }
-                    onSent(sent)
-                }
-                let watcher = Task {
-                    while !Task.isCancelled && task.state == .running {
+                    let tid = task.taskIdentifier
+                    taskIDHolder.set(tid)
+                    taskHolder.set(task)
+                    delegate.registerUploadProgress(taskID: tid) { sent, _ in
                         if meter?.isCancelled == true {
                             task.cancel()
-                            break
+                            return
                         }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        onSent(sent)
                     }
+                    let watcher = Task {
+                        while !Task.isCancelled && task.state == .running {
+                            if meter?.isCancelled == true {
+                                task.cancel()
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                    }
+                    cancelWatcher.set(watcher)
+                    task.resume()
+                    return task
                 }
-                cancelWatcher.set(watcher)
-                task.resume()
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
         } onCancel: {
             cancelWatcher.get()?.cancel()

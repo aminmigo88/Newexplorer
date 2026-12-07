@@ -268,128 +268,137 @@ final class Build37Tests: XCTestCase {
 
         // 4. Create isolated test folder and empty file.
         try await FileActions.perform(.createFolder(runFolderName), at: rootLoc)
-        defer {
-            let folderEntry = Entry(id: runFolderName, name: runFolderName, isFolder: true, bytes: nil, date: nil)
-            Task { _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc) }
-        }
-        try await FileActions.perform(.createFile("notes.txt"), at: subLoc)
 
-        // Verify Fast Companion listing and Standard WebDAV PROPFIND listing match.
-        let fastEntries = try await session.entries("/\(runFolderName)", mode: .auto)
-        let stdEntries = try await session.entries("/\(runFolderName)", mode: .standard)
-        XCTAssertEqual(fastEntries.map(\.name), ["notes.txt"])
-        XCTAssertEqual(stdEntries.map(\.name), ["notes.txt"])
-
-        // 5. Local scratch folder for Transfer.run round-trips.
-        let localDir = FileManager.default.temporaryDirectory.appendingPathComponent("NXBuild37-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: localDir) }
-        let localLoc = Location.folder(FolderGrant(localDir), localDir)
-
-        // 6. Fast Companion mode: 5 MiB random file round-trip (4-stream parallel upload + 4-stream parallel pwrite download).
-        WebDAVSettings.shared.mode = .auto
-        let bigName = "parallel-5m.bin"
-        let bigLocal = localDir.appendingPathComponent(bigName)
-        let bigExpectedHash = try writeRandomFile(at: bigLocal, bytes: 5 * 1024 * 1024)
-        let bigEntry = Entry(id: bigName, name: bigName, isFolder: false, bytes: 5 * 1024 * 1024, date: nil)
-
-        try await Transfer.run(bigEntry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
-
-        // Server-computed SHA-256 via Companion /_nx/v1/stat?sha256=1 MUST match local SHA-256!
-        let remoteHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(bigName)")
-        XCTAssertEqual(remoteHash, bigExpectedHash)
-
-        // Download back into a separate local subfolder via Transfer.run (4-stream parallel Range + pwrite).
-        let dlDir = localDir.appendingPathComponent("Downloads")
-        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-        let dlLoc = Location.folder(FolderGrant(dlDir), dlDir)
-        try await Transfer.run(bigEntry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
-        let dlHash = try sha256Hex(of: dlDir.appendingPathComponent(bigName))
-        XCTAssertEqual(dlHash, bigExpectedHash)
-
-        // 7. Standard WebDAV mode (1-stream staged PUT+MOVE & URLSessionDataDelegate streaming GET).
-        WebDAVSettings.shared.mode = .standard
-        let stdName = "standard-300k.bin"
-        let stdLocal = localDir.appendingPathComponent(stdName)
-        let stdExpectedHash = try writeRandomFile(at: stdLocal, bytes: 300 * 1024)
-        let stdEntry = Entry(id: stdName, name: stdName, isFolder: false, bytes: 300 * 1024, date: nil)
-
-        try await Transfer.run(stdEntry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
-        let stdRemoteHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(stdName)")
-        XCTAssertEqual(stdRemoteHash, stdExpectedHash)
-
-        try await Transfer.run(stdEntry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
-        let stdDlHash = try sha256Hex(of: dlDir.appendingPathComponent(stdName))
-        XCTAssertEqual(stdDlHash, stdExpectedHash)
-
-        // 8. Overwrite protection: replacing: false MUST fail and preserve existing file untouched.
-        let overwriteLocal = localDir.appendingPathComponent("overwrite.bin")
-        _ = try writeRandomFile(at: overwriteLocal, bytes: 64 * 1024)
+        var testError: Error?
         do {
-            try await session.uploadFile(at: overwriteLocal, toPath: "/\(runFolderName)/\(stdName)", replacing: false, mode: .standard)
-            XCTFail("Expected overwrite=false upload to fail")
+            try await FileActions.perform(.createFile("notes.txt"), at: subLoc)
+
+            // Verify Fast Companion listing and Standard WebDAV PROPFIND listing match.
+            let fastEntries = try await session.entries("/\(runFolderName)", mode: .auto)
+            let stdEntries = try await session.entries("/\(runFolderName)", mode: .standard)
+            XCTAssertEqual(fastEntries.map(\.name), ["notes.txt"])
+            XCTAssertEqual(stdEntries.map(\.name), ["notes.txt"])
+
+            // 5. Local scratch folder for Transfer.run round-trips.
+            let localDir = FileManager.default.temporaryDirectory.appendingPathComponent("NXBuild37-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: localDir) }
+            let localLoc = Location.folder(FolderGrant(localDir), localDir)
+
+            // 6. Fast Companion mode: 5 MiB random file round-trip (4-stream parallel upload + 4-stream parallel pwrite download).
+            WebDAVSettings.shared.mode = .auto
+            let bigName = "parallel-5m.bin"
+            let bigLocal = localDir.appendingPathComponent(bigName)
+            let bigExpectedHash = try writeRandomFile(at: bigLocal, bytes: 5 * 1024 * 1024)
+            let bigEntry = Entry(id: bigName, name: bigName, isFolder: false, bytes: 5 * 1024 * 1024, date: nil)
+
+            try await Transfer.run(bigEntry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
+
+            // Server-computed SHA-256 via Companion /_nx/v1/stat?sha256=1 MUST match local SHA-256!
+            let remoteHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(bigName)")
+            XCTAssertEqual(remoteHash, bigExpectedHash)
+
+            // Download back into a separate local subfolder via Transfer.run (4-stream parallel Range + pwrite).
+            let dlDir = localDir.appendingPathComponent("Downloads")
+            try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+            let dlLoc = Location.folder(FolderGrant(dlDir), dlDir)
+            try await Transfer.run(bigEntry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
+            let dlHash = try sha256Hex(of: dlDir.appendingPathComponent(bigName))
+            XCTAssertEqual(dlHash, bigExpectedHash)
+
+            // 7. Standard WebDAV mode (1-stream staged PUT+MOVE & URLSessionDataDelegate streaming GET).
+            WebDAVSettings.shared.mode = .standard
+            let stdName = "standard-300k.bin"
+            let stdLocal = localDir.appendingPathComponent(stdName)
+            let stdExpectedHash = try writeRandomFile(at: stdLocal, bytes: 300 * 1024)
+            let stdEntry = Entry(id: stdName, name: stdName, isFolder: false, bytes: 300 * 1024, date: nil)
+
+            try await Transfer.run(stdEntry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
+            let stdRemoteHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(stdName)")
+            XCTAssertEqual(stdRemoteHash, stdExpectedHash)
+
+            try await Transfer.run(stdEntry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
+            let stdDlHash = try sha256Hex(of: dlDir.appendingPathComponent(stdName))
+            XCTAssertEqual(stdDlHash, stdExpectedHash)
+
+            // 8. Overwrite protection: replacing: false MUST fail and preserve existing file untouched.
+            let overwriteLocal = localDir.appendingPathComponent("overwrite.bin")
+            _ = try writeRandomFile(at: overwriteLocal, bytes: 64 * 1024)
+            do {
+                try await session.uploadFile(at: overwriteLocal, toPath: "/\(runFolderName)/\(stdName)", replacing: false, mode: .standard)
+                XCTFail("Expected overwrite=false upload to fail")
+            } catch {
+                // Expected conflict / precondition failure.
+            }
+            let preservedHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(stdName)")
+            XCTAssertEqual(preservedHash, stdExpectedHash)
+
+            // 9. Cancelled upload MUST preserve existing destination file untouched and leave no .NX- temp files.
+            let cancelledMeter = TransferMeter()
+            cancelledMeter.cancel()
+            do {
+                try await session.uploadFile(at: bigLocal, toPath: "/\(runFolderName)/\(bigName)", replacing: true, meter: cancelledMeter, mode: .auto)
+                XCTFail("Expected cancelled upload to throw")
+            } catch is CancellationError {
+                // Expected
+            }
+            let stillIntactHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(bigName)")
+            XCTAssertEqual(stillIntactHash, bigExpectedHash)
+
+            // 10. Case-only rename + same-server instant MOVE + DeepSearch + Measure.
+            WebDAVSettings.shared.mode = .auto
+            let notesEntry = Entry(id: "notes.txt", name: "notes.txt", isFolder: false, bytes: 0, date: nil)
+            try await FileActions.perform(.rename(notesEntry, "NOTES.txt"), at: subLoc)
+            let afterCaseRename = try await session.entries("/\(runFolderName)", mode: .auto)
+            XCTAssertTrue(afterCaseRename.contains { $0.name == "NOTES.txt" })
+
+            try await FileActions.perform(.createFolder("MovedHere"), at: subLoc)
+            let movedFolderLoc = subLoc.subdirectory("MovedHere")
+            let upperNotes = Entry(id: "NOTES.txt", name: "NOTES.txt", isFolder: false, bytes: 0, date: nil)
+            try await Transfer.run(upperNotes, from: subLoc, to: movedFolderLoc, move: true, hooks: TransferHooks())
+            let movedEntries = try await session.entries("/\(runFolderName)/MovedHere", mode: .auto)
+            XCTAssertEqual(movedEntries.map(\.name), ["NOTES.txt"])
+
+            // Server-side search via DeepSearch.run
+            let searchHits = try await DeepSearch.run("notes", in: subLoc, hidden: false)
+            XCTAssertEqual(searchHits.map(\.entry.name), ["NOTES.txt"])
+
+            // Measure in Companion fast mode and Standard WebDAV fallback mode
+            let fastMeasure = try await session.measure(atPath: "/\(runFolderName)")
+            WebDAVSettings.shared.mode = .standard
+            let stdMeasure = try await session.measure(atPath: "/\(runFolderName)")
+            XCTAssertEqual(fastMeasure.files, 3)
+            XCTAssertEqual(fastMeasure.folders, 1)
+            XCTAssertEqual(fastMeasure.bytes, Int64(5 * 1024 * 1024 + 300 * 1024))
+            XCTAssertEqual(stdMeasure.files, fastMeasure.files)
+            XCTAssertEqual(stdMeasure.folders, fastMeasure.folders)
+            XCTAssertEqual(stdMeasure.bytes, fastMeasure.bytes)
+
+            // 11. Bidirectional Benchmark in BOTH Fast Companion and Standard WebDAV modes (5 MiB exercises parallel paths).
+            let fastBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 5 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
+            XCTAssertTrue(fastBench.usedCompanionFast)
+            XCTAssertGreaterThan(fastBench.uploadRate, 0)
+            XCTAssertGreaterThan(fastBench.downloadRate, 0)
+            XCTAssertTrue(fastBench.diagnostics.contains("webdav-companion"))
+
+            let stdBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 1 * 1024 * 1024, meter: TransferMeter(), mode: .standard) { _ in }
+            XCTAssertFalse(stdBench.usedCompanionFast)
+            XCTAssertGreaterThan(stdBench.uploadRate, 0)
+            XCTAssertGreaterThan(stdBench.downloadRate, 0)
+            XCTAssertTrue(stdBench.diagnostics.contains("webdav-standard"))
+
+            // Confirm zero leftover .NX-bench- files after both benchmarks.
+            let finalEntries = try await session.entries("/\(runFolderName)", mode: .auto)
+            XCTAssertFalse(finalEntries.contains { $0.name.hasPrefix(".NX-") })
         } catch {
-            // Expected conflict / precondition failure.
+            testError = error
         }
-        let preservedHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(stdName)")
-        XCTAssertEqual(preservedHash, stdExpectedHash)
 
-        // 9. Cancelled upload MUST preserve existing destination file untouched and leave no .NX- temp files.
-        let cancelledMeter = TransferMeter()
-        cancelledMeter.cancel()
-        do {
-            try await session.uploadFile(at: bigLocal, toPath: "/\(runFolderName)/\(bigName)", replacing: true, meter: cancelledMeter, mode: .auto)
-            XCTFail("Expected cancelled upload to throw")
-        } catch is CancellationError {
-            // Expected
+        // Clean up remote test folder while session is still active (never via detached defer Task).
+        let folderEntry = Entry(id: runFolderName, name: runFolderName, isFolder: true, bytes: nil, date: nil)
+        _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        if let testError {
+            throw testError
         }
-        let stillIntactHash = try await session.remoteSHA256(atPath: "/\(runFolderName)/\(bigName)")
-        XCTAssertEqual(stillIntactHash, bigExpectedHash)
-
-        // 10. Case-only rename + same-server instant MOVE + DeepSearch + Measure.
-        WebDAVSettings.shared.mode = .auto
-        let notesEntry = Entry(id: "notes.txt", name: "notes.txt", isFolder: false, bytes: 0, date: nil)
-        try await FileActions.perform(.rename(notesEntry, "NOTES.txt"), at: subLoc)
-        let afterCaseRename = try await session.entries("/\(runFolderName)", mode: .auto)
-        XCTAssertTrue(afterCaseRename.contains { $0.name == "NOTES.txt" })
-
-        try await FileActions.perform(.createFolder("MovedHere"), at: subLoc)
-        let movedFolderLoc = subLoc.subdirectory("MovedHere")
-        let upperNotes = Entry(id: "NOTES.txt", name: "NOTES.txt", isFolder: false, bytes: 0, date: nil)
-        try await Transfer.run(upperNotes, from: subLoc, to: movedFolderLoc, move: true, hooks: TransferHooks())
-        let movedEntries = try await session.entries("/\(runFolderName)/MovedHere", mode: .auto)
-        XCTAssertEqual(movedEntries.map(\.name), ["NOTES.txt"])
-
-        // Server-side search via DeepSearch.run
-        let searchHits = try await DeepSearch.run("notes", in: subLoc, hidden: false)
-        XCTAssertEqual(searchHits.map(\.entry.name), ["NOTES.txt"])
-
-        // Measure in Companion fast mode and Standard WebDAV fallback mode
-        let fastMeasure = try await session.measure(atPath: "/\(runFolderName)")
-        WebDAVSettings.shared.mode = .standard
-        let stdMeasure = try await session.measure(atPath: "/\(runFolderName)")
-        XCTAssertEqual(fastMeasure.files, 3)
-        XCTAssertEqual(fastMeasure.folders, 1)
-        XCTAssertEqual(fastMeasure.bytes, Int64(5 * 1024 * 1024 + 300 * 1024))
-        XCTAssertEqual(stdMeasure.files, fastMeasure.files)
-        XCTAssertEqual(stdMeasure.folders, fastMeasure.folders)
-        XCTAssertEqual(stdMeasure.bytes, fastMeasure.bytes)
-
-        // 11. Bidirectional Benchmark in BOTH Fast Companion and Standard WebDAV modes (5 MiB exercises parallel paths).
-        let fastBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 5 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
-        XCTAssertTrue(fastBench.usedCompanionFast)
-        XCTAssertGreaterThan(fastBench.uploadRate, 0)
-        XCTAssertGreaterThan(fastBench.downloadRate, 0)
-        XCTAssertTrue(fastBench.diagnostics.contains("webdav-companion"))
-
-        let stdBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 1 * 1024 * 1024, meter: TransferMeter(), mode: .standard) { _ in }
-        XCTAssertFalse(stdBench.usedCompanionFast)
-        XCTAssertGreaterThan(stdBench.uploadRate, 0)
-        XCTAssertGreaterThan(stdBench.downloadRate, 0)
-        XCTAssertTrue(stdBench.diagnostics.contains("webdav-standard"))
-
-        // Confirm zero leftover .NX-bench- files after both benchmarks.
-        let finalEntries = try await session.entries("/\(runFolderName)", mode: .auto)
-        XCTAssertFalse(finalEntries.contains { $0.name.hasPrefix(".NX-") })
     }
 }

@@ -479,5 +479,14 @@ final class Build38Tests: XCTestCase {
         if let testError {
             throw testError
         }
+
+        // Regression check: requests issued after session.disconnect() MUST throw cleanly (never crash with NSGenericException).
+        session.disconnect()
+        do {
+            _ = try await session.entries("/")
+            XCTFail("Expected disconnected WebDAVSession request to throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("disconnect"))
+        }
     }
 }
