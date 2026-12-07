@@ -980,7 +980,8 @@ async function searchFiles() {
 function renderFileRows() {
   const tbody = $('fileRows');
   tbody.innerHTML = '';
-  $('fileCheckAll').checked = false;
+  const selectableCount = state.files.filter(f => !f.is_dir).length;
+  $('fileCheckAll').checked = selectableCount > 0 && state.selectedFiles.size === selectableCount;
   const pinQ = encodeURIComponent(state.pin);
   if (state.files.length === 0) {
     const tr = document.createElement('tr');
@@ -1067,6 +1068,8 @@ function renderFileRows() {
 
 function updateFileSelectionUI() {
   const n = state.selectedFiles.size;
+  const selectableCount = state.files.filter(f => !f.is_dir).length;
+  $('fileCheckAll').checked = selectableCount > 0 && n === selectableCount;
   $('fileSavePcBtn').classList.toggle('hidden', n === 0);
   $('fileZipBtn').classList.toggle('hidden', n === 0);
 }

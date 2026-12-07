@@ -32,10 +32,14 @@ Owner approved both USB directions with zero-CLI Windows UX and version **`1.0.3
 - **Regression coverage & CI (`Tests/Build38Tests.swift`, `Scripts/generate_project.py`, `Scripts/package_ipa.py`, `.github/workflows/simulator.yml`, `README.md`)**:
   - 15 Rust Companion host tests (`11` existing + `4` new covering `usbmuxd` port endianness/plist parsing, config persistence/folder browsing, and end-to-end loopback USB proxy + Save-to-PC + Store-ZIP + Reverse Tunnel).
   - 3 Swift tests in `Tests/Build38Tests.swift` covering `USBSettings` & PIN generation, Direction 1 loopback HTTP/PIN/2 MiB streaming upload/Range/overwrite-preservation/search/case-rename/WebDAV/path-jail, and Direction 2 live 4-stream parallel Reverse USB Tunnel transfer (5 MiB) & benchmark against the real loopback `newexplorer-companion` binary.
+  - Concurrency & protocol hardening (`bcdca9e` + UI polish): moved all blocking POSIX socket accept/recv/send/splice loops in `App/USBBridge.swift` and `Tests/Build38Tests.swift` onto dedicated OS threads (`Thread.detachNewThread`) with non-blocking `poll()+accept()` loops, active-FD shutdown on `stop()`, graceful TCP half-close (`SHUT_WR` + brief drain), `Expect: 100-continue` support for large `PUT` uploads, generation-guarded `@MainActor` callbacks, and detached splice handoff in both `Companion/src/usb_bridge.rs` (with RAII `SpliceGuard`) and `SimulatedCompanionReversePool` so HTTP/1.1 keep-alive connections never starve the 6-worker standby reverse pool. Also synced the web UI Select-All checkbox in `Companion/src/web_ui.html`.
   - Synced `1.0.38` / build `38` across `Companion/Cargo.toml`, `Scripts/generate_project.py`, `Scripts/package_ipa.py`, `.github/workflows/simulator.yml` (`Newexplorer-v1.0.38-unsigned` and `newexplorer-companion-v1.0.38-windows-x86_64`), `README.md`, and `HANDOVER.md`.
-- **Host Rust Companion tests (Linux VM)**:
-  - `RUSTFLAGS="-D warnings" cargo test` & `cargo check --release`: **15/15 PASS**, `0` warnings (`0.18 s`, stripped Linux release binary `705 KB`).
-- **CI, simulator & package results**: pending push and GitHub Actions completion.
+- **Host Rust Companion tests (`RUSTFLAGS="-D warnings"`)**:
+  - Linux VM: `cargo test` **15/15 PASS**, `cargo check --release` **PASS** (`0` warnings, `0.16 s`).
+  - Windows (`windows-latest`, earlier `dev/build38` runs `47891842351`, `47893648456`, `47893661561`): `companion-windows` **15/15 PASS** and compiled `newexplorer-companion.exe` (`1.0.38`) cleanly with `-D warnings` (`0` warnings). Re-verification on latest `dev/build38` commit is queued pending GitHub Actions recovery.
+- **Simulator & package validation status**:
+  - Blocked temporarily by an active GitHub-wide **critical outage** (`Disruption with GitHub Actions`, `Actions: major_outage`, observed at `2026-12-07T19:33:27Z` on `githubstatus.com`): runs `47899528336` and `47900410219` are stuck in `queued` with 0 jobs created (`47900011134` ended in `startup_failure`).
+  - **Next check**: once GitHub Actions recovers, run/watch the `dev/build38` workflow to verify all **160** simulator tests (`156` unit incl. 3 `Build38Tests` + `4` UI) + `companion-windows` (`15/15`), then download and independently verify both `Newexplorer-v1.0.38-unsigned` (IPA) and `newexplorer-companion-v1.0.38-windows-x86_64` (`.exe`) before testing on iPhone 17 Pro Max (`iOS 27.2.1`, KravaSigner) + Windows PC. Keep Draft PRs #34, #35, and #36 in draft until owner approval.
 
 ### Build 37 (0.20.37) · Hybrid WebDAV + Portable Fast Companion (Milestone 3 / Option C, `dev/build37`)
 
