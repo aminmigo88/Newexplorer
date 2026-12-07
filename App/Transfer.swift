@@ -99,6 +99,8 @@ enum Transfer {
             return try await toShare(entry, from: origin, server: server, path: path, move: move, hooks: hooks)
         case let .sftp(session, path):
             return try await toSFTP(entry, from: origin, session: session, path: path, move: move, hooks: hooks)
+        case let .webdav(session, path):
+            return try await toWebDAV(entry, from: origin, session: session, path: path, move: move, hooks: hooks)
         case let .photos(folder):
             try await toPhotos(entry, from: origin, folder: folder, move: move, hooks: hooks)
             return true
@@ -107,7 +109,7 @@ enum Transfer {
 
     static func canMove(from origin: Location) -> Bool {
         switch origin {
-        case .folder, .place, .share, .sftp: return true
+        case .folder, .place, .share, .sftp, .webdav: return true
         case .photos, .archive, .selectedFiles: return false
         }
     }
@@ -365,6 +367,72 @@ enum Transfer {
         return true
     }
 
+    private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
+        let wanted = try safeName(try await finalName(entry, from: origin))
+        var sameServerItem: String?
+        if case let .webdav(sourceSession, sourcePath) = origin, sourceSession.sameServer(as: session) {
+            let here = session.child(sourcePath, try safeName(entry.name))
+            if move {
+                if WebDAVSession.samePath(sourcePath, path) { return false }
+                if WebDAVSession.samePath(path, here) || WebDAVSession.isInside(path, here) {
+                    throw ExplorerError("A folder can’t be moved into itself.")
+                }
+            }
+            sameServerItem = here
+        }
+        let existing = try await session.entries(path).map(\.name)
+        func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
+        var name = wanted
+        var replacing = false
+        if taken(wanted) {
+            switch try await ask(hooks, wanted) {
+            case .replace: replacing = true
+            case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
+            case .skip: return false
+            case .stop: throw TransferStopped()
+            }
+        }
+        let finalPath = session.child(path, name)
+        if replacing, let sameServerItem {
+            if WebDAVSession.samePath(sameServerItem, finalPath) { return false }
+            if WebDAVSession.isInside(sameServerItem, finalPath) {
+                throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.")
+            }
+        }
+        if move, let sameServerItem {
+            try hooks.meter.check()
+            if replacing {
+                let backup = session.child(path, ".NX-bak-" + UUID().uuidString)
+                try await session.rename(at: finalPath, to: backup, overwrite: false)
+                do {
+                    try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
+                    try? await session.remove(atPath: backup)
+                } catch {
+                    try? await session.rename(at: backup, to: finalPath, overwrite: true)
+                    throw error
+                }
+            } else {
+                try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
+            }
+            hooks.meter.add(entry.bytes ?? 0, transferred: false)
+            return true
+        }
+        let temporary = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: temporary) }
+        let local: URL
+        if let source = diskSource(entry, origin) {
+            if entry.inCloud { try await download(source, keep: origin) }
+            local = source
+        } else {
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
+        }
+        try await withExtendedLifetimeAsync(origin) {
+            try await uploadWebDAV(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter)
+        }
+        if move { try await removeSource(entry, origin) }
+        return true
+    }
+
     private static func toPhotos(_ entry: Entry, from origin: Location, folder: PhotoFolder?, move: Bool, hooks: TransferHooks) async throws {
         guard !entry.isFolder else { throw ExplorerError("Choose a single image or video to import into Photos.") }
         // Photos imports from the app's own temporary folder; on the same volume that copy is a clone.
@@ -412,6 +480,9 @@ enum Transfer {
         case let .sftp(session, path):
             try await downloadSFTP(entry, session: session, from: path, to: output, meter: meter)
             return output
+        case let .webdav(session, path):
+            try await downloadWebDAV(entry, session: session, from: path, to: output, meter: meter)
+            return output
         case .photos:
             guard !entry.isFolder else { throw ExplorerError("Open the Photos folder and select the items to copy.") }
             let exported = try await PhotosAccess.export(entry, into: folder, meter: meter)
@@ -435,6 +506,8 @@ enum Transfer {
             try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name)))
         case let .sftp(session, path):
             try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
+        case let .webdav(session, path):
+            try await session.remove(atPath: session.child(path, try safeName(entry.name)))
         default:
             guard let source = diskSource(entry, origin) else { return }
             try await Task.detached { try withExtendedLifetime(origin) { try Files.remove(source) } }.value
@@ -524,6 +597,84 @@ enum Transfer {
                 guard seen.insert(logicalName).inserted else { continue }
                 try await uploadSFTP(child, session: session, path: session.child(path, try safeName(logicalName)),
                                      replacing: false, meter: meter, isRoot: false)
+            }
+        } else if info.isRegularFile == true {
+            if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                try await Task.detached {
+                    try? Files.fm.startDownloadingUbiquitousItem(at: url)
+                    try Files.read(url) { _ in }
+                }.value
+            }
+            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter)
+        } else if isRoot {
+            throw ExplorerError("Unsupported file type.")
+        }
+    }
+
+    // MARK: WebDAV & Companion transfers
+
+    static func downloadWebDAV(_ entry: Entry, session: WebDAVSession, from parent: String, to output: URL, meter: TransferMeter) async throws {
+        try meter.check()
+        let remotePath = session.child(parent, try safeName(entry.name))
+        if entry.isFolder {
+            try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
+            for child in try await session.entries(remotePath) {
+                try await downloadWebDAV(child, session: session, from: remotePath,
+                                         to: output.appendingPathComponent(try safeName(child.name)), meter: meter)
+            }
+        } else {
+            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes, meter: meter)
+        }
+    }
+
+    private static func uploadWebDAV(_ url: URL, session: WebDAVSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true) async throws {
+        try meter.check()
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .ubiquitousItemDownloadingStatusKey]
+        let rawName = url.lastPathComponent
+        if let realName = Directory.cloudStubName(rawName) {
+            let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
+            try await Task.detached {
+                try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
+                try Files.read(realURL) { _ in }
+            }.value
+            try await uploadWebDAV(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot)
+            return
+        }
+        let info = try url.resourceValues(forKeys: keys)
+        if info.isSymbolicLink == true {
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            return
+        }
+        if info.isDirectory == true {
+            if replacing && isRoot {
+                let parent = (WebDAVSession.normalizePath(path) as NSString).deletingLastPathComponent
+                let stage = session.child(parent.isEmpty ? "/" : parent, ".NX-dir-" + UUID().uuidString)
+                let backup = session.child(parent.isEmpty ? "/" : parent, ".NX-bak-" + UUID().uuidString)
+                try await uploadWebDAV(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
+                try await session.rename(at: path, to: backup, overwrite: false)
+                do {
+                    try await session.rename(at: stage, to: path, overwrite: false)
+                    try? await session.remove(atPath: backup)
+                } catch {
+                    try? await session.rename(at: backup, to: path, overwrite: true)
+                    try? await session.remove(atPath: stage)
+                    throw error
+                }
+                return
+            }
+            try await session.createDirectory(atPath: path)
+            let children = try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
+            var seen = Set<String>()
+            let realChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) == nil }
+            let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
+            for child in realChildren + stubChildren {
+                let childRaw = child.lastPathComponent
+                if childRaw.hasPrefix(".NX-") { continue }
+                let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
+                guard seen.insert(logicalName).inserted else { continue }
+                try await uploadWebDAV(child, session: session, path: session.child(path, try safeName(logicalName)),
+                                       replacing: false, meter: meter, isRoot: false)
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {

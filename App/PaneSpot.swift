@@ -4,8 +4,8 @@ import Foundation
 struct PaneSpot: Codable, Equatable {
     enum Kind: String, Codable {
         // App files, the pane's own Files folder, On My iPhone or iCloud Drive itself, a folder in their
-        // top level, an added app folder, Newexplorer's folder listed there, Photos, a remembered Windows share or SFTP server.
-        case appFiles, folder, place, placeRoot, placeFolder, placeApp, photos, share, sftp
+        // top level, an added app folder, Newexplorer's folder listed there, Photos, a remembered Windows share, SFTP or WebDAV server.
+        case appFiles, folder, place, placeRoot, placeFolder, placeApp, photos, share, sftp, webdav
     }
     var kind: Kind
     var place: String? = nil

@@ -273,6 +273,18 @@ enum MediaInfo {
         if row.isFolder { return InfoRequest(title: row.name) { try await folderSections(row, in: location) } }
         if case .share = location { return InfoRequest(title: row.name) { entrySections(row, place: location.title) } }
         if case .sftp = location { return InfoRequest(title: row.name) { entrySections(row, place: location.title) } }
+        if case let .webdav(session, path) = location {
+            return InfoRequest(title: row.name) {
+                var sections = entrySections(row, place: location.title)
+                if session.capabilities.supportsSHA256,
+                   let name = try? safeName(row.name),
+                   let digest = try? await session.remoteSHA256(atPath: session.child(path, name)),
+                   !digest.isEmpty {
+                    sections.append(InfoSection(title: "Server checksum", rows: [InfoRow(label: "SHA-256", value: digest)]))
+                }
+                return sections
+            }
+        }
         if row.inCloud { return InfoRequest(title: row.name) { entrySections(row, place: location.title, stored: "In iCloud, not downloaded") } }
         let model = ViewerModel(ViewerRequest(items: [row], start: 0, source: location, outcome: ViewerOutcome()))
         let checksumTarget: ChecksumTarget? = {
@@ -307,6 +319,8 @@ enum MediaInfo {
             measure = try await shareMeasure(server, server.child(path, try safeName(row.name)))
         case let .sftp(session, path):
             measure = try await sftpMeasure(session, session.child(path, try safeName(row.name)))
+        case let .webdav(session, path):
+            measure = try await session.measure(atPath: session.child(path, try safeName(row.name)))
         case .photos(nil):
             guard let folder = PhotoFolder(entry: row) else { throw ExplorerError("This folder is no longer available.") }
             let counts = try await PhotosAccess.counts(folder)

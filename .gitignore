@@ -10,3 +10,4 @@ build/
 output/
 Vendor/
 RustSMB/target/
+Companion/target/
