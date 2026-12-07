@@ -906,7 +906,7 @@ struct ExplorerView: View {
         Task {
             defer { working = false }
             do {
-                let count = try await BatchRenameExecutor.apply(changes, at: location)
+                let count = try await BatchRenameExecutor.execute(changes, at: location)
                 pane?.setSelecting(false)
                 await reloadPanes(showing: [location])
                 transferStatus = "Renamed \(count) \(count == 1 ? "item" : "items")."
