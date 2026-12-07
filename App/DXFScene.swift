@@ -94,6 +94,13 @@ struct DXFBox {
     }
 }
 
+struct DXFLayerInfo: Identifiable, Equatable {
+    let name: String
+    let ink: DXFInk
+    let entityCount: Int
+    var id: String { name }
+}
+
 struct DXFScene {
     var paths: [DXFPath] = []
     var fills: [DXFFill] = []
@@ -105,6 +112,29 @@ struct DXFScene {
 
     var isEmpty: Bool {
         paths.isEmpty && fills.isEmpty && dots.isEmpty && faces.isEmpty && labels.isEmpty && pictures.isEmpty
+    }
+
+    var layerInfos: [DXFLayerInfo] {
+        var counts: [String: Int] = [:]
+        var inks: [String: DXFInk] = [:]
+        func record(_ layer: String, _ ink: DXFInk) {
+            guard !layer.isEmpty else { return }
+            counts[layer, default: 0] += 1
+            if inks[layer] == nil { inks[layer] = ink }
+        }
+        for p in paths { record(p.layer, p.look.ink) }
+        for f in fills { record(f.layer, f.ink) }
+        for d in dots { record(d.layer, d.ink) }
+        for f in faces { record(f.layer, f.ink) }
+        for l in labels { record(l.layer, l.ink) }
+        for p in pictures { record(p.layer, p.ink) }
+        return counts.keys.sorted { a, b in
+            if a == "0" { return true }
+            if b == "0" { return false }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }.map { name in
+            DXFLayerInfo(name: name, ink: inks[name] ?? .foreground, entityCount: counts[name] ?? 0)
+        }
     }
 }
 
@@ -194,12 +224,18 @@ struct DXFDrawing {
         sizeText = model.isEmpty ? nil : Self.size(of: model.box, units: document.units)
     }
 
-    static func size(of box: DXFBox, units: Int) -> String? {
-        guard !box.isEmpty else { return nil }
+    static func unitSymbol(for units: Int) -> String {
         let symbols: [Int: String] = [1: "in", 2: "ft", 3: "mi", 4: "mm", 5: "cm", 6: "m", 7: "km", 8: "µin", 9: "mil",
                                       10: "yd", 11: "Å", 12: "nm", 13: "µm", 14: "dm", 15: "dam", 16: "hm", 17: "Gm",
                                       18: "AU", 19: "ly", 20: "pc"]
-        return number(box.width) + " × " + number(box.height) + " " + (symbols[units] ?? "units")
+        return symbols[units] ?? "units"
+    }
+
+    var unitName: String { Self.unitSymbol(for: units) }
+
+    static func size(of box: DXFBox, units: Int) -> String? {
+        guard !box.isEmpty else { return nil }
+        return number(box.width) + " × " + number(box.height) + " " + unitSymbol(for: units)
     }
     static func number(_ value: Double) -> String {
         var text = String(format: "%.2f", value)

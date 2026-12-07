@@ -2,7 +2,110 @@ import Foundation
 import PLzmaSDK
 import CArchive
 
+struct ArchivePasswordError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
 enum ProtectedArchives {
+    private static let sevenZipSignature: [UInt8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+
+    private static func looksLikeSevenZip(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: sevenZipSignature.count) else { return false }
+        return Array(head) == sevenZipSignature
+    }
+
+    static func sevenZipItems(_ input: URL, password: String) throws -> [ArchiveItem] {
+        let decoder = try PLzmaSDK.Decoder(stream: InStream(path: PLzmaSDK.Path(input.path)), fileType: .sevenZ)
+        if !password.isEmpty { try decoder.setPassword(password) }
+        guard try decoder.open() else {
+            if looksLikeSevenZip(input) {
+                throw ArchivePasswordError(password.isEmpty
+                    ? "Enter the password to browse this 7z archive."
+                    : "Couldn’t open the 7z archive. Check its password.")
+            }
+            throw ExplorerError("Couldn’t open the 7z archive.")
+        }
+        var result: [ArchiveItem] = []
+        let total = try decoder.count()
+        for index in 0..<total {
+            let item = try decoder.item(at: index)
+            let raw = try item.path().description
+            guard let path = ArchiveTools.normalized(raw) else { continue }
+            let mod = item.modificationDate
+            let date: Date? = mod.timeIntervalSince1970 > 0 ? mod : nil
+            let size = Int64(min(item.size, UInt64(Int64.max)))
+            result.append(ArchiveItem(rawPath: raw, path: path, isFolder: item.isDir,
+                                      size: size, date: date, encrypted: item.encrypted))
+        }
+        return result
+    }
+
+    static func sevenZipUnpack(_ input: URL, targets: [(ArchiveItem, URL)], password: String,
+                               meter: TransferMeter? = nil) throws {
+        try meter?.check()
+        let decoder = try PLzmaSDK.Decoder(stream: InStream(path: PLzmaSDK.Path(input.path)), fileType: .sevenZ)
+        if !password.isEmpty { try decoder.setPassword(password) }
+        guard try decoder.open() else {
+            if looksLikeSevenZip(input) {
+                throw ArchivePasswordError(password.isEmpty
+                    ? "Enter the password to open items from this 7z archive."
+                    : "Couldn’t open the 7z archive. Check its password.")
+            }
+            throw ExplorerError("Couldn’t open the 7z archive.")
+        }
+        var remaining: [String: (ArchiveItem, URL)] = [:]
+        for pair in targets where remaining[pair.0.rawPath] == nil {
+            remaining[pair.0.rawPath] = pair
+        }
+        let streams = try ItemOutStreamArray()
+        var planned: [(url: URL, date: Date?, size: Int64)] = []
+        let total = try decoder.count()
+        do {
+            for index in 0..<total {
+                if remaining.isEmpty { break }
+                try meter?.check()
+                let item = try decoder.item(at: index)
+                guard !item.isDir else { continue }
+                let raw = try item.path().description
+                guard let (archiveItem, destination) = remaining.removeValue(forKey: raw) else { continue }
+                if item.encrypted && password.isEmpty {
+                    throw ArchivePasswordError("“\(destination.lastPathComponent)” is password-protected.")
+                }
+                try Files.fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard !Files.fm.fileExists(atPath: destination.path) else {
+                    throw ExplorerError("The archive contains conflicting or duplicate paths.")
+                }
+                try streams.add(item: item, stream: OutStream(path: PLzmaSDK.Path(destination.path)))
+                planned.append((destination, archiveItem.date, Int64(min(item.size, UInt64(Int64.max)))))
+            }
+            if let missing = remaining.values.first {
+                throw ExplorerError("Couldn’t unpack “\(missing.0.path)” from “\(input.lastPathComponent)”.")
+            }
+            if streams.count > 0 {
+                try meter?.check()
+                guard try decoder.extract(itemsToStreams: streams) else {
+                    throw ArchivePasswordError("Couldn’t decrypt or unpack this 7z archive. Check the password.")
+                }
+                for entry in planned {
+                    try meter?.check()
+                    meter?.add(entry.size)
+                    if let date = entry.date {
+                        var copy = entry.url
+                        var values = URLResourceValues()
+                        values.contentModificationDate = date
+                        try? copy.setResourceValues(values)
+                    }
+                }
+            }
+        } catch {
+            for entry in planned { try? Files.fm.removeItem(at: entry.url) }
+            throw error
+        }
+    }
+
     // The decoder writes only to streams we create at validated paths. Archive metadata
     // never creates links, special files or output paths outside the fresh staging folder.
     static func sevenZip(_ input: URL, to output: URL, password: String) throws {

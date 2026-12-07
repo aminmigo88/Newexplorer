@@ -82,10 +82,20 @@ protocol SMBBackend: AnyObject, Sendable {
     func uploadItem(at localURL: URL, toPath path: String,
                     trace: (@Sendable (String) -> Void)?,
                     progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws
+    func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool)
+}
+
+extension SMBBackend {
+    func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool) {
+        (self, false)
+    }
 }
 
 final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
     private let manager: SMB2Manager
+    private let host: String
+    private let user: String
+    private let password: String
     private let modeProvider: @Sendable () -> SMBEngine
     private let stateLock = NSLock()
     private var connectedShare: String?
@@ -103,7 +113,17 @@ final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
               let manager = SMB2Manager(url: url, credential: URLCredential(user: user, password: password, persistence: .forSession))
         else { throw ExplorerError("Enter a computer name or IP address, share name and username.") }
         self.manager = manager
+        self.host = host
+        self.user = user
+        self.password = password
         self.modeProvider = modeProvider
+    }
+
+    func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool) {
+        guard let share = currentShare() else { return (self, false) }
+        let dedicated = try AMSMB2Backend(host: host, user: user, password: password, modeProvider: modeProvider)
+        try await dedicated.connect(share: share)
+        return (dedicated, true)
     }
 
     private func currentShare() -> String? {

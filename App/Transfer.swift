@@ -97,6 +97,8 @@ enum Transfer {
             return try await toDisk(entry, from: origin, folder: root.url, keep: root, move: move, hooks: hooks)
         case let .share(server, path):
             return try await toShare(entry, from: origin, server: server, path: path, move: move, hooks: hooks)
+        case let .sftp(session, path):
+            return try await toSFTP(entry, from: origin, session: session, path: path, move: move, hooks: hooks)
         case let .photos(folder):
             try await toPhotos(entry, from: origin, folder: folder, move: move, hooks: hooks)
             return true
@@ -105,7 +107,7 @@ enum Transfer {
 
     static func canMove(from origin: Location) -> Bool {
         switch origin {
-        case .folder, .place, .share: return true
+        case .folder, .place, .share, .sftp: return true
         case .photos, .archive, .selectedFiles: return false
         }
     }
@@ -208,7 +210,18 @@ enum Transfer {
     }
 
     private static func toShare(_ entry: Entry, from origin: Location, server: Share, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
-        let wanted = try windowsName(try await finalName(entry, from: origin))
+        let rawName = try await finalName(entry, from: origin)
+        let shouldConvertHEIC: Bool
+        let targetRawName: String
+        if case .photos = origin, !entry.isFolder, MediaExportSettings.shouldConvertHEICToJPEG(),
+           let converted = PhotosAccess.jpegConvertedName(rawName) {
+            shouldConvertHEIC = true
+            targetRawName = converted
+        } else {
+            shouldConvertHEIC = false
+            targetRawName = rawName
+        }
+        let wanted = try windowsName(targetRawName)
         // The item's path when it is on this same computer and shared folder, even through the other pane's connection.
         var item: String?
         if case let .share(source, sourcePath) = origin, await Share.samePlace(source, server) {
@@ -258,16 +271,95 @@ enum Transfer {
         if let source = diskSource(entry, origin) {
             if entry.inCloud { try await download(source, keep: origin) }
             local = source
+        } else if shouldConvertHEIC {
+            let exported = try await produce(entry, from: origin, into: temporary, as: rawName, meter: hooks.meter.cancellationOnly())
+            let jpegURL = temporary.appendingPathComponent(name)
+            try await Task.detached(priority: .userInitiated) {
+                try PhotosAccess.convertHEICToJPEG(exported, to: jpegURL)
+            }.value
+            try? Files.fm.removeItem(at: exported)
+            local = jpegURL
         } else {
             local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
         }
+        // Open a dedicated SMB transfer connection when available so browsing the share stays responsive during bulk uploads.
+        let (txBackend, ownedSession) = (try? await server.backend.openTransferSession()) ?? (server.backend, false)
+        defer { if ownedSession { Task { try? await txBackend.disconnect() } } }
         try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: true, replacing: replacing) { stage in
             try await withExtendedLifetimeAsync(origin) {
-                try await upload(local, server: server, path: server.child(path, stage), meter: hooks.meter)
+                try await upload(local, server: server, path: server.child(path, stage), meter: hooks.meter, backend: txBackend)
             }
             try hooks.meter.check()
         } publish: { stage in
             try await remote.rename(stage, to: name)
+        }
+        if move { try await removeSource(entry, origin) }
+        return true
+    }
+
+    private static func toSFTP(_ entry: Entry, from origin: Location, session: SFTPSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
+        let wanted = try safeName(try await finalName(entry, from: origin))
+        var sameServerItem: String?
+        if case let .sftp(sourceSession, sourcePath) = origin,
+           (sourceSession === session || (sourceSession.host.caseInsensitiveCompare(session.host) == .orderedSame
+                                          && sourceSession.port == session.port && sourceSession.user == session.user)) {
+            let here = session.child(sourcePath, try safeName(entry.name))
+            if move {
+                if SFTPSession.samePath(sourcePath, path) { return false }
+                if SFTPSession.samePath(path, here) || SFTPSession.isInside(path, here) {
+                    throw ExplorerError("A folder can’t be moved into itself.")
+                }
+            }
+            sameServerItem = here
+        }
+        let existing = try await session.entries(path).map(\.name)
+        func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
+        var name = wanted
+        var replacing = false
+        if taken(wanted) {
+            switch try await ask(hooks, wanted) {
+            case .replace: replacing = true
+            case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
+            case .skip: return false
+            case .stop: throw TransferStopped()
+            }
+        }
+        let finalPath = session.child(path, name)
+        if replacing, let sameServerItem {
+            if SFTPSession.samePath(sameServerItem, finalPath) { return false }
+            if SFTPSession.isInside(sameServerItem, finalPath) {
+                throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.")
+            }
+        }
+        if move, let sameServerItem {
+            try hooks.meter.check()
+            if replacing {
+                let backup = session.child(path, ".NX-bak-" + UUID().uuidString)
+                try await session.rename(at: finalPath, to: backup)
+                do {
+                    try await session.rename(at: sameServerItem, to: finalPath)
+                    try? await session.removeRecursive(atPath: backup, isFolder: entry.isFolder)
+                } catch {
+                    try? await session.rename(at: backup, to: finalPath)
+                    throw error
+                }
+            } else {
+                try await session.rename(at: sameServerItem, to: finalPath)
+            }
+            hooks.meter.add(entry.bytes ?? 0, transferred: false)
+            return true
+        }
+        let temporary = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: temporary) }
+        let local: URL
+        if let source = diskSource(entry, origin) {
+            if entry.inCloud { try await download(source, keep: origin) }
+            local = source
+        } else {
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
+        }
+        try await withExtendedLifetimeAsync(origin) {
+            try await uploadSFTP(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter)
         }
         if move { try await removeSource(entry, origin) }
         return true
@@ -306,14 +398,19 @@ enum Transfer {
             let inCloud = entry.inCloud
             try await Task.detached {
                 try withExtendedLifetime(origin) {
-                    // A coordinated read waits for iCloud to download the item.
+                    // A coordinated read waits for iCloud to download the file.
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: url) }
                     try Files.read(url) { try Files.copyTree($0, to: output, clone: Files.sameVolume($0, folder), meter: meter) }
                 }
             }.value
             return output
         case let .share(server, path):
-            try await download(entry, server: server, from: path, to: output, meter: meter)
+            let (txBackend, owned) = (try? await server.backend.openTransferSession()) ?? (server.backend, false)
+            defer { if owned { Task { try? await txBackend.disconnect() } } }
+            try await download(entry, server: server, from: path, to: output, meter: meter, backend: txBackend)
+            return output
+        case let .sftp(session, path):
+            try await downloadSFTP(entry, session: session, from: path, to: output, meter: meter)
             return output
         case .photos:
             guard !entry.isFolder else { throw ExplorerError("Open the Photos folder and select the items to copy.") }
@@ -336,6 +433,8 @@ enum Transfer {
         switch origin {
         case let .share(server, path):
             try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name)))
+        case let .sftp(session, path):
+            try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
         default:
             guard let source = diskSource(entry, origin) else { return }
             try await Task.detached { try withExtendedLifetime(origin) { try Files.remove(source) } }.value
@@ -361,6 +460,84 @@ enum Transfer {
         withExtendedLifetime(value) {}
     }
 
+    // MARK: SFTP transfers
+
+    static func downloadSFTP(_ entry: Entry, session: SFTPSession, from parent: String, to output: URL, meter: TransferMeter) async throws {
+        try meter.check()
+        let remotePath = session.child(parent, try safeName(entry.name))
+        if entry.isFolder {
+            try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
+            for child in try await session.entries(remotePath) {
+                try await downloadSFTP(child, session: session, from: remotePath,
+                                       to: output.appendingPathComponent(try safeName(child.name)), meter: meter)
+            }
+        } else {
+            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            try await session.downloadFile(atPath: remotePath, to: output, meter: meter)
+        }
+    }
+
+    private static func uploadSFTP(_ url: URL, session: SFTPSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true) async throws {
+        try meter.check()
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .ubiquitousItemDownloadingStatusKey]
+        let rawName = url.lastPathComponent
+        if let realName = Directory.cloudStubName(rawName) {
+            let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
+            try await Task.detached {
+                try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
+                try Files.read(realURL) { _ in }
+            }.value
+            try await uploadSFTP(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot)
+            return
+        }
+        let info = try url.resourceValues(forKeys: keys)
+        if info.isSymbolicLink == true {
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            return
+        }
+        if info.isDirectory == true {
+            if replacing && isRoot {
+                let parent = (SFTPSession.normalizePath(path) as NSString).deletingLastPathComponent
+                let stage = session.child(parent, ".NX-dir-" + UUID().uuidString)
+                let backup = session.child(parent, ".NX-bak-" + UUID().uuidString)
+                try await uploadSFTP(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
+                try await session.rename(at: path, to: backup)
+                do {
+                    try await session.rename(at: stage, to: path)
+                    try? await session.removeRecursive(atPath: backup, isFolder: true)
+                } catch {
+                    try? await session.rename(at: backup, to: path)
+                    try? await session.removeRecursive(atPath: stage, isFolder: true)
+                    throw error
+                }
+                return
+            }
+            try await session.createDirectory(atPath: path)
+            let children = try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
+            var seen = Set<String>()
+            let realChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) == nil }
+            let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
+            for child in realChildren + stubChildren {
+                let childRaw = child.lastPathComponent
+                if childRaw.hasPrefix(".NX-") { continue }
+                let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
+                guard seen.insert(logicalName).inserted else { continue }
+                try await uploadSFTP(child, session: session, path: session.child(path, try safeName(logicalName)),
+                                     replacing: false, meter: meter, isRoot: false)
+            }
+        } else if info.isRegularFile == true {
+            if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                try await Task.detached {
+                    try? Files.fm.startDownloadingUbiquitousItem(at: url)
+                    try Files.read(url) { _ in }
+                }.value
+            }
+            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter)
+        } else if isRoot {
+            throw ExplorerError("Unsupported file type.")
+        }
+    }
+
     // MARK: Windows shares
 
     static func windowsName(_ name: String) throws -> String {
@@ -372,19 +549,24 @@ enum Transfer {
         }
         return name
     }
-    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil) async throws {
+    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil, backend: (any SMBBackend)? = nil) async throws {
         try meter.check()
+        let activeBackend = backend ?? server.backend
         let path = server.child(parent, try safeName(entry.name))
         if entry.isFolder {
             try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
-            for child in try await server.entries(path) {
-                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter, maximumReadSize: maximumReadSize, trace: trace)
+            let remoteEntries = try await activeBackend.contentsOfDirectory(atPath: path).compactMap { row -> Entry? in
+                guard (try? safeName(row.name)) != nil else { return nil }
+                return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified)
+            }
+            for child in remoteEntries {
+                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter, maximumReadSize: maximumReadSize, trace: trace, backend: activeBackend)
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
             let counter = ByteCounter()
             do {
-                try await server.backend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
+                try await activeBackend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -513,8 +695,9 @@ enum Transfer {
         }
     }
 
-    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil, isRoot: Bool = true) async throws {
+    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil, isRoot: Bool = true, backend: (any SMBBackend)? = nil) async throws {
         try meter.check()
+        let activeBackend = backend ?? server.backend
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
         let rawName = url.lastPathComponent
         if let realName = Directory.cloudStubName(rawName) {
@@ -523,7 +706,7 @@ enum Transfer {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
-            try await upload(realURL, server: server, path: path, meter: meter, trace: trace, isRoot: isRoot)
+            try await upload(realURL, server: server, path: path, meter: meter, trace: trace, isRoot: isRoot, backend: activeBackend)
             return
         }
         let info = try url.resourceValues(forKeys: keys)
@@ -532,7 +715,7 @@ enum Transfer {
             return
         }
         if info.isDirectory == true {
-            try await server.backend.createDirectory(atPath: path)
+            try await activeBackend.createDirectory(atPath: path)
             let children = try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
             var seen = Set<String>()
             let realChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) == nil }
@@ -542,7 +725,7 @@ enum Transfer {
                 if childRaw.hasPrefix(".NX-") { continue }
                 let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
                 guard seen.insert(logicalName.lowercased()).inserted else { continue }
-                try await upload(child, server: server, path: server.child(path, try windowsName(logicalName)), meter: meter, isRoot: false)
+                try await upload(child, server: server, path: server.child(path, try windowsName(logicalName)), meter: meter, isRoot: false, backend: activeBackend)
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {
@@ -554,7 +737,7 @@ enum Transfer {
             let refreshedSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? info.fileSize
             let counter = ByteCounter()
             do {
-                try await server.backend.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
+                try await activeBackend.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -563,7 +746,7 @@ enum Transfer {
                 throw error
             }
             try meter.check()
-            guard let count = try await server.backend.fileSize(atPath: path), count == Int64(refreshedSize ?? -1) else {
+            guard let count = try await activeBackend.fileSize(atPath: path), count == Int64(refreshedSize ?? -1) else {
                 throw ExplorerError("The uploaded file size could not be verified.")
             }
         } else if isRoot {

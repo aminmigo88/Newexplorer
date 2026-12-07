@@ -272,6 +272,7 @@ enum MediaInfo {
     @MainActor static func request(for row: Entry, in location: Location) -> InfoRequest {
         if row.isFolder { return InfoRequest(title: row.name) { try await folderSections(row, in: location) } }
         if case .share = location { return InfoRequest(title: row.name) { entrySections(row, place: location.title) } }
+        if case .sftp = location { return InfoRequest(title: row.name) { entrySections(row, place: location.title) } }
         if row.inCloud { return InfoRequest(title: row.name) { entrySections(row, place: location.title, stored: "In iCloud, not downloaded") } }
         let model = ViewerModel(ViewerRequest(items: [row], start: 0, source: location, outcome: ViewerOutcome()))
         let checksumTarget: ChecksumTarget? = {
@@ -304,6 +305,8 @@ enum MediaInfo {
             measure = archiveMeasure(items, under: row.id)
         case let .share(server, path):
             measure = try await shareMeasure(server, server.child(path, try safeName(row.name)))
+        case let .sftp(session, path):
+            measure = try await sftpMeasure(session, session.child(path, try safeName(row.name)))
         case .photos(nil):
             guard let folder = PhotoFolder(entry: row) else { throw ExplorerError("This folder is no longer available.") }
             let counts = try await PhotosAccess.counts(folder)
@@ -358,6 +361,32 @@ enum MediaInfo {
                 if child.isFolder {
                     result.folders += 1
                     pending.append(server.child(next, child.name))
+                } else {
+                    result.files += 1
+                    result.bytes += child.bytes ?? 0
+                }
+            }
+        }
+        return result
+    }
+    static func sftpMeasure(_ session: SFTPSession, _ path: String) async throws -> Files.Measure {
+        var result = Files.Measure()
+        var pending = [path]
+        var visited = 0
+        while let next = pending.popLast() {
+            try Task.checkCancellation()
+            visited += 1
+            let children: [Entry]
+            do {
+                children = try await session.entries(next)
+            } catch {
+                if visited == 1 { throw error }
+                continue
+            }
+            for child in children {
+                if child.isFolder {
+                    result.folders += 1
+                    pending.append(session.child(next, child.name))
                 } else {
                     result.files += 1
                     result.bytes += child.bytes ?? 0

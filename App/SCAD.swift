@@ -323,6 +323,107 @@ enum SCADDocument {
     }
 }
 
+// MARK: - OpenSCAD Customizer Presets (<model>.json)
+
+enum SCADPresetStore {
+    static func presetsURL(for scadURL: URL) -> URL {
+        scadURL.deletingPathExtension().appendingPathExtension("json")
+    }
+
+    static func load(from url: URL) throws -> [String: [String: SCADValue]] {
+        guard Files.fm.fileExists(atPath: url.path) else { return [:] }
+        let data = try Files.read(url) { try Data(contentsOf: $0) }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        let sets = (root["parameterSets"] as? [String: Any]) ?? [:]
+        var out: [String: [String: SCADValue]] = [:]
+        for (setName, rawValues) in sets {
+            guard let dict = rawValues as? [String: Any] else { continue }
+            var mapped: [String: SCADValue] = [:]
+            for (k, v) in dict {
+                if let val = decodeValue(v) { mapped[k] = val }
+            }
+            out[setName] = mapped
+        }
+        return out
+    }
+
+    static func save(_ presets: [String: [String: SCADValue]], to url: URL) throws {
+        var sets: [String: [String: Any]] = [:]
+        for (name, params) in presets {
+            var dict: [String: Any] = [:]
+            for (k, v) in params {
+                if let encoded = encodeValue(v) { dict[k] = encoded }
+            }
+            sets[name] = dict
+        }
+        let root: [String: Any] = [
+            "fileFormatVersion": "1",
+            "parameterSets": sets
+        ]
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        let folder = url.deletingLastPathComponent()
+        try Files.write(folder) { dir in
+            let target = dir.appendingPathComponent(url.lastPathComponent)
+            let staged = dir.appendingPathComponent(".NX-preset-" + UUID().uuidString)
+            try data.write(to: staged, options: .withoutOverwriting)
+            defer { try? Files.fm.removeItem(at: staged) }
+            try Files.place(staged, at: target, replacing: true)
+        }
+    }
+
+    static func coerce(_ value: SCADValue, for parameter: SCADParameter) -> SCADValue {
+        switch (parameter.defaultValue, value) {
+        case (.number, .string(let s)):
+            if let num = Double(s.trimmingCharacters(in: .whitespaces)), num.isFinite {
+                return .number(num)
+            }
+            return value
+        case (.bool, .string(let s)):
+            let lower = s.trimmingCharacters(in: .whitespaces).lowercased()
+            if lower == "true" { return .bool(true) }
+            if lower == "false" { return .bool(false) }
+            return value
+        case (.list, .string(let s)):
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+                let parts = trimmed.dropFirst().dropLast().split(separator: ",").compactMap {
+                    Double($0.trimmingCharacters(in: .whitespaces))
+                }
+                if !parts.isEmpty { return .list(parts.map(SCADValue.number)) }
+            }
+            return value
+        default:
+            return value
+        }
+    }
+
+    private static func decodeValue(_ raw: Any) -> SCADValue? {
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            let d = num.doubleValue
+            return d.isFinite ? .number(d) : nil
+        }
+        if let s = raw as? String { return .string(s) }
+        if let arr = raw as? [Any] {
+            let items = arr.compactMap(decodeValue)
+            return .list(items)
+        }
+        return nil
+    }
+
+    private static func encodeValue(_ value: SCADValue) -> Any? {
+        switch value {
+        case let .bool(b): return b
+        case let .number(n): return n.isFinite ? n : nil
+        case let .string(s): return s
+        case let .list(items): return items.compactMap(encodeValue)
+        case .undef, .range: return nil
+        }
+    }
+}
+
 // MARK: - Customizer Parameter Discovery
 
 private enum SCADCustomizerParser {

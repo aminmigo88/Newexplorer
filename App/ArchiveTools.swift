@@ -72,12 +72,14 @@ final class ArchiveRef {
     let url: URL
     // Where the archive file lives; holds the folder access while the archive is browsed.
     let parent: Location
+    let password: String
     private let temporaryWorkspace: URL?
     private let lock = NSLock()
     private var cached: [ArchiveItem]?
-    init(url: URL, parent: Location, temporaryWorkspace: URL? = nil) {
+    init(url: URL, parent: Location, password: String = "", temporaryWorkspace: URL? = nil) {
         self.url = url
         self.parent = parent
+        self.password = password
         self.temporaryWorkspace = temporaryWorkspace
         if let temporaryWorkspace { Files.protectWorkspace(temporaryWorkspace) }
     }
@@ -93,7 +95,7 @@ final class ArchiveRef {
         if let cached { lock.unlock(); return cached }
         lock.unlock()
         let loaded = try withExtendedLifetime(parent) {
-            try Files.read(url) { try ArchiveTools.items(in: $0) }
+            try Files.read(url) { try ArchiveTools.items(in: $0, password: password) }
         }
         lock.lock()
         cached = loaded
@@ -112,15 +114,18 @@ struct ArchiveItem {
 }
 
 extension ArchiveTools {
-    static let browsableTypes: Set<String> = ["zip", "rar", "tar", "tgz", "iso"]
+    static let browsableTypes: Set<String> = ["zip", "rar", "tar", "tgz", "iso", "7z"]
     static func isBrowsable(_ name: String) -> Bool {
         let lower = name.lowercased()
         return browsableTypes.contains((lower as NSString).pathExtension) || lower.hasSuffix(".tar.gz")
     }
 
     // Entries with unsafe paths, links or special files are left out of the listing.
-    static func items(in archive: URL) throws -> [ArchiveItem] {
-        try withOpenArchive(at: archive) { handle in
+    static func items(in archive: URL, password: String = "") throws -> [ArchiveItem] {
+        if archive.pathExtension.lowercased() == "7z" {
+            return try ProtectedArchives.sevenZipItems(archive, password: password)
+        }
+        return try withOpenArchive(at: archive) { handle in
             var result: [ArchiveItem] = []
             while let entry = try nextHeader(handle, name: archive.lastPathComponent) {
                 let kind = archive_entry_filetype(entry) & mode_t(0o170000)
@@ -190,8 +195,12 @@ extension ArchiveTools {
             }
             files = [(item, target)]
         }
-        guard files.allSatisfy({ !$0.0.encrypted }) else {
-            let ext = ref.url.pathExtension.lowercased()
+        let ext = ref.url.pathExtension.lowercased()
+        if ext == "7z" {
+            if ref.password.isEmpty && files.contains(where: { $0.0.encrypted }) {
+                throw ArchivePasswordError("“\(entry.name)” is password-protected. Reopen the 7z archive with its password or use Extract with password.")
+            }
+        } else if !files.allSatisfy({ !$0.0.encrypted }) {
             throw ExplorerError(ext == "zip"
                 ? "“\(entry.name)” is password-protected. Use Extract with password from the ZIP file’s menu."
                 : "“\(entry.name)” is password-protected. Encrypted \(ext.uppercased()) archives aren’t supported.")
@@ -212,6 +221,10 @@ extension ArchiveTools {
                 try Files.fm.createDirectory(at: folder, withIntermediateDirectories: true)
                 for directory in folders { try Files.fm.createDirectory(at: directory, withIntermediateDirectories: true) }
                 guard !files.isEmpty else { return }
+                if ext == "7z" {
+                    try ProtectedArchives.sevenZipUnpack(archiveURL, targets: files, password: ref.password, meter: meter)
+                    return
+                }
                 var remaining: [String: (ArchiveItem, URL)] = [:]
                 for pair in files where remaining[pair.0.rawPath] == nil {
                     remaining[pair.0.rawPath] = pair

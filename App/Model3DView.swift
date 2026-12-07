@@ -60,10 +60,55 @@ enum Model3DFile {
     }
 }
 
+enum Model3DCameraPreset: String, CaseIterable {
+    case iso = "Isometric (Fit)"
+    case top = "Top"
+    case front = "Front"
+    case right = "Right"
+    case left = "Left"
+    case back = "Back"
+    case bottom = "Bottom"
+}
+
+enum SectionCutAxis: Int, CaseIterable {
+    case off = 0
+    case x = 1
+    case y = 2
+    case z = 3
+
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .x: return "X Axis"
+        case .y: return "Y Axis"
+        case .z: return "Z Axis"
+        }
+    }
+
+    var shortAxis: String {
+        switch self {
+        case .off: return ""
+        case .x: return "X"
+        case .y: return "Y"
+        case .z: return "Z"
+        }
+    }
+}
+
 // Shows a 3D model: one finger turns it, two fingers move it, pinch zooms, and double-tap fits it back.
 // One-finger drags turn the model, so swiping between files is off here; the ‹ › buttons move instead.
 final class Model3DViewController: UIViewController {
     private static let modelColor = UIColor(red: 0.72, green: 0.76, blue: 0.82, alpha: 1)
+    private static let sectionCutShader = """
+        uniform float nxClipAxis;
+        uniform float nxClipPos;
+        #pragma body
+        if (nxClipAxis > 0.5) {
+            float3 wp = (scn_frame.inverseViewTransform * float4(_surface.position, 1.0)).xyz;
+            float coord = nxClipAxis < 1.5 ? wp.x : (nxClipAxis < 2.5 ? wp.y : wp.z);
+            if (coord > nxClipPos) { discard_fragment(); }
+        }
+        """
 
     // Let go once the model is built, so the file's data doesn't stay in memory twice.
     private(set) var inspection: CADInspector?
@@ -72,6 +117,14 @@ final class Model3DViewController: UIViewController {
     private let sceneView = SCNView()
     private let camera = SCNNode()
     private var home = SCNMatrix4Identity
+    private var cameraDistance: Float = 3
+    private var worldHalfExtent = SCNVector3(1, 1, 1)
+    private var modelRoot: SCNNode?
+    private var sectionAxis: SectionCutAxis = .off
+    private var sectionFraction: Float = 0.5
+    private let sectionBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let sectionLabel = UILabel()
+    private let sectionSlider = UISlider()
     private let previousButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     // One material per color; those in the foreground color follow light and dark mode.
@@ -103,20 +156,20 @@ final class Model3DViewController: UIViewController {
 
         let scene = SCNScene()
         let model = SCNNode()
+        self.modelRoot = model
         var zUp = true
         var low = SCNVector3(0, 0, 0)
         var high = SCNVector3(0, 0, 0)
         switch content {
         case let .mesh(mesh)?:
-            if !mesh.parts.isEmpty {
-                inspection = CADInspector(parts: mesh.parts, root: model, scene: sceneView, host: self)
-            }
+            inspection = CADInspector(parts: mesh.parts, root: model, scene: sceneView, host: self)
             build(mesh, into: model)
             zUp = mesh.zUp
             let extent = mesh.extent
             low = SCNVector3(Float(extent.low.x), Float(extent.low.y), Float(extent.low.z))
             high = SCNVector3(Float(extent.high.x), Float(extent.high.y), Float(extent.high.z))
         case let .scene(loaded)?:
+            inspection = CADInspector(parts: [], root: model, scene: sceneView, host: self)
             let children = loaded.rootNode.childNodes
             for child in children { model.addChildNode(child) }
             // OBJ files usually have Y up already.
@@ -143,13 +196,19 @@ final class Model3DViewController: UIViewController {
         scene.rootNode.addChildNode(ambient)
 
         // The camera looks at the whole model from the front, a little from the right and above.
-        let dx = high.x - low.x, dy = high.y - low.y, dz = high.z - low.z
+        let dx = max(high.x - low.x, 0.001)
+        let dy = max(high.y - low.y, 0.001)
+        let dz = max(high.z - low.z, 0.001)
+        worldHalfExtent = zUp
+            ? SCNVector3(dx / 2, dz / 2, dy / 2)
+            : SCNVector3(dx / 2, dy / 2, dz / 2)
         let radius = max((dx * dx + dy * dy + dz * dz).squareRoot() / 2, 0.001)
         let lens = SCNCamera()
         lens.fieldOfView = 45
         lens.automaticallyAdjustsZRange = true
         camera.camera = lens
         let distance = radius / sin(22.5 * Float.pi / 180) * 1.15
+        cameraDistance = distance
         let length = Float(0.36 + 0.2025 + 1.0).squareRoot()
         camera.position = SCNVector3(0.6 / length * distance, 0.45 / length * distance, 1.0 / length * distance)
         camera.look(at: SCNVector3(0, 0, 0))
@@ -165,7 +224,12 @@ final class Model3DViewController: UIViewController {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(fitBack))
         doubleTap.numberOfTapsRequired = 2
         sceneView.addGestureRecognizer(doubleTap)
+
+        inspection?.onSelectCamera = { [weak self] preset in self?.applyCameraPreset(preset) }
+        inspection?.onSelectSectionCut = { [weak self] axis in self?.setSectionCut(axis) }
         inspection?.install(after: doubleTap)
+
+        setupSectionBar()
 
         setUpButton(previousButton, symbol: "chevron.left", action: #selector(showPrevious))
         setUpButton(nextButton, symbol: "chevron.right", action: #selector(showNext))
@@ -184,6 +248,50 @@ final class Model3DViewController: UIViewController {
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in
             self.applyModeColors()
         }
+    }
+
+    private func setupSectionBar() {
+        sectionBar.translatesAutoresizingMaskIntoConstraints = false
+        sectionBar.layer.cornerRadius = 12
+        sectionBar.clipsToBounds = true
+        sectionBar.isHidden = true
+
+        sectionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        sectionLabel.textColor = .label
+        sectionLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        sectionSlider.minimumValue = 0
+        sectionSlider.maximumValue = 1
+        sectionSlider.value = 0.5
+        sectionSlider.addTarget(self, action: #selector(sectionSliderChanged), for: .valueChanged)
+
+        var offCfg = UIButton.Configuration.gray()
+        offCfg.buttonSize = .mini
+        offCfg.cornerStyle = .capsule
+        offCfg.title = "Off"
+        let offButton = UIButton(configuration: offCfg, primaryAction: UIAction { [weak self] _ in
+            self?.setSectionCut(.off)
+        })
+        offButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let row = UIStackView(arrangedSubviews: [sectionLabel, sectionSlider, offButton])
+        row.axis = .horizontal
+        row.spacing = 10
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        sectionBar.contentView.addSubview(row)
+        view.addSubview(sectionBar)
+
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: sectionBar.contentView.topAnchor, constant: 8),
+            row.bottomAnchor.constraint(equalTo: sectionBar.contentView.bottomAnchor, constant: -8),
+            row.leadingAnchor.constraint(equalTo: sectionBar.contentView.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: sectionBar.contentView.trailingAnchor, constant: -12),
+
+            sectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            sectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            sectionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14)
+        ])
     }
 
     private func setUpButton(_ button: UIButton, symbol: String, action: Selector) {
@@ -223,15 +331,93 @@ final class Model3DViewController: UIViewController {
     @objc private func showPrevious() { page?.step?(-1) }
     @objc private func showNext() { page?.step?(1) }
 
-    @objc private func fitBack() {
+    func applyCameraPreset(_ preset: Model3DCameraPreset) {
         sceneView.defaultCameraController.stopInertia()
         let viewpoint = sceneView.pointOfView ?? camera
+        let d = cameraDistance
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.3
-        viewpoint.transform = home
+        SCNTransaction.animationDuration = 0.28
         viewpoint.camera?.fieldOfView = 45
+        switch preset {
+        case .iso:
+            viewpoint.transform = home
+        case .top:
+            viewpoint.position = SCNVector3(0, d, d * 0.001)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        case .bottom:
+            viewpoint.position = SCNVector3(0, -d, d * 0.001)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        case .front:
+            viewpoint.position = SCNVector3(0, 0, d)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        case .back:
+            viewpoint.position = SCNVector3(0, 0, -d)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        case .right:
+            viewpoint.position = SCNVector3(d, 0, 0)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        case .left:
+            viewpoint.position = SCNVector3(-d, 0, 0)
+            viewpoint.look(at: SCNVector3(0, 0, 0))
+        }
         SCNTransaction.commit()
         sceneView.defaultCameraController.target = SCNVector3(0, 0, 0)
+    }
+
+    func setSectionCut(_ axis: SectionCutAxis, fraction: Float? = nil) {
+        let changingAxis = axis != sectionAxis
+        sectionAxis = axis
+        if let fraction {
+            sectionFraction = min(max(fraction, 0), 1)
+            sectionSlider.value = sectionFraction
+        } else if changingAxis && axis != .off {
+            sectionFraction = 0.5
+            sectionSlider.value = 0.5
+        }
+        inspection?.activeSectionAxis = axis
+        inspection?.refresh()
+        sectionBar.isHidden = (axis == .off)
+        applySectionUniforms()
+    }
+
+    @objc private func sectionSliderChanged() {
+        sectionFraction = sectionSlider.value
+        applySectionUniforms()
+    }
+
+    private func applySectionUniforms() {
+        guard let root = modelRoot else { return }
+        let half: Float
+        switch sectionAxis {
+        case .off: half = 1
+        case .x: half = max(worldHalfExtent.x, 0.001)
+        case .y: half = max(worldHalfExtent.y, 0.001)
+        case .z: half = max(worldHalfExtent.z, 0.001)
+        }
+        let span = half * 1.04
+        let clipPos = -span + sectionFraction * (2 * span)
+        if sectionAxis != .off {
+            sectionLabel.text = String(format: "Cut %@ %.1f mm", sectionAxis.shortAxis, clipPos)
+        }
+        var visited = Set<ObjectIdentifier>()
+        root.enumerateHierarchy { node, _ in
+            guard let mats = node.geometry?.materials else { return }
+            for mat in mats where visited.insert(ObjectIdentifier(mat)).inserted {
+                if sectionAxis == .off {
+                    mat.shaderModifiers = nil
+                } else {
+                    if mat.shaderModifiers?[.fragment] == nil {
+                        mat.shaderModifiers = [.fragment: Self.sectionCutShader]
+                    }
+                    mat.setValue(NSNumber(value: Float(sectionAxis.rawValue)), forKey: "nxClipAxis")
+                    mat.setValue(NSNumber(value: clipPos), forKey: "nxClipPos")
+                }
+            }
+        }
+    }
+
+    @objc private func fitBack() {
+        applyCameraPreset(.iso)
     }
 
     private func applyModeColors() {

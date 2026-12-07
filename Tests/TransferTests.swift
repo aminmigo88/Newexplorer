@@ -290,7 +290,7 @@ extension TransferTests {
         XCTAssertTrue(ArchiveTools.isBrowsable("Pack.ZIP"))
         XCTAssertTrue(ArchiveTools.isBrowsable("backup.tar.gz"))
         XCTAssertTrue(ArchiveTools.isBrowsable("song.rar"))
-        XCTAssertFalse(ArchiveTools.isBrowsable("archive.7z"))
+        XCTAssertTrue(ArchiveTools.isBrowsable("archive.7z"))
         XCTAssertFalse(ArchiveTools.isBrowsable("notes.gz"))
         let items = [ArchiveItem(rawPath: "x/y/z.txt", path: "x/y/z.txt", isFolder: false, size: 3, date: nil, encrypted: false),
                      ArchiveItem(rawPath: "top.txt", path: "top.txt", isFolder: false, size: 1, date: nil, encrypted: true)]

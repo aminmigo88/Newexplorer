@@ -45,7 +45,7 @@ final class ViewerModel: ObservableObject {
     private var isPhotos: Bool { if case .photos = source { return true }; return false }
     private var isRemoteOrStaged: Bool {
         switch source {
-        case .share, .archive, .photos: return true
+        case .share, .sftp, .archive, .photos: return true
         default: return false
         }
     }
@@ -53,7 +53,7 @@ final class ViewerModel: ObservableObject {
     // The folder a file sits in on disk. Photos and archive items have none.
     func sourceFolder(for entry: Entry) -> URL? {
         switch source {
-        case .photos, .archive: return nil
+        case .photos, .archive, .share, .sftp: return nil
         default: return source.fileURL(for: entry)?.deletingLastPathComponent()
         }
     }
@@ -142,9 +142,16 @@ final class ViewerModel: ObservableObject {
                 return .markdown(rendered.0, rendered.1)
             }
         }
+        if GCodeDocument.handles(url.lastPathComponent),
+           let parsed = try? await Task.detached(priority: .userInitiated, operation: { () -> (PlainTextDocument, GCodeModel) in
+               let doc = try PlainTextFile.load(url)
+               return (doc, GCodeDocument.parse(doc.text))
+           }).value {
+            return .gcode(parsed.0, parsed.1)
+        }
         if PlainTextFile.handles(url.lastPathComponent),
            let doc = try? await Task.detached(priority: .userInitiated, operation: { try PlainTextFile.load(url) }).value {
-            return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent))
+            return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent), url.lastPathComponent)
         }
         return .file(url)
     }
@@ -218,6 +225,14 @@ final class ViewerModel: ObservableObject {
                     try await Transfer.download(entry, server: server, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
                 url = target
+            case let .sftp(session, path):
+                let folder = try workspace().appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let target = folder.appendingPathComponent(try safeName(entry.name))
+                try await withTaskCancellationHandler {
+                    try await Transfer.downloadSFTP(entry, session: session, from: path, to: target, meter: meter)
+                } onCancel: { meter.cancel() }
+                url = target
             default:
                 guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
                 if entry.inCloud && !downloadedIDs.contains(entry.id) {
@@ -233,6 +248,7 @@ final class ViewerModel: ObservableObject {
             }
             guard !closed, !meter.isCancelled else { throw CancellationError() }
             prepared[entry.id] = url
+            downloadedIDs.insert(entry.id)
             return url
         }
         inFlight[entry.id] = task
@@ -248,7 +264,7 @@ final class ViewerModel: ObservableObject {
     // so it isn't exported or unpacked again; the result is the same as Copy and Paste.
     func sendSource(for entry: Entry) -> (entry: Entry, from: Location) {
         switch source {
-        case .photos, .archive, .share:
+        case .photos, .archive, .share, .sftp:
             guard let ready = prepared[entry.id] else { break }
             let size = (try? ready.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
             let file = Entry(id: ready.lastPathComponent, name: ready.lastPathComponent, isFolder: false, bytes: size, date: entry.date)
@@ -279,8 +295,25 @@ final class ViewerModel: ObservableObject {
         }
     }
 
+    func remoteEditTarget(for entry: Entry) -> (url: URL, remoteSave: (URL) async throws -> Void)? {
+        guard !entry.isFolder, PlainTextFile.canEdit(entry.name),
+              (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes),
+              let localURL = prepared[entry.id] else { return nil }
+        if case let .sftp(session, path) = source {
+            let remotePath = session.child(path, entry.name)
+            return (localURL, { updatedURL in
+                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
+            })
+        }
+        return nil
+    }
+
     func markEdited(_ entry: Entry) {
-        prepared.removeValue(forKey: entry.id)
+        if case .sftp = source {
+            // Keep staged local copy updated so viewer reloads the newly saved contents immediately.
+        } else {
+            prepared.removeValue(forKey: entry.id)
+        }
         outcome.modified = true
         revision = UUID()
     }
@@ -354,6 +387,15 @@ struct ViewerView: View {
                             let current = entry
                             Button {
                                 editing = TextEditorRequest(url: target.url, keep: target.keep) {
+                                    model.markEdited(current)
+                                }
+                            } label: { Image(systemName: "square.and.pencil") }
+                            .accessibilityLabel("Edit text").accessibilityIdentifier("viewer-edit")
+                        } else if let remote = model.remoteEditTarget(for: entry) {
+                            let current = entry
+                            Button {
+                                editing = TextEditorRequest(url: remote.url, keep: nil, displayName: current.name,
+                                                            remoteSave: remote.remoteSave) {
                                     model.markEdited(current)
                                 }
                             } label: { Image(systemName: "square.and.pencil") }
@@ -493,8 +535,9 @@ struct PagerView: UIViewControllerRepresentable {
 
 enum PageContent {
     case file(URL)
-    case text(PlainTextDocument, Bool)
+    case text(PlainTextDocument, Bool, String)
     case markdown(PlainTextDocument, String)
+    case gcode(PlainTextDocument, GCodeModel)
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
@@ -566,10 +609,12 @@ final class PageController: UIViewController {
             let preview = QLPreviewController()
             preview.dataSource = source
             embed(preview)
-        case let .text(doc, mono):
-            embed(TextPreviewController(document: doc, monospaced: mono))
+        case let .text(doc, mono, filename):
+            embed(TextPreviewController(document: doc, monospaced: mono, filename: filename))
         case let .markdown(doc, html):
             embed(MarkdownPreviewController(document: doc, html: html))
+        case let .gcode(doc, model):
+            embed(GCodePreviewController(document: doc, model: model))
         case let .image(image):
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):

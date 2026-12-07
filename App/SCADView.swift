@@ -27,6 +27,7 @@ final class SCADViewController: UIViewController {
     private let topBar = UIView()
     private let paramsButton = UIButton(type: .system)
     private let exportButton = UIButton(type: .system)
+    private let consoleButton = UIButton(type: .system)
     private let modeSwitch = UISegmentedControl(items: ["3D", "Code"])
     private let contentHost = UIView()
     private let banner = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
@@ -98,6 +99,17 @@ final class SCADViewController: UIViewController {
         exportButton.accessibilityIdentifier = "scad-export"
         topBar.addSubview(exportButton)
 
+        var consoleCfg = UIButton.Configuration.gray()
+        consoleCfg.cornerStyle = .capsule
+        consoleCfg.buttonSize = .small
+        consoleCfg.image = UIImage(systemName: "terminal")
+        consoleButton.configuration = consoleCfg
+        consoleButton.translatesAutoresizingMaskIntoConstraints = false
+        consoleButton.accessibilityLabel = "OpenSCAD console"
+        consoleButton.accessibilityIdentifier = "scad-console"
+        consoleButton.addTarget(self, action: #selector(openConsole), for: .touchUpInside)
+        topBar.addSubview(consoleButton)
+
         modeSwitch.selectedSegmentIndex = 0
         modeSwitch.translatesAutoresizingMaskIntoConstraints = false
         modeSwitch.accessibilityIdentifier = "scad-mode"
@@ -125,7 +137,10 @@ final class SCADViewController: UIViewController {
             paramsButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
             exportButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            exportButton.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8),
+
+            consoleButton.leadingAnchor.constraint(equalTo: exportButton.trailingAnchor, constant: 6),
+            consoleButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            consoleButton.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8),
 
             modeSwitch.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
             modeSwitch.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
@@ -233,6 +248,24 @@ final class SCADViewController: UIViewController {
                 self?.exportModel(format)
             }
         })
+
+        let consoleLines = currentOutput?.console ?? []
+        consoleButton.isHidden = consoleLines.isEmpty
+        if var cfg = consoleButton.configuration {
+            cfg.title = consoleLines.isEmpty ? nil : "\(consoleLines.count)"
+            cfg.imagePadding = 4
+            consoleButton.configuration = cfg
+        }
+    }
+
+    @objc private func openConsole() {
+        let lines = currentOutput?.console ?? []
+        let sheet = UIHostingController(rootView: SCADConsoleSheet(lines: lines))
+        if let detents = sheet.sheetPresentationController {
+            detents.detents = [.medium(), .large()]
+            detents.prefersGrabberVisible = true
+        }
+        present(sheet, animated: true)
     }
 
     @objc private func modeChanged() {
@@ -250,7 +283,7 @@ final class SCADViewController: UIViewController {
 
         if modeSwitch.selectedSegmentIndex == 1 {
             page?.lockPaging(false)
-            let codeVC = TextPreviewController(document: document, monospaced: true)
+            let codeVC = TextPreviewController(document: document, monospaced: true, filename: fileURL.lastPathComponent)
             installChild(codeVC)
             return
         }
@@ -310,10 +343,14 @@ final class SCADViewController: UIViewController {
     @objc private func openParameters() {
         guard !parameters.isEmpty else { return }
         let canSave = editableTarget != nil
+        let presetsURL = editableTarget.map { SCADPresetStore.presetsURL(for: $0.url) }
+            ?? sourceFolder.map { $0.appendingPathComponent(fileURL.deletingPathExtension().lastPathComponent + ".json") }
         let sheetView = SCADParametersSheet(
             parameters: parameters,
             initialOverrides: overrides,
             canSaveToFile: canSave,
+            presetsURL: presetsURL,
+            presetsKeep: editableTarget?.keep,
             onApply: { [weak self] newOverrides, saveToFile in
                 self?.applyParameters(newOverrides, saveToFile: saveToFile)
             }
@@ -494,22 +531,81 @@ final class SCADViewController: UIViewController {
     }
 }
 
+// MARK: - OpenSCAD Echo Console Sheet
+
+struct SCADConsoleSheet: View {
+    let lines: [String]
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if lines.isEmpty {
+                    Text("No console output.")
+                        .foregroundStyle(.secondary)
+                        .padding()
+                } else {
+                    List(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("\(idx + 1)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .frame(minWidth: 22, alignment: .trailing)
+                            Text(line)
+                                .font(.system(.footnote, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Console (\(lines.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                if !lines.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(copied ? "Copied" : "Copy All") {
+                            UIPasteboard.general.string = lines.joined(separator: "\n")
+                            copied = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - SwiftUI Customizer Sheet
 
 struct SCADParametersSheet: View {
     let parameters: [SCADParameter]
     let canSaveToFile: Bool
+    let presetsURL: URL?
+    let presetsKeep: AnyObject?
     let onApply: ([String: SCADValue], Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var values: [String: SCADValue]
+    @State private var presets: [String: [String: SCADValue]] = [:]
+    @State private var activePresetName: String?
+    @State private var savingPreset = false
+    @State private var newPresetName = ""
+    @State private var presetError: String?
 
     init(parameters: [SCADParameter],
          initialOverrides: [String: SCADValue],
          canSaveToFile: Bool,
+         presetsURL: URL? = nil,
+         presetsKeep: AnyObject? = nil,
          onApply: @escaping ([String: SCADValue], Bool) -> Void) {
         self.parameters = parameters
         self.canSaveToFile = canSaveToFile
+        self.presetsURL = presetsURL
+        self.presetsKeep = presetsKeep
         self.onApply = onApply
         var seeded: [String: SCADValue] = [:]
         for p in parameters {
@@ -538,9 +634,45 @@ struct SCADParametersSheet: View {
         return out
     }
 
+    private var sortedPresetNames: [String] {
+        presets.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                if presetsURL != nil || !presets.isEmpty {
+                    Section("Presets") {
+                        if !sortedPresetNames.isEmpty {
+                            Menu {
+                                ForEach(sortedPresetNames, id: \.self) { name in
+                                    Button(name) { loadPreset(name) }
+                                }
+                            } label: {
+                                LabeledContent("Load preset") {
+                                    Text(activePresetName ?? "Choose…")
+                                        .foregroundStyle(activePresetName == nil ? .secondary : .primary)
+                                }
+                            }
+                        }
+                        if canSaveToFile, presetsURL != nil {
+                            Button("Save Current as Preset…", systemImage: "bookmark.fill") {
+                                newPresetName = activePresetName ?? ""
+                                savingPreset = true
+                            }
+                            if !sortedPresetNames.isEmpty {
+                                Menu {
+                                    ForEach(sortedPresetNames, id: \.self) { name in
+                                        Button(name, role: .destructive) { deletePreset(name) }
+                                    }
+                                } label: {
+                                    Label("Delete Preset", systemImage: "trash")
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                    }
+                }
                 ForEach(groups, id: \.0) { groupName, items in
                     Section(groupName) {
                         ForEach(items) { param in
@@ -572,6 +704,7 @@ struct SCADParametersSheet: View {
                 ToolbarItem(placement: .bottomBar) {
                     Button("Reset Defaults") {
                         for p in parameters { values[p.name] = p.defaultValue }
+                        activePresetName = nil
                     }
                     .disabled(activeOverrides.isEmpty)
                 }
@@ -584,6 +717,69 @@ struct SCADParametersSheet: View {
                     .bold()
                 }
             }
+            .alert("Save Preset", isPresented: $savingPreset) {
+                TextField("Preset name", text: $newPresetName)
+                Button("Save") { savePreset(named: newPresetName) }
+                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Saved in standard OpenSCAD Customizer JSON format next to the .scad file.")
+            }
+            .alert("Presets", isPresented: Binding(get: { presetError != nil }, set: { if !$0 { presetError = nil } })) {
+                Button("OK") { presetError = nil }
+            } message: { Text(presetError ?? "") }
+            .task { loadPresetsFromDisk() }
+        }
+    }
+
+    private func loadPresetsFromDisk() {
+        guard let url = presetsURL else { return }
+        let keep = presetsKeep
+        if let loaded = try? withExtendedLifetime(keep, { try SCADPresetStore.load(from: url) }) {
+            presets = loaded
+        }
+    }
+
+    private func loadPreset(_ name: String) {
+        guard let preset = presets[name] else { return }
+        for p in parameters {
+            if let raw = preset[p.name] {
+                values[p.name] = SCADPresetStore.coerce(raw, for: p)
+            } else {
+                values[p.name] = p.defaultValue
+            }
+        }
+        activePresetName = name
+    }
+
+    private func savePreset(named raw: String) {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let url = presetsURL else { return }
+        var snapshot: [String: SCADValue] = [:]
+        for p in parameters {
+            snapshot[p.name] = values[p.name] ?? p.defaultValue
+        }
+        var updated = presets
+        updated[name] = snapshot
+        do {
+            try withExtendedLifetime(presetsKeep) { try SCADPresetStore.save(updated, to: url) }
+            presets = updated
+            activePresetName = name
+        } catch {
+            presetError = error.localizedDescription
+        }
+    }
+
+    private func deletePreset(_ name: String) {
+        guard let url = presetsURL else { return }
+        var updated = presets
+        updated.removeValue(forKey: name)
+        do {
+            try withExtendedLifetime(presetsKeep) { try SCADPresetStore.save(updated, to: url) }
+            presets = updated
+            if activePresetName == name { activePresetName = nil }
+        } catch {
+            presetError = error.localizedDescription
         }
     }
 

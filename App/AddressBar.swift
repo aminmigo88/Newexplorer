@@ -23,6 +23,13 @@ extension Location {
                 current = server.child(current, name)
                 parts.append((name, .share(server, current)))
             }
+        case let .sftp(session, path):
+            parts = [(session.displayName, .sftp(session, "/"))]
+            var current = "/"
+            for name in SFTPSession.normalizePath(path).split(separator: "/").map(String.init) {
+                current = session.child(current, name)
+                parts.append((name, .sftp(session, current)))
+            }
         case let .photos(folder):
             parts = [("Photos", .photos(nil))]
             if let folder { parts.append((folder.title, .photos(folder))) }
