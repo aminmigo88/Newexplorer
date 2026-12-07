@@ -291,7 +291,8 @@ impl NxSmbClient {
 
     async fn connect_share(&self, share: &str) -> Result<(), (i32, String)> {
         let mut state = self.state.lock().await;
-        if let (Some(client), Some(old_tree)) = (state.client.as_mut(), state.tree.take()) {
+        let old_tree = state.tree.take();
+        if let (Some(client), Some(old_tree)) = (state.client.as_mut(), old_tree) {
             let _ = client.disconnect_share(&old_tree).await;
         }
         let client = self
@@ -309,7 +310,8 @@ impl NxSmbClient {
 
     async fn disconnect_share(&self) {
         let mut state = self.state.lock().await;
-        if let (Some(client), Some(tree)) = (state.client.as_mut(), state.tree.take()) {
+        let tree = state.tree.take();
+        if let (Some(client), Some(tree)) = (state.client.as_mut(), tree) {
             let _ = client.disconnect_share(&tree).await;
         }
         state.client = None;
