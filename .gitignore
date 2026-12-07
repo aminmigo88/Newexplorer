@@ -9,3 +9,4 @@ xcuserdata/
 build/
 output/
 Vendor/
+RustSMB/target/
