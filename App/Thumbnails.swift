@@ -2,6 +2,13 @@ import SwiftUI
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
+struct FileTypeStyle: Equatable {
+    let symbol: String
+    let badgeSymbol: String
+    let tag: String?
+    let color: Color
+}
+
 // An icon for each kind of file, shown until a thumbnail is ready and wherever there is none.
 enum FileIcon {
     static func symbol(for name: String, isFolder: Bool) -> String {
@@ -26,12 +33,167 @@ enum FileIcon {
         }
         return "doc"
     }
+
+    static func style(for name: String, isFolder: Bool) -> FileTypeStyle {
+        if isFolder {
+            return FileTypeStyle(symbol: "folder.fill", badgeSymbol: "folder.fill", tag: nil, color: .teal)
+        }
+        let lower = name.lowercased()
+        let ext = (lower as NSString).pathExtension
+        func shortTag(_ fallback: String? = nil) -> String? {
+            if ext.isEmpty { return fallback }
+            if ext == "jpeg" { return "JPG" }
+            if ext == "markdown" { return "MD" }
+            if ext == "gcode" { return "GCODE" }
+            if ext == "swift" { return "SWFT" }
+            if ext == "dockerfile" { return "DOCK" }
+            return String(ext.prefix(4)).uppercased()
+        }
+
+        if MarkdownDocument.handles(name) {
+            return FileTypeStyle(symbol: "doc.richtext.fill", badgeSymbol: "doc.richtext.fill", tag: "MD", color: .indigo)
+        }
+        if SCADDocument.handles(name) {
+            return FileTypeStyle(symbol: "cube.transparent.fill", badgeSymbol: "cube.fill", tag: "SCAD", color: .mint)
+        }
+        if CADReader.handles(name) {
+            return FileTypeStyle(symbol: "cube.fill", badgeSymbol: "cube.fill", tag: shortTag("CAD"), color: .cyan)
+        }
+        if Model3DFile.handles(name) {
+            return FileTypeStyle(symbol: "cube.transparent", badgeSymbol: "cube.fill", tag: shortTag("3D"), color: .blue)
+        }
+        if DXFDrawing.handles(name) {
+            return FileTypeStyle(symbol: "ruler.fill", badgeSymbol: "ruler.fill", tag: "DXF", color: .teal)
+        }
+        if ["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"].contains(ext) {
+            return FileTypeStyle(symbol: "gearshape.2.fill", badgeSymbol: "gearshape.fill", tag: shortTag("CNC"), color: .orange)
+        }
+        if ArchiveTools.isBrowsable(name) || ["7z", "gz", "bz2", "xz", "zst"].contains(ext) {
+            let tag = lower.hasSuffix(".tar.gz") ? "TGZ" : shortTag("ARC")
+            return FileTypeStyle(symbol: "archivebox.fill", badgeSymbol: "archivebox.fill", tag: tag, color: .brown)
+        }
+        if ext == "pdf" {
+            return FileTypeStyle(symbol: "doc.richtext.fill", badgeSymbol: "doc.richtext.fill", tag: "PDF", color: .red)
+        }
+        if ["csv", "tsv", "xls", "xlsx", "numbers"].contains(ext) {
+            return FileTypeStyle(symbol: "tablecells.fill", badgeSymbol: "tablecells.fill", tag: shortTag("XLS"), color: .green)
+        }
+        if ["ppt", "pptx", "key"].contains(ext) {
+            return FileTypeStyle(symbol: "play.rectangle.fill", badgeSymbol: "play.rectangle.fill", tag: shortTag("PPT"), color: .orange)
+        }
+        if ["doc", "docx", "pages", "rtf", "rtfd"].contains(ext) {
+            return FileTypeStyle(symbol: "doc.text.fill", badgeSymbol: "doc.text.fill", tag: shortTag("DOC"), color: .blue)
+        }
+        if ["json", "jsonl", "ndjson", "geojson", "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "env", "plist", "xml", "properties"].contains(ext)
+            || lower == ".env" || lower == ".gitignore" || lower == ".editorconfig" {
+            return FileTypeStyle(symbol: "slider.horizontal.3", badgeSymbol: "slider.horizontal.3", tag: shortTag("CFG"), color: .indigo)
+        }
+        if ["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"].contains(ext) {
+            return FileTypeStyle(symbol: "terminal.fill", badgeSymbol: "terminal.fill", tag: shortTag("SH"), color: .green)
+        }
+        if ["ipa", "dmg", "pkg", "deb", "exe", "msi"].contains(ext) {
+            return FileTypeStyle(symbol: "shippingbox.fill", badgeSymbol: "shippingbox.fill", tag: shortTag("APP"), color: .orange)
+        }
+
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .image) {
+                return FileTypeStyle(symbol: "photo.fill", badgeSymbol: "photo.fill", tag: shortTag("IMG"), color: .blue)
+            }
+            if type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio) {
+                return FileTypeStyle(symbol: "film.fill", badgeSymbol: "play.fill", tag: shortTag("VID"), color: .purple)
+            }
+            if type.conforms(to: .audio) {
+                return FileTypeStyle(symbol: "music.note", badgeSymbol: "music.note", tag: shortTag("AUD"), color: .pink)
+            }
+            if type.conforms(to: .pdf) {
+                return FileTypeStyle(symbol: "doc.richtext.fill", badgeSymbol: "doc.richtext.fill", tag: "PDF", color: .red)
+            }
+            if type.conforms(to: .presentation) {
+                return FileTypeStyle(symbol: "play.rectangle.fill", badgeSymbol: "play.rectangle.fill", tag: shortTag("PPT"), color: .orange)
+            }
+            if type.conforms(to: .spreadsheet) {
+                return FileTypeStyle(symbol: "tablecells.fill", badgeSymbol: "tablecells.fill", tag: shortTag("XLS"), color: .green)
+            }
+            if type.conforms(to: .archive) {
+                return FileTypeStyle(symbol: "archivebox.fill", badgeSymbol: "archivebox.fill", tag: shortTag("ZIP"), color: .brown)
+            }
+            if type.conforms(to: .sourceCode) || type.conforms(to: .script) || type.conforms(to: .html) {
+                return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", badgeSymbol: "chevron.left.forwardslash.chevron.right", tag: shortTag("CODE"), color: .purple)
+            }
+            if type.conforms(to: .text) || type.conforms(to: .compositeContent) {
+                return FileTypeStyle(symbol: "doc.text.fill", badgeSymbol: "doc.text.fill", tag: shortTag("TXT"), color: .gray)
+            }
+        }
+        if PlainTextFile.handles(name) {
+            if PlainTextFile.isMonospaced(name) {
+                let fallback = lower == "makefile" ? "MAKE" : (lower == "dockerfile" ? "DOCK" : "CODE")
+                return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", badgeSymbol: "chevron.left.forwardslash.chevron.right", tag: shortTag(fallback), color: .purple)
+            }
+            return FileTypeStyle(symbol: "doc.text.fill", badgeSymbol: "doc.text.fill", tag: shortTag("TXT"), color: .gray)
+        }
+        return FileTypeStyle(symbol: "doc.fill", badgeSymbol: "doc.fill", tag: shortTag(nil), color: .secondary)
+    }
+
     // Photos, videos, PDFs and DXF drawings get a thumbnail; other files keep their type icon.
     static func hasThumbnail(_ name: String) -> Bool {
         if DXFDrawing.handles(name) { return true }
         guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return false }
         return type.conforms(to: .image) || type.conforms(to: .pdf)
             || (type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio))
+    }
+}
+
+// Styled 36x36 icon card shown whenever a file has no thumbnail preview.
+struct FileTypeIconView: View {
+    let style: FileTypeStyle
+    let isFolder: Bool
+
+    var body: some View {
+        if isFolder {
+            Image(systemName: style.symbol)
+                .font(.title3)
+                .foregroundStyle(style.color)
+                .frame(width: 36, height: 36)
+        } else {
+            VStack(spacing: 1) {
+                Spacer(minLength: 0)
+                Image(systemName: style.symbol)
+                    .font(.system(size: style.tag == nil ? 16 : 13, weight: .semibold))
+                    .foregroundStyle(style.color)
+                Spacer(minLength: 0)
+                if let tag = style.tag {
+                    Text(tag)
+                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 1.5)
+                        .padding(.horizontal, 2)
+                        .background(style.color)
+                }
+            }
+            .frame(width: 36, height: 36)
+            .background(style.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(style.color.opacity(0.28), lineWidth: 0.75))
+        }
+    }
+}
+
+// Tiny high-contrast corner type badge overlaid on the bottom-right of thumbnail previews.
+struct PreviewTypeBadge: View {
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 15, height: 15)
+            .background(color, in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(.systemBackground), lineWidth: 1.25))
+            .shadow(color: .black.opacity(0.22), radius: 1, y: 0.5)
     }
 }
 
@@ -67,7 +229,8 @@ private actor DXFThumbnailGate {
     }
 }
 
-// A QuickLook thumbnail for a photo, video or PDF on this iPhone, otherwise the icon for its type.
+// A QuickLook thumbnail for a photo, video or PDF on this iPhone, otherwise a color-coded icon for its type.
+// When a preview thumbnail is shown, a tiny file-type badge sits on its bottom-right corner.
 // Files still in iCloud keep their icon, so listing a folder never downloads them.
 struct FileThumbnail: View {
     let row: Entry
@@ -76,6 +239,8 @@ struct FileThumbnail: View {
     @Environment(\.colorScheme) private var scheme
     @State private var picture: UIImage?
 
+    private var style: FileTypeStyle { FileIcon.style(for: row.name, isFolder: row.isFolder) }
+
     private var key: String? {
         guard let url, !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
         let version = url.path + "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
@@ -83,15 +248,20 @@ struct FileThumbnail: View {
         return DXFDrawing.handles(row.name) ? version + (scheme == .dark ? "|dark" : "|light") : version
     }
     var body: some View {
-        Group {
-            if let picture { Image(uiImage: picture).resizable().scaledToFill() }
-            else {
-                Image(systemName: FileIcon.symbol(for: row.name, isFolder: row.isFolder))
-                    .foregroundStyle(row.isFolder ? Color.teal : .secondary)
+        ZStack(alignment: .bottomTrailing) {
+            if let picture {
+                Image(uiImage: picture)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
+                    .offset(x: 2, y: 2)
+            } else {
+                FileTypeIconView(style: style, isFolder: row.isFolder)
             }
         }
         .frame(width: 36, height: 36)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
         .task(id: key) { await load() }
     }
     private func load() async {

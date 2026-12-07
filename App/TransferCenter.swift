@@ -1,4 +1,54 @@
 import SwiftUI
+import UIKit
+
+// Reference-counted idle-timer keeper so long transfers, speed tests, scans and archive work don't dim or lock the phone.
+@MainActor
+final class ScreenWakeLock: ObservableObject {
+    static let shared = ScreenWakeLock()
+    nonisolated static let enabledKey = "keepScreenAwake.v1"
+
+    private let defaults: UserDefaults
+    private let applyIdleTimer: (Bool) -> Void
+    private var tokens = Set<UUID>()
+
+    @Published var enabled: Bool {
+        didSet {
+            defaults.set(enabled, forKey: Self.enabledKey)
+            sync()
+        }
+    }
+
+    var isKeepingAwake: Bool { enabled && !tokens.isEmpty }
+    var activeCount: Int { tokens.count }
+
+    init(defaults: UserDefaults = .standard,
+         applyIdleTimer: @escaping (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 }) {
+        self.defaults = defaults
+        self.applyIdleTimer = applyIdleTimer
+        if defaults.object(forKey: Self.enabledKey) == nil {
+            self.enabled = true
+        } else {
+            self.enabled = defaults.bool(forKey: Self.enabledKey)
+        }
+    }
+
+    @discardableResult
+    func acquire() -> UUID {
+        let token = UUID()
+        tokens.insert(token)
+        sync()
+        return token
+    }
+
+    func release(_ token: UUID) {
+        guard tokens.remove(token) != nil else { return }
+        sync()
+    }
+
+    private func sync() {
+        applyIdleTimer(isKeepingAwake)
+    }
+}
 
 // Rolling, monotonic byte-rate measurement. A pause or stalled callback invalidates the ETA.
 struct TransferRate {
@@ -139,6 +189,7 @@ final class TransferCenter: ObservableObject {
             return
         }
         running = true
+        let wakeToken = ScreenWakeLock.shared.acquire()
         always = nil
         promptStartedAt = nil
         pausedDuration = 0
@@ -154,6 +205,7 @@ final class TransferCenter: ObservableObject {
         rate = TransferRate()
         let meter = self.meter
         Task {
+            defer { ScreenWakeLock.shared.release(wakeToken) }
             var report = Report()
             var sizes: [Int64?] = []
             for item in items {

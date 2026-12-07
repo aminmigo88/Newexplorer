@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Photos
 
 struct ConnectionView: View {
@@ -257,20 +258,56 @@ struct SaveToView: View {
 
 struct PhotoThumbnail: View {
     let id: String
+    var name: String = ""
     @State private var picture: UIImage?
+    @State private var isVideo = false
     @State private var request = PHInvalidImageRequestID
+
+    private var style: FileTypeStyle {
+        if isVideo {
+            if !name.isEmpty {
+                let inferred = FileIcon.style(for: name, isFolder: false)
+                if inferred.badgeSymbol == "play.fill" { return inferred }
+            }
+            return FileTypeStyle(symbol: "film.fill", badgeSymbol: "play.fill", tag: "VID", color: .purple)
+        }
+        if !name.isEmpty {
+            let inferred = FileIcon.style(for: name, isFolder: false)
+            if inferred.badgeSymbol == "play.fill" || inferred.badgeSymbol == "photo.fill" {
+                return inferred
+            }
+        }
+        return FileTypeStyle(symbol: "photo.fill", badgeSymbol: "photo.fill", tag: "IMG", color: .blue)
+    }
+
     var body: some View {
-        Group {
-            if let picture { Image(uiImage: picture).resizable().scaledToFill() }
-            else { Image(systemName: "photo").foregroundStyle(.secondary) }
-        }.frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 5))
+        ZStack(alignment: .bottomTrailing) {
+            if let picture {
+                Image(uiImage: picture)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
+                    .offset(x: 2, y: 2)
+            } else {
+                FileTypeIconView(style: style, isFolder: false)
+            }
+        }
+        .frame(width: 36, height: 36)
         .task(id: id) {
+            if request != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(request)
+                request = PHInvalidImageRequestID
+            }
             picture = nil
+            isVideo = false
             let assetID = id
             let asset = await Task.detached(priority: .utility) {
                 PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject
             }.value
             guard !Task.isCancelled, let asset else { return }
+            isVideo = asset.mediaType == .video
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.isNetworkAccessAllowed = true
@@ -649,6 +686,39 @@ struct ShareSpeedSheet: View {
     @State private var lanResult = ""
     @State private var result: Transfer.BenchmarkResult?
     @State private var cancelling = false
+    @State private var copiedReport = false
+
+    nonisolated static func formattedReport(computer: String, folder: String, sizeMiB: Int,
+                                            result: Transfer.BenchmarkResult?, lanResult: String,
+                                            version: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) -> String {
+        var lines: [String] = []
+        let ver = (version?.isEmpty == false) ? " v\(version!)" : ""
+        lines.append("Newexplorer\(ver) SMB Speed Report")
+        lines.append("Share: \(computer)/\(folder) (\(sizeMiB) MiB)")
+        if let result {
+            lines.append("Engine: \(result.engine.title)")
+            lines.append(String(format: "iPhone → Windows: %@ (%.2f s)",
+                                TransferRate.speedText(result.uploadRate), result.uploadSeconds))
+            for (index, sample) in result.reads.enumerated() {
+                let title = result.reads.count == 1 ? "Windows → iPhone" : "Download \(index + 1) (\(sample.size.rawValue))"
+                let rate = Double(result.bytes) / max(sample.seconds, 0.001)
+                lines.append(String(format: "%@: %@ (%.2f s)", title, TransferRate.speedText(rate), sample.seconds))
+            }
+            lines.append("Integrity: SHA-256 verified, temporary file removed")
+            if !result.diagnostics.isEmpty {
+                lines.append("")
+                lines.append("Request timings:")
+                lines.append(result.diagnostics)
+            }
+        }
+        let trimmedLan = lanResult.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLan.isEmpty {
+            lines.append("")
+            lines.append("Raw LAN comparison:")
+            lines.append(trimmedLan)
+        }
+        return lines.joined(separator: "\n")
+    }
 
     var body: some View {
         NavigationStack {
@@ -686,8 +756,12 @@ struct ShareSpeedSheet: View {
                         Button("Test LAN connection") {
                             lanResult = ""
                             let testSize = size
+                            let wake = ScreenWakeLock.shared.acquire()
                             lanTask = Task {
-                                defer { lanTask = nil }
+                                defer {
+                                    ScreenWakeLock.shared.release(wake)
+                                    lanTask = nil
+                                }
                                 do { lanResult = try await LANBenchmark.measure(host: request.server.host, mib: testSize) }
                                 catch { lanResult = Task.isCancelled ? "Cancelled" : error.localizedDescription }
                             }
@@ -724,6 +798,28 @@ struct ShareSpeedSheet: View {
                             .font(.footnote)
                     }
                 }
+                if result != nil || !lanResult.isEmpty {
+                    Section {
+                        Button {
+                            UIPasteboard.general.string = Self.formattedReport(
+                                computer: request.server.displayName,
+                                folder: request.server.name + request.path,
+                                sizeMiB: size,
+                                result: result,
+                                lanResult: lanResult
+                            )
+                            copiedReport = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                copiedReport = false
+                            }
+                        } label: {
+                            Label(copiedReport ? "Report copied" : "Copy report",
+                                  systemImage: copiedReport ? "checkmark" : "doc.on.doc")
+                        }
+                        .accessibilityIdentifier("speed-copy-report")
+                    }
+                }
                 if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
                 if !running && lanTask == nil {
                     Section { Button("Start speed test", systemImage: "speedometer") { start() } }
@@ -753,8 +849,13 @@ struct ShareSpeedSheet: View {
         meter = TransferMeter()
         let current = meter
         let bytes = Int64(size) * 1024 * 1024
+        let wake = ScreenWakeLock.shared.acquire()
         Task {
-            defer { running = false; cancelling = false }
+            defer {
+                ScreenWakeLock.shared.release(wake)
+                running = false
+                cancelling = false
+            }
             do {
                 result = try await Transfer.benchmark(server: request.server, path: request.path, bytes: bytes, meter: current, compareReadSizes: compareReadSizes) { phase = $0 }
             } catch is CancellationError {

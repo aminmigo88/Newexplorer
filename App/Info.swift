@@ -45,6 +45,7 @@ struct InfoView: View {
     @State private var hashing = false
     @State private var checksumError: String?
     @State private var hashTask: Task<Void, Never>?
+    @State private var expectedChecksum = ""
 
     init(entry: Entry, model: ViewerModel) {
         title = entry.name
@@ -94,6 +95,49 @@ struct InfoView: View {
                                         }
                                     }
                                 }
+                                let sha256 = checksumRows.first(where: { $0.label == "SHA-256" })?.value ?? ""
+                                let md5 = checksumRows.first(where: { $0.label == "MD5" })?.value ?? ""
+                                let match = MediaInfo.verifyChecksum(expectedChecksum, sha256: sha256, md5: md5)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Verify checksum").font(.caption).foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        TextField("Paste SHA-256 or MD5", text: $expectedChecksum)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                            .accessibilityIdentifier("info-verify-checksum-input")
+                                        if expectedChecksum.isEmpty {
+                                            Button("Paste") {
+                                                if let text = UIPasteboard.general.string { expectedChecksum = text }
+                                            }
+                                            .font(.caption.weight(.medium))
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .accessibilityIdentifier("info-verify-checksum-paste")
+                                        } else {
+                                            Button { expectedChecksum = "" } label: {
+                                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Clear checksum")
+                                        }
+                                    }
+                                    switch match {
+                                    case .empty:
+                                        EmptyView()
+                                    case let .matched(algorithm):
+                                        Label("Matches \(algorithm)", systemImage: "checkmark.seal.fill")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                            .accessibilityIdentifier("info-verify-checksum-match")
+                                    case .mismatch:
+                                        Label("Does not match SHA-256 or MD5", systemImage: "xmark.octagon.fill")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.red)
+                                            .accessibilityIdentifier("info-verify-checksum-mismatch")
+                                    }
+                                }
+                                .padding(.vertical, 2)
                             } else if hashing {
                                 HStack {
                                     Text("Calculating SHA-256 and MD5…").foregroundStyle(.secondary)
@@ -166,8 +210,32 @@ struct InfoView: View {
     }
 }
 
+enum ChecksumMatch: Equatable {
+    case empty
+    case matched(algorithm: String)
+    case mismatch
+}
+
 enum MediaInfo {
     static let autoChecksumLimit: Int64 = 64 * 1024 * 1024
+
+    static func verifyChecksum(_ input: String, sha256: String, md5: String) -> ChecksumMatch {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        let targetSHA = sha256.lowercased()
+        let targetMD5 = md5.lowercased()
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":=()*,;\"'"))
+        for token in trimmed.components(separatedBy: separators) where !token.isEmpty {
+            let lower = token.lowercased()
+            if !targetSHA.isEmpty && lower == targetSHA { return .matched(algorithm: "SHA-256") }
+            if !targetMD5.isEmpty && lower == targetMD5 { return .matched(algorithm: "MD5") }
+        }
+        let compact = trimmed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) && $0 != ":" && $0 != "-" }
+        let compactLower = String(String.UnicodeScalarView(compact)).lowercased()
+        if !targetSHA.isEmpty && compactLower == targetSHA { return .matched(algorithm: "SHA-256") }
+        if !targetMD5.isEmpty && compactLower == targetMD5 { return .matched(algorithm: "MD5") }
+        return .mismatch
+    }
 
     static func checksums(_ url: URL, meter: TransferMeter? = nil) throws -> (sha256: String, md5: String) {
         try Files.read(url) { item in
