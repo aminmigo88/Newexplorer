@@ -16,9 +16,9 @@
 
 ## Current work
 
-### Build 35 (0.18.35) · Power features across Dual-Pane, Archives, Editor, CAD/3D/DXF/G-code, SFTP, SMB & Media (`dev/build35`)
+### Build 35 (0.18.35) · Power features across Dual-Pane, Archives, Editor, CAD/3D/DXF/G-code, SFTP, SMB & Media (merged to `main`)
 
-Branched from `main` (`e1f0f44`) following Amine's approval to implement all four feature bundles in `0.18.35` (build `35`).
+Owner approved merging `0.18.35` (build `35`) into `main` via [PR #33](https://github.com/aminmigo88/Newexplorer/pull/33) and starting `0.19.36` (build `36`, Milestone 2 / Option B pure-Rust `vdavid/smb2` engine).
 
 - **Dual-Pane & Archive Power (`App/PaneSync.swift`, `App/BatchRename.swift`, `App/ProtectedArchives.swift`, `App/ArchiveTools.swift`, `App/DeepSearch.swift`, `App/Browser.swift`)**:
   - **Compare & Sync two panes**: Added `PaneCompare` (case-insensitive matching, 2 s timestamp tolerance, one-tap copy missing & newer in either direction or selective row sync) and `PaneCompareSheet` launched from `⋯ → Compare with other pane…`.
@@ -26,7 +26,7 @@ Branched from `main` (`e1f0f44`) following Amine's approval to implement all fou
   - **Browse `.7z` archives like folders**: Added `"7z"` to `ArchiveTools.browsableTypes`, `ArchiveRef.password`, `ArchivePasswordError`, and `PLzmaSDK`-backed `ProtectedArchives.sevenZipItems` / `sevenZipUnpack`, with interactive password prompting when tapping an encrypted `.7z` archive.
   - **Full-text content search (grep)**: Added `DeepSearch.grepFile` (up to 2 MB local files, NUL-byte binary skipping, 1-based line number & snippet) and a pane search bar toggle (`contentSearch`) for local/place folders.
 - **Code/Text Editor & Non-Blocking Operations (`App/TextFile.swift`, `App/BackgroundOps.swift`, `App/Viewer.swift`, `App/Browser.swift`)**:
-  - **Upgraded Text/Code Editor**: Added `TextSearchEngine` (Find & Replace bar with match counter, case sensitivity, Replace / Replace All, Go to line), TextKit 1 `LineNumberTextView` + `LineNumberGutterView`, symbol keyboard accessory bar, `TextSyntaxHighlighter` (SCAD, G-code, JSON, CFG/YAML/INI, Markdown, code) used in both the viewer and editor, and SFTP remote edit-and-save-back (`TextEditorRequest.remoteSave` with retry-safe revision updates).
+  - **Upgraded Text & Code Editor**: Added `TextSearchEngine` (Find & Replace bar with match counter, case sensitivity, Replace / Replace All, Go to line), TextKit 1 `LineNumberTextView` + `LineNumberGutterView`, symbol keyboard accessory bar, `TextSyntaxHighlighter` (SCAD, G-code, JSON, CFG/YAML/INI, Markdown, code) used in both the viewer and editor, and SFTP remote edit-and-save-back (`TextEditorRequest.remoteSave` with retry-safe revision updates).
   - **Non-blocking cancellable operations**: Added `BackgroundOpCenter` + `BackgroundOpBar` (with automatic `ScreenWakeLock`) so Archive Extract, Create ZIP / Compress, Duplicate & Empty Folder Scan, and OpenSCAD Export run in the background without blocking pane browsing.
 - **CAD, 3D Printing & DXF Power (`App/CADInspector.swift`, `App/Model3DView.swift`, `App/SCAD.swift`, `App/SCADView.swift`, `App/GCode.swift`, `App/DXFScene.swift`, `App/DXFView.swift`, `App/Model3DThumbnail.swift`, `App/Thumbnails.swift`)**:
   - **3D Inspector, Camera Presets & Section-Cut Plane**: Enabled `CADInspector` (X/Y/Z dimensions + two-point surface measurement) for all `.mesh` and `.scene` models (STL/3MF/OBJ/SCAD), added `Model3DCameraPreset` (`Iso`/`Top`/`Front`/`Right`/`Left`/`Back`/`Bottom`), and added `SectionCutAxis` (`Off`/`X`/`Y`/`Z` + bottom slider) using a dynamic Metal fragment shader modifier.
@@ -42,16 +42,12 @@ Branched from `main` (`e1f0f44`) following Amine's approval to implement all fou
   - Updated `TransferTests.swift` for browsable `.7z` archives and added 14 unit/integration tests in `Build35Tests.swift` covering all 14 Build 35 capabilities (including live loopback SFTP host-key challenge/mismatch/transfer/search and encrypted `.7z` browsing under `LC_CTYPE="C"`).
 - **Simulator results (source `6b6d140`, zero simulator warnings, zero Build 35 compiler warnings)**:
   - [Branch run 47817480591](https://github.com/aminmigo88/Newexplorer/actions/runs/47817480591): **PASS** across all **148** unit + UI tests (`144` unit including all `14` new `Build35Tests` + `4` UI, `0` skipped, `0` unexpected failures, `0` simulator failure warnings, `0` compiler warnings in Build 35 files).
-  - [PR #33 run 47817493098](https://github.com/aminmigo88/Newexplorer/actions/runs/47817493098) ([Draft PR #33](https://github.com/aminmigo88/Newexplorer/pull/33)): **PASS** across all **148** tests (`0` skipped, `0` unexpected failures, `0` simulator failure warnings).
+  - [PR #33 run 47817493098](https://github.com/aminmigo88/Newexplorer/actions/runs/47817493098) ([PR #33](https://github.com/aminmigo88/Newexplorer/pull/33)): **PASS** across all **148** tests (`0` skipped, `0` unexpected failures, `0` simulator failure warnings).
 - **Package validation**:
   - Artifact [`Newexplorer-v0.18.35-unsigned`](https://github.com/aminmigo88/Newexplorer/actions/runs/47817480591/artifacts/16062020099): `Newexplorer-v0.18.35-unsigned.ipa`, **`16,710,984` bytes**, SHA-256 `afdf504f38081ee0347ab64883628492b246d70fae469490242d6e80984b798f`.
   - Downloaded and independently verified: ZIP integrity OK (`37` entries, no `_CodeSignature`), `SHA256.txt` match OK, `CFBundleShortVersionString = 0.18.35`, `CFBundleVersion = 35`, custom `BUNDLE_ID` secret embedded, `UIFileSharingEnabled = true`, `LSSupportsOpeningDocumentsInPlace = true`, all 3 permission usage strings present, `Assets.car` and `ThirdPartyNotices.txt` present, `AMSMB2.framework/AMSMB2` (`1,088,240` bytes Mach-O arm64) verified, and all 17 Build 35 markers confirmed in `Newexplorer` (`51,816,872` bytes Mach-O arm64: `PaneCompare`, `BatchRenameExecutor`, `BackgroundOpCenter`, `GCodePreviewController`, `Model3DThumbnail`, `SFTPSession`, `SavedSFTPServers`, `SCADPresetStore`, `SCADConsoleSheet`, `DXFLayersSheet`, `TextSyntaxHighlighter`, `TextSearchEngine`, `MediaExportSettings`, `convertHEICToJPEGForShares.v1`, `savedSFTPServers.v1`, `nxClipAxis`, `sevenZipItems`).
-- **Physical device check (next step — pending)**:
-  - Sign and install `Newexplorer-v0.18.35-unsigned.ipa` with KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
-  - Verify Dual-Pane **Compare with other pane…** & one-tap sync, **Batch rename selected…** (live preview + swap cycle), tapping both unencrypted & password-protected `.7z` archives to browse and selectively copy files, and full-text content search (grep) toggle.
-  - Verify upgraded Code/Text Editor (Find & Replace bar, line numbers gutter + Go to line, symbol bar, syntax highlighting on `.scad`/`.gcode`/`.json`/`.cfg`) and non-blocking `BackgroundOpBar` with Cancel during Extract / Compress / Storage Review scan / OpenSCAD export.
-  - Verify STL/3MF/OBJ **Inspect** (dimensions, two-point measure, Camera Presets, X/Y/Z Section-Cut Plane slider), OpenSCAD **Console** & `<model>.json` **Presets**, G-code print summary & 2D layer preview + Travel toggle, DXF **Layers** sheet & **2D Ruler**, and 3D model list thumbnails.
-  - Verify first-class **Connect to SFTP** pane (TOFU SHA-256 fingerprint prompt before credentials, Password & SSH key auth, Keychain saved server reconnect, remote edit & save back), browsing a Windows share during an active SMB transfer (dedicated transfer session), and optional **⚙︎ → Convert HEIC to JPEG for Windows shares** preserving EXIF/GPS. Keep PR #33 in Draft until Amine approves merge.
+- **Physical device status**:
+  - Owner approved merging `0.18.35` to `main` and requested starting `0.19.36` (build `36`).
 
 ### Build 34 (0.18.34) · Navigation state preservation, file-type icons & preview badges, persistent sorting, and quick wins (merged to `main`)
 
