@@ -319,30 +319,25 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
         state.complete(error: error, certChallenge: cert)
     }
 
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
+            return (.performDefaultHandling, nil)
         }
         // Standard trusted CA succeeds immediately.
         var trustError: CFError?
         if SecTrustEvaluateWithError(trust, &trustError) {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
+            return (.useCredential, URLCredential(trust: trust))
         }
         // Untrusted / self-signed certificate: require explicit TOFU SHA-256 pin match.
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf = chain.first else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
+            return (.cancelAuthenticationChallenge, nil)
         }
         let der = SecCertificateCopyData(leaf) as Data
         let fp = Self.formatFingerprint(SHA256.hash(data: der))
         if let pinned = pinnedCertSHA256, !pinned.isEmpty, pinned == fp {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
+            return (.useCredential, URLCredential(trust: trust))
         }
         let host = challenge.protectionSpace.host
         let port = challenge.protectionSpace.port
@@ -353,7 +348,7 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
             previousFingerprint: pinnedCertSHA256?.isEmpty == false ? pinnedCertSHA256 : nil
         )
         lock.withLock { lastChallenge = certChallenge }
-        completionHandler(.cancelAuthenticationChallenge, nil)
+        return (.cancelAuthenticationChallenge, nil)
     }
 
     static func formatFingerprint(_ digest: SHA256.Digest) -> String {

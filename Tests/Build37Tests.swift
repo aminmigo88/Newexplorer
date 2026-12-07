@@ -261,8 +261,8 @@ final class Build37Tests: XCTestCase {
         XCTAssertEqual(subLoc.title, runFolderName)
         XCTAssertEqual(subLoc.symbol, "bolt.horizontal.circle")
         XCTAssertEqual(subLoc.parent?.navigationKey, rootLoc.navigationKey)
-        XCTAssertEqual(Location.childRowID(returningFrom: subLoc, to: rootLoc), runFolderName)
-        XCTAssertEqual(subLoc.crumbs.map(\.0), ["Loopback Companion", runFolderName])
+        XCTAssertEqual(subLoc.childRowID(inside: rootLoc), runFolderName)
+        XCTAssertEqual(subLoc.crumbs.map(\.title), ["Loopback Companion", runFolderName])
         XCTAssertFalse(SendRule.allows(subLoc, sourceFolder: nil, origin: subLoc))
         XCTAssertTrue(SendRule.allows(rootLoc, sourceFolder: nil, origin: subLoc))
 
