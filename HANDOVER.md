@@ -16,9 +16,9 @@
 
 ## Current work
 
-### Build 34 (0.18.34) · Navigation state preservation, file-type icons & preview badges, persistent sorting, and quick wins (`dev/build34`)
+### Build 34 (0.18.34) · Navigation state preservation, file-type icons & preview badges, persistent sorting, and quick wins (merged to `main`)
 
-Branched from `main` (`840cfd1`) per owner approval of the `0.18.34` roadmap.
+Owner approved merging `0.18.34` (build `34`) into `main` via [PR #32](https://github.com/aminmigo88/Newexplorer/pull/32) after device verification on iPhone 17 Pro Max (iOS 27.2.1, KravaSigner).
 
 - **Preserved folder navigation & scroll state (`App/Locations.swift`, `App/Browser.swift`)**:
   - Added canonical `Location.navigationKey` and `Location.childRowID(inside:)` across local folders, On My iPhone/iCloud Drive places, SMB shares, archives, and Photos folders so returning to a parent or ancestor via **Back (`‹`)**, **Parent (`↑`)**, or address-bar breadcrumbs restores the exact folder row even after a cold relaunch.
@@ -44,9 +44,8 @@ Branched from `main` (`840cfd1`) per owner approval of the `0.18.34` roadmap.
 - **Package validation**:
   - Artifact [`Newexplorer-v0.18.34-unsigned`](https://github.com/aminmigo88/Newexplorer/actions/runs/47782970160/artifacts/16045901782): `Newexplorer-v0.18.34-unsigned.ipa`, **`16,231,524` bytes**, SHA-256 `d3d74a1ac23525570a1484eb3006469307b17b345ccc12df155898dd29242542`.
   - Downloaded and independently verified: ZIP integrity OK (`37` entries, no `_CodeSignature`), `SHA256.txt` match OK, `CFBundleShortVersionString = 0.18.34`, `CFBundleVersion = 34`, custom `BUNDLE_ID` secret embedded, `UIFileSharingEnabled = true`, `LSSupportsOpeningDocumentsInPlace = true`, all 3 permission usage strings present, `Assets.car` and `ThirdPartyNotices.txt` present, `AMSMB2.framework/AMSMB2` (`1,088,240` bytes arm64) + pipelined symbols verified, and Build 34 symbols confirmed in `Newexplorer` (`SortStore`, `ScreenWakeLock`, `FileTypeIconView`, `PreviewTypeBadge`, `ScrollRestore`, `verifyChecksum`, `formattedReport`, `keepScreenAwake.v1`, `sortStore.folders.v1`).
-- **Physical device check (next step — pending)**:
-  - Install `Newexplorer-v0.18.34-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
-  - Verify scroll preservation & highlight when descending into folders/archives and pressing **Back (`‹`)**, **Parent (`↑`)**, or breadcrumbs; verify file-type icon cards and bottom-right preview badges on photos, videos, PDFs, and DXF files; verify per-folder sort persistence, **Folders on top**, and **Use as default for all folders** across relaunches and new tabs; verify **Keep screen awake** toggle in ⚙︎, **Copy report** in SMB speed test, **Paste-to-Verify** checksums in ⓘ Info, and **Send to** menu with 3+ tabs open in Tab Mode.
+- **Physical device status**:
+  - Owner approved merging `0.18.34` to `main` after testing on iPhone 17 Pro Max (iOS 27.2.1, KravaSigner) and requested starting `0.18.35`.
 
 ### Build 33 (0.17.33) · Consolidated `0.17.x` release merged to `main` & repository cleanup
 
