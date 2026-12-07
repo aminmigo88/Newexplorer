@@ -762,10 +762,17 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         do {
             let allEntries = try await PhotosAccess.list(folder, limit: nil, oldestFirst: false)
+            var assetMap: [String: PHAsset] = [:]
+            if kind != "all" {
+                let allIDs = allEntries.map { $0.id }
+                PHAsset.fetchAssets(withLocalIdentifiers: allIDs, options: nil).enumerateObjects { asset, _, _ in
+                    assetMap[asset.localIdentifier] = asset
+                }
+            }
             let filtered = allEntries.filter { e in
-                if kind == "photo" && e.isVideo { return false }
-                if kind == "video" && !e.isVideo { return false }
                 if !search.isEmpty && !e.name.localizedCaseInsensitiveContains(search) { return false }
+                if kind == "photo" { return assetMap[e.id]?.mediaType != .video }
+                if kind == "video" { return assetMap[e.id]?.mediaType == .video }
                 return true
             }
             let total = filtered.count
@@ -773,24 +780,26 @@ private final class USBHTTPServer: @unchecked Sendable {
             let end = min(start + limit, total)
             let slice = Array(filtered[start..<end])
 
-            // Fetch metadata (dimensions & video duration) for just this page in one batch.
-            let ids = slice.map(\.id)
-            var assetMap: [String: PHAsset] = [:]
-            PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
-                assetMap[asset.localIdentifier] = asset
+            if assetMap.isEmpty && !slice.isEmpty {
+                let ids = slice.map { $0.id }
+                PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
+                    assetMap[asset.localIdentifier] = asset
+                }
             }
 
             let items: [[String: Any]] = slice.map { e in
+                let asset = assetMap[e.id]
+                let isVid = asset?.mediaType == .video
                 var dict: [String: Any] = [
                     "id": e.id,
                     "name": e.name,
-                    "is_video": e.isVideo,
+                    "is_video": isVid,
                 ]
                 if let d = e.date { dict["date"] = d.timeIntervalSince1970 }
-                if let asset = assetMap[e.id] {
+                if let asset {
                     dict["width"] = asset.pixelWidth
                     dict["height"] = asset.pixelHeight
-                    if asset.mediaType == .video {
+                    if isVid {
                         dict["duration"] = asset.duration
                     }
                 }
@@ -873,8 +882,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 isFolder: false,
                 bytes: nil,
                 date: asset.creationDate,
-                isPhoto: true,
-                isVideo: asset.mediaType == .video
+                isPhoto: true
             )
             var fileURL = try await PhotosAccess.export(entry, into: ws)
             if format == "jpeg",
@@ -1712,8 +1720,8 @@ private final class USBOnceFlag: @unchecked Sendable {
 @MainActor
 final class USBBridgeService: ObservableObject {
     static let shared = USBBridgeService()
-    static let defaultIPhonePort: UInt16 = 27889
-    static let defaultReversePort: UInt16 = 27890
+    nonisolated static let defaultIPhonePort: UInt16 = 27889
+    nonisolated static let defaultReversePort: UInt16 = 27890
 
     @Published private(set) var isRunning = false
     @Published private(set) var pairingPin = ""
