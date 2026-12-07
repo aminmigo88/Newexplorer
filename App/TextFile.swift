@@ -380,6 +380,11 @@ enum TextSyntaxLanguage: Equatable {
     case code
 }
 
+private struct SendableAttributedString: @unchecked Sendable {
+    let attributed: NSAttributedString
+    init(_ attributed: NSAttributedString) { self.attributed = attributed }
+}
+
 enum TextSyntaxHighlighter {
     static let maxHighlightBytes = 256 * 1024
 
@@ -925,8 +930,8 @@ private struct CodeTextEditor: UIViewRepresentable {
                 guard !Task.isCancelled, let self, let tv, tv.text == current else { return }
                 guard tv.markedTextRange == nil else { return }
                 let styled = await Task.detached(priority: .utility) {
-                    TextSyntaxHighlighter.highlight(current, filename: filename, font: font)
-                }.value
+                    SendableAttributedString(TextSyntaxHighlighter.highlight(current, filename: filename, font: font))
+                }.value.attributed
                 guard !Task.isCancelled, tv.text == current, tv.markedTextRange == nil else { return }
                 let sel = tv.selectedRange
                 let off = tv.contentOffset

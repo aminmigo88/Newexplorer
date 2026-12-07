@@ -341,12 +341,12 @@ final class SFTPSession: @unchecked Sendable {
         )
         do {
             let newSFTP = try await newSSH.openSFTP()
-            let oldSSH: SSHClient?
-            stateLock.lock()
-            oldSSH = ssh
-            ssh = newSSH
-            sftp = newSFTP
-            stateLock.unlock()
+            let oldSSH: SSHClient? = stateLock.withLock {
+                let previous = ssh
+                ssh = newSSH
+                sftp = newSFTP
+                return previous
+            }
             Task { try? await oldSSH?.close() }
             return newSFTP
         } catch {
@@ -376,12 +376,12 @@ final class SFTPSession: @unchecked Sendable {
     }
 
     func disconnect() async {
-        let client: SSHClient?
-        stateLock.lock()
-        client = ssh
-        ssh = nil
-        sftp = nil
-        stateLock.unlock()
+        let client: SSHClient? = stateLock.withLock {
+            let previous = ssh
+            ssh = nil
+            sftp = nil
+            return previous
+        }
         try? await client?.close()
     }
 

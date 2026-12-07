@@ -312,7 +312,7 @@ final class Build35Tests: XCTestCase {
 
     // MARK: - 7. G-code Print Summary & 2D Layer Preview
 
-    @MainActor func testGCodeParserMetadataLayersAndRelativeModes() {
+    @MainActor func testGCodeParserMetadataLayersAndRelativeModes() throws {
         XCTAssertTrue(GCodeDocument.handles("benchy.gcode"))
         XCTAssertTrue(GCodeDocument.handles("part.NC"))
         XCTAssertFalse(GCodeDocument.handles("notes.txt"))
@@ -371,7 +371,7 @@ final class Build35Tests: XCTestCase {
         XCTAssertEqual(cnc.summary.maxX, 50, accuracy: 0.01)
 
         // GCodePreviewController loads cleanly.
-        let doc = PlainTextDocument(text: gcode, encoding: .utf8, lineEnding: .lf)
+        let doc = try PlainTextFile.decode(Data(gcode.utf8))
         let vc = GCodePreviewController(document: doc, model: parsed)
         vc.loadViewIfNeeded()
         XCTAssertNotNil(vc.view)
@@ -660,7 +660,7 @@ final class Build35Tests: XCTestCase {
 
     // MARK: - 13. Live SFTP Pane Integration (Host-Key Verification + File Ops)
 
-    func testSFTPSessionHostKeyVerificationAndPaneOperations() async throws {
+    @MainActor func testSFTPSessionHostKeyVerificationAndPaneOperations() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["NX_SFTP_PORT"].flatMap(Int.init), let key = env["NX_SFTP_KEY"] else {
             throw XCTSkip("Requires the loopback SFTP fixture from Scripts/sftp_test_server.py")

@@ -153,7 +153,7 @@ enum BatchRenameExecutor {
                 let tempEntry = Entry(id: item.tempName, name: item.tempName, isFolder: item.original.isFolder,
                                       bytes: item.original.bytes, date: item.original.date,
                                       placeRole: item.original.placeRole)
-                try? await FileActions.perform(.rename(tempEntry, item.original.name), at: location)
+                _ = try? await FileActions.perform(.rename(tempEntry, item.original.name), at: location)
             }
             throw error
         }
