@@ -211,6 +211,8 @@ final class Build38Tests: XCTestCase {
     private final class SimulatedCompanionReversePool: @unchecked Sendable {
         private let lock = NSLock()
         private var stopped = false
+        private var activeSplices = 0
+        private var activeFDs: Set<Int32> = []
         private let reversePort: UInt16
         private let companionPort: UInt16
         private let pcName: String
@@ -225,14 +227,20 @@ final class Build38Tests: XCTestCase {
 
         func start(workers: Int = 6) {
             for _ in 0..<workers {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                Thread.detachNewThread { [weak self] in
                     self?.workerLoop()
                 }
             }
         }
 
         func stop() {
-            lock.withLock { stopped = true }
+            let fds = lock.withLock { () -> [Int32] in
+                stopped = true
+                return Array(activeFDs)
+            }
+            for fd in fds {
+                Darwin.shutdown(fd, SHUT_RDWR)
+            }
         }
 
         private func isStopped() -> Bool {
@@ -276,46 +284,25 @@ final class Build38Tests: XCTestCase {
             return true
         }
 
-        private func workerLoop() {
-            let b64 = Data(pcName.utf8).base64EncodedString()
-            let greeting = Data("NX-REV 1 \(b64) \(token)\r\n".utf8)
-            while !isStopped() {
-                guard let usbFD = connectLoopback(reversePort) else {
-                    usleep(50_000)
-                    continue
-                }
-                let greeted = greeting.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return false }
-                    return writeAll(usbFD, base, raw.count)
-                }
-                guard greeted else {
-                    Darwin.close(usbFD)
-                    continue
-                }
-                var tv = timeval(tv_sec: 1, tv_usec: 0)
-                setsockopt(usbFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                var trig: UInt8 = 0
-                var triggered = false
-                while !isStopped() {
-                    let n = Darwin.recv(usbFD, &trig, 1, 0)
-                    if n == 1 && trig == 0x01 {
-                        triggered = true
-                        break
-                    }
-                    if n == 0 { break }
-                    if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { continue }
-                    break
-                }
-                guard triggered, !isStopped(), let davFD = connectLoopback(companionPort) else {
-                    Darwin.close(usbFD)
-                    continue
-                }
+        private func spawnDetachedSplice(usbFD: Int32, davFD: Int32) {
+            let allowed = lock.withLock { () -> Bool in
+                guard !stopped, activeSplices < 32 else { return false }
+                activeSplices += 1
+                activeFDs.insert(usbFD)
+                activeFDs.insert(davFD)
+                return true
+            }
+            guard allowed else {
+                Darwin.close(usbFD)
+                Darwin.close(davFD)
+                return
+            }
+            Thread.detachNewThread { [weak self] in
                 var longTV = timeval(tv_sec: 60, tv_usec: 0)
                 setsockopt(usbFD, SOL_SOCKET, SO_RCVTIMEO, &longTV, socklen_t(MemoryLayout<timeval>.size))
                 setsockopt(davFD, SOL_SOCKET, SO_RCVTIMEO, &longTV, socklen_t(MemoryLayout<timeval>.size))
 
-                // Bidirectional splice between reverse USB socket and live Companion WebDAV port!
-                let group = DispatchGroup()
+                let done = DispatchSemaphore(value: 0)
                 let pipe: @Sendable (Int32, Int32) -> Void = { src, dst in
                     let buf = UnsafeMutableRawPointer.allocate(byteCount: 65_536, alignment: 16)
                     defer { buf.deallocate() }
@@ -342,15 +329,65 @@ final class Build38Tests: XCTestCase {
                     }
                     Darwin.shutdown(dst, SHUT_WR)
                 }
-                group.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
+                Thread.detachNewThread {
                     pipe(usbFD, davFD)
-                    group.leave()
+                    done.signal()
                 }
                 pipe(davFD, usbFD)
-                group.wait()
+                done.wait()
+                if let self {
+                    self.lock.withLock {
+                        self.activeFDs.remove(usbFD)
+                        self.activeFDs.remove(davFD)
+                        self.activeSplices -= 1
+                    }
+                }
                 Darwin.close(usbFD)
                 Darwin.close(davFD)
+            }
+        }
+
+        private func workerLoop() {
+            let b64 = Data(pcName.utf8).base64EncodedString()
+            let greeting = Data("NX-REV 1 \(b64) \(token)\r\n".utf8)
+            while !isStopped() {
+                guard let usbFD = connectLoopback(reversePort) else {
+                    usleep(50_000)
+                    continue
+                }
+                let greeted = greeting.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return false }
+                    return writeAll(usbFD, base, raw.count)
+                }
+                guard greeted else {
+                    Darwin.close(usbFD)
+                    continue
+                }
+                var trig: UInt8 = 0
+                var triggered = false
+                while !isStopped() {
+                    var pfd = pollfd(fd: usbFD, events: Int16(POLLIN), revents: 0)
+                    let rc = Darwin.poll(&pfd, 1, 50)
+                    if rc == 0 { continue }
+                    if rc < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { break }
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        let n = Darwin.recv(usbFD, &trig, 1, 0)
+                        if n == 1 && trig == 0x01 {
+                            triggered = true
+                        }
+                        break
+                    }
+                }
+                guard triggered, !isStopped(), let davFD = connectLoopback(companionPort) else {
+                    Darwin.close(usbFD)
+                    continue
+                }
+                // Spawn splice onto detached OS thread so this worker immediately replenishes standby pool.
+                spawnDetachedSplice(usbFD: usbFD, davFD: davFD)
             }
         }
     }
@@ -401,38 +438,46 @@ final class Build38Tests: XCTestCase {
         let rootLoc = Location.webdav(session, "/")
         let subLoc = rootLoc.subdirectory(folderName)
         try await FileActions.perform(.createFolder(folderName), at: rootLoc)
-        defer {
-            let entry = Entry(id: folderName, name: folderName, isFolder: true, bytes: nil, date: nil)
-            Task { _ = try? await FileActions.perform(.delete([entry]), at: rootLoc) }
-        }
 
         let localDir = FileManager.default.temporaryDirectory.appendingPathComponent("NXUSBRev-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: localDir) }
         let localLoc = Location.folder(FolderGrant(localDir), localDir)
 
-        let payload = makeRandomData(bytes: 5 * 1024 * 1024)
-        let expectedHash = sha256Hex(payload)
-        let srcURL = localDir.appendingPathComponent("usb-5m.bin")
-        try payload.write(to: srcURL, options: .atomic)
-        let entry = Entry(id: "usb-5m.bin", name: "usb-5m.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
+        var testError: Error?
+        do {
+            let payload = makeRandomData(bytes: 5 * 1024 * 1024)
+            let expectedHash = sha256Hex(payload)
+            let srcURL = localDir.appendingPathComponent("usb-5m.bin")
+            try payload.write(to: srcURL, options: .atomic)
+            let entry = Entry(id: "usb-5m.bin", name: "usb-5m.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
 
-        try await Transfer.run(entry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
+            try await Transfer.run(entry, from: localLoc, to: subLoc, move: false, hooks: TransferHooks())
 
-        let remoteHash = try await session.remoteSHA256(atPath: "/\(folderName)/usb-5m.bin")
-        XCTAssertEqual(remoteHash, expectedHash)
+            let remoteHash = try await session.remoteSHA256(atPath: "/\(folderName)/usb-5m.bin")
+            XCTAssertEqual(remoteHash, expectedHash)
 
-        let dlDir = localDir.appendingPathComponent("Out")
-        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-        let dlLoc = Location.folder(FolderGrant(dlDir), dlDir)
-        try await Transfer.run(entry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
-        let dlHash = try sha256Hex(of: dlDir.appendingPathComponent("usb-5m.bin"))
-        XCTAssertEqual(dlHash, expectedHash)
+            let dlDir = localDir.appendingPathComponent("Out")
+            try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+            let dlLoc = Location.folder(FolderGrant(dlDir), dlDir)
+            try await Transfer.run(entry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
+            let dlHash = try sha256Hex(of: dlDir.appendingPathComponent("usb-5m.bin"))
+            XCTAssertEqual(dlHash, expectedHash)
 
-        // Run a real bidirectional benchmark right over the Reverse USB Tunnel!
-        let bench = try await session.benchmark(path: "/\(folderName)", bytes: 4 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
-        XCTAssertTrue(bench.usedCompanionFast)
-        XCTAssertGreaterThan(bench.uploadRate, 0)
-        XCTAssertGreaterThan(bench.downloadRate, 0)
+            // Run a real bidirectional benchmark right over the Reverse USB Tunnel!
+            let bench = try await session.benchmark(path: "/\(folderName)", bytes: 4 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
+            XCTAssertTrue(bench.usedCompanionFast)
+            XCTAssertGreaterThan(bench.uploadRate, 0)
+            XCTAssertGreaterThan(bench.downloadRate, 0)
+        } catch {
+            testError = error
+        }
+
+        // Clean up remote test folder while the reverse USB tunnel is still open (no detached Task leak).
+        let folderEntry = Entry(id: folderName, name: folderName, isFolder: true, bytes: nil, date: nil)
+        _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        if let testError {
+            throw testError
+        }
     }
 }

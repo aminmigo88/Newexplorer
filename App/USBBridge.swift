@@ -48,6 +48,50 @@ final class USBSettings: ObservableObject {
     }
 }
 
+// MARK: - Dedicated OS Thread Async Bridge Helpers (NEVER call from GCD or Swift Cooperative Pool)
+
+private final class USBResultBox<T>: @unchecked Sendable {
+    var value: T?
+}
+
+private final class USBAsyncClosure<T>: @unchecked Sendable {
+    let run: () async -> T
+    init(_ run: @escaping () async -> T) { self.run = run }
+}
+
+private final class USBThrowingAsyncClosure<T>: @unchecked Sendable {
+    let run: () async throws -> T
+    init(_ run: @escaping () async throws -> T) { self.run = run }
+}
+
+private func usbRunAsyncBlocking<T>(_ work: @escaping () async -> T) -> T {
+    let box = USBResultBox<T>()
+    let closure = USBAsyncClosure(work)
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        box.value = await closure.run()
+        sem.signal()
+    }
+    sem.wait()
+    return box.value!
+}
+
+private func usbRunThrowingAsyncBlocking<T>(_ work: @escaping () async throws -> T) throws -> T {
+    let box = USBResultBox<Result<T, Error>>()
+    let closure = USBThrowingAsyncClosure(work)
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            box.value = .success(try await closure.run())
+        } catch {
+            box.value = .failure(error)
+        }
+        sem.signal()
+    }
+    sem.wait()
+    return try box.value!.get()
+}
+
 // MARK: - POSIX Loopback Socket Primitives (127.0.0.1 only, never exposed to Wi-Fi)
 
 private enum LoopbackSocket {
@@ -82,6 +126,12 @@ private enum LoopbackSocket {
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
 
+        // Keep listener non-blocking so poll()+accept() exits immediately on stop().
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
         var actual = sockaddr_in()
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         let got = withUnsafeMutablePointer(to: &actual) { ptr in
@@ -98,12 +148,35 @@ private enum LoopbackSocket {
     }
 
     static func configureAccepted(_ fd: Int32, timeoutSeconds: Int = 120) {
+        // Darwin accept() inherits O_NONBLOCK from the listening socket; restore blocking mode.
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 && (flags & O_NONBLOCK) != 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    static func gracefulClose(_ fd: Int32) {
+        Darwin.shutdown(fd, SHUT_WR)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var drain = [UInt8](repeating: 0, count: 512)
+        let deadline = Date().addingTimeInterval(0.05)
+        while Date() < deadline {
+            let rc = Darwin.poll(&pfd, 1, 10)
+            if rc <= 0 { break }
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.recv(fd, &drain, drain.count, 0)
+                if n <= 0 { break }
+            } else {
+                break
+            }
+        }
+        Darwin.close(fd)
     }
 
     static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) -> Bool {
@@ -141,8 +214,8 @@ private enum LoopbackSocket {
         return true
     }
 
-    static func spliceBidirectional(_ a: Int32, _ b: Int32) {
-        let group = DispatchGroup()
+    static func spliceBidirectional(_ a: Int32, _ b: Int32, onBeforeClose: (() -> Void)? = nil) {
+        let done = DispatchSemaphore(value: 0)
         let copyOneWay: @Sendable (Int32, Int32) -> Void = { src, dst in
             let bufSize = 131_072
             let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
@@ -159,13 +232,13 @@ private enum LoopbackSocket {
             Darwin.shutdown(dst, SHUT_WR)
         }
 
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             copyOneWay(a, b)
-            group.leave()
+            done.signal()
         }
         copyOneWay(b, a)
-        group.wait()
+        done.wait()
+        onBeforeClose?()
         Darwin.close(a)
         Darwin.close(b)
     }
@@ -179,12 +252,12 @@ struct USBPeerInfo: Sendable, Equatable {
 }
 
 private final class USBReverseTunnel: @unchecked Sendable {
-    private let lock = NSLock()
-    private let poolAvailable = NSCondition()
+    private let condition = NSCondition()
     private var running = false
-    private var reverseListenFD: Int32 = -1
-    private var proxyListenFD: Int32 = -1
+    private var reverseExitSem: DispatchSemaphore?
+    private var proxyExitSem: DispatchSemaphore?
     private var idlePool: [Int32] = []
+    private var activeFDs: Set<Int32> = []
     private var peerInfo: USBPeerInfo?
     private let onPeerChange: @Sendable (USBPeerInfo?, Int) -> Void
 
@@ -199,17 +272,28 @@ private final class USBReverseTunnel: @unchecked Sendable {
         let (revFD, revPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
         do {
             let (prxFD, prxPort) = try LoopbackSocket.bindAndListen(port: 0)
-            lock.withLock {
-                running = true
-                reverseListenFD = revFD
-                proxyListenFD = prxFD
-                reversePort = revPort
-                localProxyPort = prxPort
-            }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
+            let revSem = DispatchSemaphore(value: 0)
+            let prxSem = DispatchSemaphore(value: 0)
+            condition.lock()
+            running = true
+            reverseExitSem = revSem
+            proxyExitSem = prxSem
+            reversePort = revPort
+            localProxyPort = prxPort
+            condition.unlock()
+
+            Thread.detachNewThread { [weak self] in
+                defer {
+                    Darwin.close(revFD)
+                    revSem.signal()
+                }
                 self?.acceptReverseLoop(listenFD: revFD)
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Thread.detachNewThread { [weak self] in
+                defer {
+                    Darwin.close(prxFD)
+                    prxSem.signal()
+                }
                 self?.acceptLocalProxyLoop(listenFD: prxFD)
             }
         } catch {
@@ -219,32 +303,45 @@ private final class USBReverseTunnel: @unchecked Sendable {
     }
 
     func stop() {
-        let (revFD, prxFD, pooled) = lock.withLock { () -> (Int32, Int32, [Int32]) in
-            running = false
-            let r = reverseListenFD
-            let p = proxyListenFD
-            reverseListenFD = -1
-            proxyListenFD = -1
-            let old = idlePool
-            idlePool.removeAll()
-            peerInfo = nil
-            return (r, p, old)
-        }
-        poolAvailable.lock()
-        poolAvailable.broadcast()
-        poolAvailable.unlock()
-        if revFD >= 0 { Darwin.close(revFD) }
-        if prxFD >= 0 { Darwin.close(prxFD) }
+        condition.lock()
+        running = false
+        let revSem = reverseExitSem
+        let prxSem = proxyExitSem
+        reverseExitSem = nil
+        proxyExitSem = nil
+        let pooled = idlePool
+        idlePool.removeAll()
+        let active = Array(activeFDs)
+        peerInfo = nil
+        condition.broadcast()
+        condition.unlock()
+
+        for fd in active { Darwin.shutdown(fd, SHUT_RDWR) }
         for fd in pooled { Darwin.close(fd) }
+        _ = revSem?.wait(timeout: .now() + 0.5)
+        _ = prxSem?.wait(timeout: .now() + 0.5)
         onPeerChange(nil, 0)
     }
 
     private func isRunning() -> Bool {
-        lock.withLock { running }
+        condition.lock()
+        let r = running
+        condition.unlock()
+        return r
     }
 
     private func acceptReverseLoop(listenFD: Int32) {
         while isRunning() {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 25)
+            if rc == 0 { continue }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
+            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+
             var addr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let client = withUnsafeMutablePointer(to: &addr) { ptr in
@@ -253,11 +350,15 @@ private final class USBReverseTunnel: @unchecked Sendable {
                 }
             }
             if client < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 break
             }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                self?.handleIncomingReverse(client)
+            Thread.detachNewThread { [weak self] in
+                guard let self else {
+                    Darwin.close(client)
+                    return
+                }
+                self.handleIncomingReverse(client)
             }
         }
     }
@@ -299,12 +400,12 @@ private final class USBReverseTunnel: @unchecked Sendable {
 
         let info = USBPeerInfo(pcName: pcName, token: token)
         var dropped: [Int32] = []
-        let count: Int = lock.withLock {
-            guard running else {
-                dropped.append(fd)
-                return 0
-            }
-            // Drop dead sockets before pushing.
+        condition.lock()
+        let count: Int
+        if !running {
+            dropped.append(fd)
+            count = 0
+        } else {
             idlePool.removeAll { existing in
                 if LoopbackSocket.isAlive(existing) { return false }
                 dropped.append(existing)
@@ -315,36 +416,52 @@ private final class USBReverseTunnel: @unchecked Sendable {
             }
             idlePool.append(fd)
             peerInfo = info
-            return idlePool.count
+            count = idlePool.count
+            condition.signal()
         }
+        condition.unlock()
+
         for d in dropped { Darwin.close(d) }
         if count > 0 {
-            poolAvailable.lock()
-            poolAvailable.signal()
-            poolAvailable.unlock()
             onPeerChange(info, count)
         }
     }
 
-    private func popReverseConnection(waitSeconds: TimeInterval = 3.0) -> Int32? {
+    private func popReverseConnection(waitSeconds: TimeInterval = 4.0) -> Int32? {
         let deadline = Date().addingTimeInterval(waitSeconds)
-        while isRunning() {
+        while true {
             var candidate: Int32?
             var remaining = 0
             var currentPeer: USBPeerInfo?
-            lock.withLock {
+            var dead: [Int32] = []
+            var shouldExit = false
+
+            condition.lock()
+            if !running {
+                shouldExit = true
+            } else {
                 while !idlePool.isEmpty {
                     let fd = idlePool.removeFirst()
                     if LoopbackSocket.isAlive(fd) {
                         candidate = fd
                         break
                     } else {
-                        Darwin.close(fd)
+                        dead.append(fd)
                     }
                 }
                 remaining = idlePool.count
                 currentPeer = peerInfo
+                if candidate == nil {
+                    if Date() >= deadline {
+                        shouldExit = true
+                    } else {
+                        condition.wait(until: deadline)
+                    }
+                }
             }
+            condition.unlock()
+
+            for d in dead { Darwin.close(d) }
             if let fd = candidate {
                 onPeerChange(currentPeer, remaining)
                 var goByte: UInt8 = 0x01
@@ -354,16 +471,22 @@ private final class USBReverseTunnel: @unchecked Sendable {
                 Darwin.close(fd)
                 continue
             }
-            if Date() >= deadline { return nil }
-            poolAvailable.lock()
-            poolAvailable.wait(until: min(deadline, Date().addingTimeInterval(0.15)))
-            poolAvailable.unlock()
+            if shouldExit { return nil }
         }
-        return nil
     }
 
     private func acceptLocalProxyLoop(listenFD: Int32) {
         while isRunning() {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 25)
+            if rc == 0 { continue }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
+            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+
             var addr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let localClient = withUnsafeMutablePointer(to: &addr) { ptr in
@@ -372,10 +495,10 @@ private final class USBReverseTunnel: @unchecked Sendable {
                 }
             }
             if localClient < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 break
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Thread.detachNewThread { [weak self] in
                 guard let self else {
                     Darwin.close(localClient)
                     return
@@ -385,7 +508,24 @@ private final class USBReverseTunnel: @unchecked Sendable {
                     Darwin.close(localClient)
                     return
                 }
-                LoopbackSocket.spliceBidirectional(localClient, usbFD)
+                self.condition.lock()
+                if !self.running {
+                    self.condition.unlock()
+                    Darwin.close(localClient)
+                    Darwin.close(usbFD)
+                    return
+                }
+                self.activeFDs.insert(localClient)
+                self.activeFDs.insert(usbFD)
+                self.condition.unlock()
+
+                LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
+                    guard let self else { return }
+                    self.condition.lock()
+                    self.activeFDs.remove(localClient)
+                    self.activeFDs.remove(usbFD)
+                    self.condition.unlock()
+                }
             }
         }
     }
@@ -423,7 +563,7 @@ private struct ParsedHTTPRequest {
 private final class USBHTTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var running = false
-    private var listenFD: Int32 = -1
+    private var exitSem: DispatchSemaphore?
     private var pin: String
     private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
     private let onActivity: @Sendable () -> Void
@@ -444,24 +584,29 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     func start(port requestedPort: UInt16) throws {
         let (fd, actualPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
+        let sem = DispatchSemaphore(value: 0)
         lock.withLock {
             running = true
-            listenFD = fd
+            exitSem = sem
             port = actualPort
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        Thread.detachNewThread { [weak self] in
+            defer {
+                Darwin.close(fd)
+                sem.signal()
+            }
             self?.acceptLoop(listenFD: fd)
         }
     }
 
     func stop() {
-        let fd = lock.withLock { () -> Int32 in
+        let sem = lock.withLock { () -> DispatchSemaphore? in
             running = false
-            let old = listenFD
-            listenFD = -1
+            let old = exitSem
+            exitSem = nil
             return old
         }
-        if fd >= 0 { Darwin.close(fd) }
+        _ = sem?.wait(timeout: .now() + 0.5)
     }
 
     private func isRunning() -> Bool {
@@ -474,6 +619,16 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     private func acceptLoop(listenFD: Int32) {
         while isRunning() {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 25)
+            if rc == 0 { continue }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
+            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+
             var addr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let client = withUnsafeMutablePointer(to: &addr) { ptr in
@@ -482,27 +637,22 @@ private final class USBHTTPServer: @unchecked Sendable {
                 }
             }
             if client < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 break
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Thread.detachNewThread { [weak self] in
                 guard let self else {
                     Darwin.close(client)
                     return
                 }
                 LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
-                let sem = DispatchSemaphore(value: 0)
-                Task {
-                    await self.handleClient(client)
-                    Darwin.close(client)
-                    sem.signal()
-                }
-                sem.wait()
+                self.handleClient(client)
+                LoopbackSocket.gracefulClose(client)
             }
         }
     }
 
-    private func handleClient(_ fd: Int32) async {
+    private func handleClient(_ fd: Int32) {
         guard let req = readRequestHeader(fd: fd) else { return }
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
@@ -525,36 +675,36 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
         if req.path == "/dav" || req.path.hasPrefix("/dav/") {
-            await handleWebDAV(fd: fd, req: req)
+            handleWebDAV(fd: fd, req: req)
             return
         }
 
         // 4. Structured USB REST API (`/_nx_usb/...`).
         switch (req.method, req.path) {
         case ("GET", "/_nx_usb/roots"):
-            await handleRoots(fd: fd)
+            handleRoots(fd: fd)
         case ("GET", "/_nx_usb/photos/albums"):
-            await handlePhotoAlbums(fd: fd)
+            handlePhotoAlbums(fd: fd)
         case ("GET", "/_nx_usb/photos/items"):
-            await handlePhotoItems(fd: fd, req: req)
+            handlePhotoItems(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/thumb"):
-            await handlePhotoThumb(fd: fd, req: req)
+            handlePhotoThumb(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/download"), ("HEAD", "/_nx_usb/photos/download"):
-            await handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+            handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
         case ("GET", "/_nx_usb/files/list"):
-            await handleFilesList(fd: fd, req: req)
+            handleFilesList(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/search"):
-            await handleFilesSearch(fd: fd, req: req)
+            handleFilesSearch(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):
-            await handleFilesDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+            handleFilesDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
         case ("PUT", "/_nx_usb/files/upload"):
-            await handleFilesUpload(fd: fd, req: req)
+            handleFilesUpload(fd: fd, req: req)
         case ("POST", "/_nx_usb/files/mkdir"):
-            await handleFilesMkdir(fd: fd, req: req)
+            handleFilesMkdir(fd: fd, req: req)
         case ("POST", "/_nx_usb/files/rename"):
-            await handleFilesRename(fd: fd, req: req)
+            handleFilesRename(fd: fd, req: req)
         case ("DELETE", "/_nx_usb/files/item"):
-            await handleFilesDelete(fd: fd, req: req)
+            handleFilesDelete(fd: fd, req: req)
         default:
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
         }
@@ -567,7 +717,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         case place(Place, title: String)
     }
 
-    private func availableRoots() async -> [(id: String, title: String, isPhotos: Bool)] {
+    private func availableRoots() -> [(id: String, title: String, isPhotos: Bool)] {
         let policy = USBSettings.currentPolicy()
         var out: [(String, String, Bool)] = []
         if policy.sharePhotos {
@@ -585,14 +735,15 @@ private final class USBHTTPServer: @unchecked Sendable {
         if policy.shareICloudDrive {
             out.append(("icloud_drive", "iCloud Drive", false))
         }
-        let panes = await MainActor.run { paneProvider() }
+        let provider = paneProvider
+        let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
         for pane in panes {
             out.append((pane.id, pane.title, false))
         }
         return out
     }
 
-    private func resolveRoot(_ rootID: String) async -> ResolvedRoot? {
+    private func resolveRoot(_ rootID: String) -> ResolvedRoot? {
         let policy = USBSettings.currentPolicy()
         switch rootID {
         case "app_files":
@@ -607,7 +758,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             guard policy.shareICloudDrive else { return nil }
             return .place(.iCloudDrive, title: "iCloud Drive")
         default:
-            let panes = await MainActor.run { paneProvider() }
+            let provider = paneProvider
+            let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
             if let matched = panes.first(where: { $0.id == rootID }) {
                 return .folder(url: matched.url, grant: matched.grant, title: matched.title)
             }
@@ -653,8 +805,8 @@ private final class USBHTTPServer: @unchecked Sendable {
         case local(url: URL, keep: FolderGrant?, norm: String)
     }
 
-    private func resolveTarget(rootID: String, logicalPath: String) async throws -> ResolvedTarget {
-        guard let root = await resolveRoot(rootID) else {
+    private func resolveTarget(rootID: String, logicalPath: String) throws -> ResolvedTarget {
+        guard let root = resolveRoot(rootID) else {
             throw ExplorerError("Requested iPhone location is unavailable or disabled.")
         }
         let norm = try Self.normalizeLogicalPath(logicalPath)
@@ -669,16 +821,16 @@ private final class USBHTTPServer: @unchecked Sendable {
             let parts = norm.split(separator: "/").map(String.init)
             let topName = parts[0]
             let subRel = parts.count > 1 ? "/" + parts.dropFirst().joined(separator: "/") : "/"
-            let entries = try await Places.shared.entries(for: place)
+            let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
             if let matched = entries.first(where: { $0.name == topName }) {
-                if let loc = await MainActor.run(body: { Places.shared.location(for: matched, in: place) }),
+                if let loc = usbRunAsyncBlocking({ await MainActor.run { Places.shared.location(for: matched, in: place) } }),
                    case let .folder(grant, folderURL) = loc {
                     let resolved = try resolveJailedLocal(rootURL: folderURL, logicalPath: subRel)
                     return .local(url: resolved.url, keep: grant, norm: norm)
                 }
             }
             // Fallback to top-level place root (e.g. creating a new file or folder at top of On My iPhone).
-            if let topGrant = await MainActor.run(body: { Places.shared.root(place) }) {
+            if let topGrant = usbRunAsyncBlocking({ await MainActor.run { Places.shared.root(place) } }) {
                 let resolved = try resolveJailedLocal(rootURL: topGrant.url, logicalPath: norm)
                 return .local(url: resolved.url, keep: topGrant, norm: resolved.norm)
             }
@@ -688,13 +840,13 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     // MARK: REST API Handlers
 
-    private func handleRoots(fd: Int32) async {
-        let list = await availableRoots()
+    private func handleRoots(fd: Int32) {
+        let list = availableRoots()
         let jsonList: [[String: Any]] = list.map { ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos] }
         sendJSON(fd: fd, status: 200, object: ["roots": jsonList])
     }
 
-    private func handlePhotoAlbums(fd: Int32) async {
+    private func handlePhotoAlbums(fd: Int32) {
         let policy = USBSettings.currentPolicy()
         guard policy.sharePhotos else {
             sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is turned off in NewExplorer.")
@@ -706,7 +858,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
         do {
-            let entries = try await PhotosAccess.folders()
+            let entries = try usbRunThrowingAsyncBlocking { try await PhotosAccess.folders() }
             let albums: [[String: Any]] = entries.map { e in
                 let shortID: String
                 let builtin: Bool
@@ -729,7 +881,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handlePhotoItems(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handlePhotoItems(fd: Int32, req: ParsedHTTPRequest) {
         let policy = USBSettings.currentPolicy()
         guard policy.sharePhotos else {
             sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is disabled.")
@@ -761,7 +913,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         let kind = (req.query["kind"] ?? "all").lowercased()
 
         do {
-            let allEntries = try await PhotosAccess.list(folder, limit: nil, oldestFirst: false)
+            let allEntries = try usbRunThrowingAsyncBlocking { try await PhotosAccess.list(folder, limit: nil, oldestFirst: false) }
             var assetMap: [String: PHAsset] = [:]
             if kind != "all" {
                 let allIDs = allEntries.map { $0.id }
@@ -815,7 +967,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) {
         guard let assetID = req.query["id"], !assetID.isEmpty else {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
             return
@@ -827,27 +979,30 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
-        let jpegData: Data? = await withCheckedContinuation { continuation in
-            let opts = PHImageRequestOptions()
-            opts.deliveryMode = .highQualityFormat
-            opts.resizeMode = .fast
-            opts.isNetworkAccessAllowed = true
-            opts.isSynchronous = false
-            let resumed = USBOnceFlag()
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: size, height: size),
-                contentMode: .aspectFill,
-                options: opts
-            ) { image, info in
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
-                if degraded { return }
-                guard resumed.claim() else { return }
-                let data = image?.jpegData(compressionQuality: 0.78)
-                continuation.resume(returning: data)
-            }
+        let box = USBResultBox<Data>()
+        let sem = DispatchSemaphore(value: 0)
+        let resumed = USBOnceFlag()
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .highQualityFormat
+        opts.resizeMode = .fast
+        opts.isNetworkAccessAllowed = true
+        opts.isSynchronous = false
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: CGSize(width: size, height: size),
+            contentMode: .aspectFill,
+            options: opts
+        ) { image, info in
+            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            let hasError = info?[PHImageErrorKey] != nil
+            if degraded && !cancelled && !hasError { return }
+            guard resumed.claim() else { return }
+            box.value = image?.jpegData(compressionQuality: 0.78)
+            sem.signal()
         }
-        guard let jpegData else {
+        _ = sem.wait(timeout: .now() + 30)
+        guard let jpegData = box.value else {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Thumbnail unavailable.")
             return
         }
@@ -856,7 +1011,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         ])
     }
 
-    private func handlePhotoDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) async {
+    private func handlePhotoDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) {
         guard let assetID = req.query["id"], !assetID.isEmpty else {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
             return
@@ -884,7 +1039,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 date: asset.creationDate,
                 isPhoto: true
             )
-            var fileURL = try await PhotosAccess.export(entry, into: ws)
+            var fileURL = try usbRunThrowingAsyncBlocking { try await PhotosAccess.export(entry, into: ws) }
             if format == "jpeg",
                asset.mediaType == .image,
                let jpgName = PhotosAccess.jpegConvertedName(fileURL.lastPathComponent) {
@@ -899,15 +1054,15 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let target = try resolveTarget(rootID: rootID, logicalPath: path)
             let rows: [[String: Any]]
             switch target {
             case let .placeVirtualRoot(place):
-                let entries = try await Places.shared.entries(for: place)
+                let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
                 rows = entries.filter { !$0.name.hasPrefix(".NX-") }.map { e in
                     var d: [String: Any] = [
                         "name": e.name,
@@ -942,7 +1097,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesSearch(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesSearch(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         let query = (req.query["q"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -951,12 +1106,12 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let target = try resolveTarget(rootID: rootID, logicalPath: path)
             var results: [[String: Any]] = []
             var queue: [(url: URL, rel: String, keep: FolderGrant?)] = []
             switch target {
             case let .placeVirtualRoot(place):
-                let entries = try await Places.shared.entries(for: place)
+                let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
                 for e in entries where !e.name.hasPrefix(".NX-") {
                     if e.name.localizedCaseInsensitiveContains(query) {
                         var d: [String: Any] = [
@@ -969,7 +1124,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                         if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
                         results.append(d)
                     }
-                    if e.isFolder, let loc = await MainActor.run(body: { Places.shared.location(for: e, in: place) }),
+                    if e.isFolder,
+                       let loc = usbRunAsyncBlocking({ await MainActor.run { Places.shared.location(for: e, in: place) } }),
                        case let .folder(grant, url) = loc {
                         queue.append((url, "/" + e.name, grant))
                     }
@@ -1011,12 +1167,12 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) async {
+    private func handleFilesDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         let asAttachment = req.query["download"] == "1"
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let target = try resolveTarget(rootID: rootID, logicalPath: path)
             guard case let .local(url, keep, _) = target else {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
                 return
@@ -1029,7 +1185,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesUpload(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesUpload(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         let overwrite: Bool
@@ -1038,12 +1194,12 @@ private final class USBHTTPServer: @unchecked Sendable {
         } else {
             overwrite = req.header("overwrite")?.uppercased() != "F"
         }
-        await performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: path, overwrite: overwrite)
+        performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: path, overwrite: overwrite)
     }
 
-    private func performStagedUpload(fd: Int32, req: ParsedHTTPRequest, rootID: String, logicalPath: String, overwrite: Bool) async {
+    private func performStagedUpload(fd: Int32, req: ParsedHTTPRequest, rootID: String, logicalPath: String, overwrite: Bool) {
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: logicalPath)
+            let target = try resolveTarget(rootID: rootID, logicalPath: logicalPath)
             guard case let .local(destURL, keep, norm) = target, norm != "/" else {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
                 return
@@ -1059,6 +1215,10 @@ private final class USBHTTPServer: @unchecked Sendable {
             if existed && !overwrite {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                 return
+            }
+
+            if req.header("expect")?.lowercased().contains("100-continue") == true {
+                _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
             }
 
             let stageURL = parentDir.appendingPathComponent(".NX-usb-\(UUID().uuidString)")
@@ -1108,11 +1268,11 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesMkdir(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesMkdir(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let target = try resolveTarget(rootID: rootID, logicalPath: path)
             guard case let .local(url, keep, norm) = target, norm != "/" else {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Invalid folder path.")
                 return
@@ -1129,17 +1289,17 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesRename(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesRename(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let fromPath = req.query["from"] ?? ""
         let toPath = req.query["to"] ?? ""
-        await performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false)
+        performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false)
     }
 
-    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool) async {
+    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool) {
         do {
-            let srcTarget = try await resolveTarget(rootID: rootID, logicalPath: fromPath)
-            let dstTarget = try await resolveTarget(rootID: rootID, logicalPath: toPath)
+            let srcTarget = try resolveTarget(rootID: rootID, logicalPath: fromPath)
+            let dstTarget = try resolveTarget(rootID: rootID, logicalPath: toPath)
             guard case let .local(srcURL, keep1, srcNorm) = srcTarget,
                   case let .local(dstURL, keep2, dstNorm) = dstTarget,
                   srcNorm != "/", dstNorm != "/" else {
@@ -1194,11 +1354,11 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleFilesDelete(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleFilesDelete(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? ""
         do {
-            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let target = try resolveTarget(rootID: rootID, logicalPath: path)
             guard case let .local(url, keep, norm) = target, norm != "/" else {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot delete root location.")
                 return
@@ -1217,7 +1377,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     // MARK: RFC 4918 WebDAV Endpoint over USB (`/dav/<root>/<path>`)
 
-    private func handleWebDAV(fd: Int32, req: ParsedHTTPRequest) async {
+    private func handleWebDAV(fd: Int32, req: ParsedHTTPRequest) {
         if req.method == "OPTIONS" {
             let hdr = """
             HTTP/1.1 200 OK\r
@@ -1239,7 +1399,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Read-only DAV root.")
                 return
             }
-            let roots = await availableRoots().filter { !$0.isPhotos }
+            let roots = availableRoots().filter { !$0.isPhotos }
             var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
             xml += Self.davResponseXML(href: "/dav/", displayName: "iPhone", isDir: true, size: 0, date: Date())
             if (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces) != "0" {
@@ -1258,7 +1418,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         switch req.method {
         case "PROPFIND":
             do {
-                let target = try await resolveTarget(rootID: rootID, logicalPath: innerPath)
+                let target = try resolveTarget(rootID: rootID, logicalPath: innerPath)
                 let depth = (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces)
                 var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
                 let baseHref = "/dav/" + rootID + (innerPath == "/" ? "/" : Self.percentEncodePath(innerPath))
@@ -1266,7 +1426,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 case let .placeVirtualRoot(place):
                     xml += Self.davResponseXML(href: "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
                     if depth != "0" {
-                        let entries = try await Places.shared.entries(for: place)
+                        let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
                         for e in entries where !e.name.hasPrefix(".NX-") {
                             let h = "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: e.name, isDir: e.isFolder, size: e.bytes ?? 0, date: e.date ?? Date())
@@ -1304,7 +1464,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
         case "GET", "HEAD":
             do {
-                let target = try await resolveTarget(rootID: rootID, logicalPath: innerPath)
+                let target = try resolveTarget(rootID: rootID, logicalPath: innerPath)
                 guard case let .local(url, keep, _) = target else {
                     sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Directory cannot be downloaded.")
                     return
@@ -1316,7 +1476,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
         case "PUT":
             let overwrite = req.header("overwrite")?.uppercased() != "F"
-            await performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: innerPath, overwrite: overwrite)
+            performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: innerPath, overwrite: overwrite)
         case "MKCOL":
             let syntheticReq = ParsedHTTPRequest(
                 method: "POST",
@@ -1325,7 +1485,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 headers: req.headers,
                 leftoverBody: Data()
             )
-            await handleFilesMkdir(fd: fd, req: syntheticReq)
+            handleFilesMkdir(fd: fd, req: syntheticReq)
         case "DELETE":
             let syntheticReq = ParsedHTTPRequest(
                 method: "DELETE",
@@ -1334,7 +1494,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 headers: req.headers,
                 leftoverBody: Data()
             )
-            await handleFilesDelete(fd: fd, req: syntheticReq)
+            handleFilesDelete(fd: fd, req: syntheticReq)
         case "MOVE":
             guard let destHeader = req.header("destination"),
                   let destPath = Self.extractDAVDestinationPath(destHeader, rootID: rootID) else {
@@ -1342,7 +1502,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             let overwrite = req.header("overwrite")?.uppercased() != "F"
-            await performMove(fd: fd, rootID: rootID, fromPath: innerPath, toPath: destPath, overwrite: overwrite)
+            performMove(fd: fd, rootID: rootID, fromPath: innerPath, toPath: destPath, overwrite: overwrite)
         default:
             sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Unsupported method.")
         }
@@ -1736,6 +1896,7 @@ final class USBBridgeService: ObservableObject {
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
     private var wakeToken: UUID?
+    private var generation: UInt64 = 0
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
 
     var formattedPin: String {
@@ -1752,20 +1913,24 @@ final class USBBridgeService: ObservableObject {
                reversePort reqReverse: UInt16 = USBBridgeService.defaultReversePort) throws {
         guard !isRunning else { return }
         lastError = nil
+        generation &+= 1
+        let gen = generation
         let pin = Self.generateSixDigitPin()
 
         let http = USBHTTPServer(pin: pin, paneProvider: { [weak self] in
             self?.paneProvider() ?? []
         }, onActivity: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.lastActivity = Date()
+                guard let self, self.generation == gen else { return }
+                self.lastActivity = Date()
             }
         })
 
         let rev = USBReverseTunnel { [weak self] peer, count in
             Task { @MainActor [weak self] in
-                self?.connectedPeer = peer
-                self?.standbyStreams = count
+                guard let self, self.generation == gen else { return }
+                self.connectedPeer = peer
+                self.standbyStreams = count
             }
         }
 
@@ -1793,6 +1958,7 @@ final class USBBridgeService: ObservableObject {
     }
 
     func stop() {
+        generation &+= 1
         httpServer?.stop()
         httpServer = nil
         reverseTunnel?.stop()

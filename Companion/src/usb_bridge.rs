@@ -344,14 +344,29 @@ fn reverse_worker_loop(
             continue;
         }
 
-        // Connect to our own local Fast Companion WebDAV server and splice raw TCP bytes!
-        let _ = usb_stream.set_read_timeout(Some(Duration::from_secs(120)));
-        let _ = usb_stream.set_write_timeout(Some(Duration::from_secs(120)));
-        if let Ok(local) = TcpStream::connect_timeout(&cfg.local_dav_addr, Duration::from_secs(5)) {
-            let _ = local.set_nodelay(true);
-            let _ = local.set_read_timeout(Some(Duration::from_secs(120)));
-            let _ = local.set_write_timeout(Some(Duration::from_secs(120)));
-            splice_usb_and_tcp(usb_stream, local);
+        // Hand off the active splice to a dedicated thread so this worker IMMEDIATELY replenishes
+        // a fresh standby USB connection (preventing pool starvation under HTTP/1.1 keep-alive).
+        struct SpliceGuard(&'static AtomicUsize);
+        impl Drop for SpliceGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        static ACTIVE_SPLICES: AtomicUsize = AtomicUsize::new(0);
+        let dav_addr = cfg.local_dav_addr;
+        if ACTIVE_SPLICES.load(Ordering::Relaxed) < 32 {
+            ACTIVE_SPLICES.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let _guard = SpliceGuard(&ACTIVE_SPLICES);
+                let _ = usb_stream.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = usb_stream.set_write_timeout(Some(Duration::from_secs(120)));
+                if let Ok(local) = TcpStream::connect_timeout(&dav_addr, Duration::from_secs(5)) {
+                    let _ = local.set_nodelay(true);
+                    let _ = local.set_read_timeout(Some(Duration::from_secs(120)));
+                    let _ = local.set_write_timeout(Some(Duration::from_secs(120)));
+                    splice_usb_and_tcp(usb_stream, local);
+                }
+            });
         }
     }
 }
