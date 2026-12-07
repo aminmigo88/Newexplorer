@@ -186,8 +186,9 @@ final class SavedSFTPServers: ObservableObject {
         }
     }
 
-    func remember(_ server: SavedSFTPServer, secret: String, passphrase: String? = nil) {
-        _ = SFTPKeychain.set(secret, account: server.id + ".secret")
+    @discardableResult
+    func remember(_ server: SavedSFTPServer, secret: String, passphrase: String? = nil) -> Bool {
+        let stored = SFTPKeychain.set(secret, account: server.id + ".secret")
         if let passphrase, !passphrase.isEmpty {
             _ = SFTPKeychain.set(passphrase, account: server.id + ".passphrase")
         } else {
@@ -197,6 +198,7 @@ final class SavedSFTPServers: ObservableObject {
         all.append(server)
         all.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         persist()
+        return stored
     }
 
     func auth(for server: SavedSFTPServer) -> SFTPAuth? {

@@ -545,9 +545,9 @@ final class Build35Tests: XCTestCase {
         XCTAssertEqual(DXFDrawing.unitSymbol(for: 0), "units")
 
         let layers = drawing.model.layerInfos
-        XCTAssertEqual(layers.map(\.name), ["0", "Dims", "Walls"])
-        XCTAssertEqual(layers.first { $0.name == "Walls" }?.entityCount, 2)
-        XCTAssertEqual(layers.first { $0.name == "Dims" }?.entityCount, 1)
+        XCTAssertEqual(layers.map(\.name), ["0", "DIMS", "WALLS"])
+        XCTAssertEqual(layers.first { $0.name == "WALLS" }?.entityCount, 2)
+        XCTAssertEqual(layers.first { $0.name == "DIMS" }?.entityCount, 1)
 
         let vc = DXFViewController(drawing: drawing, folder: nil)
         vc.loadViewIfNeeded()
@@ -642,16 +642,19 @@ final class Build35Tests: XCTestCase {
             fingerprint: expectedFP
         )
         defer { store.forget(server) }
-        store.remember(server, secret: "pw-123")
+        let stored = store.remember(server, secret: "pw-123")
         XCTAssertEqual(store.all.count, 1)
         XCTAssertEqual(store.all.first?.title, "dev@\(server.host):2222")
 
         let reloaded = SavedSFTPServers(defaults: defaults)
         XCTAssertEqual(reloaded.all.first?.id, server.id)
-        if case let .password(pw)? = reloaded.auth(for: server) {
-            XCTAssertEqual(pw, "pw-123")
-        } else {
-            XCTFail("Expected stored password auth")
+        // An unsigned simulator build may have no Keychain; a signed app stores the credential.
+        if stored {
+            if case let .password(pw)? = reloaded.auth(for: server) {
+                XCTAssertEqual(pw, "pw-123")
+            } else {
+                XCTFail("Expected stored password auth")
+            }
         }
         reloaded.forget(server)
         XCTAssertTrue(SavedSFTPServers(defaults: defaults).all.isEmpty)

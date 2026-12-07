@@ -20,7 +20,18 @@ enum ProtectedArchives {
     static func sevenZipItems(_ input: URL, password: String) throws -> [ArchiveItem] {
         let decoder = try PLzmaSDK.Decoder(stream: InStream(path: PLzmaSDK.Path(input.path)), fileType: .sevenZ)
         if !password.isEmpty { try decoder.setPassword(password) }
-        guard try decoder.open() else {
+        let opened: Bool
+        do {
+            opened = try decoder.open()
+        } catch {
+            if looksLikeSevenZip(input) {
+                throw ArchivePasswordError(password.isEmpty
+                    ? "Enter the password to browse this 7z archive."
+                    : "Couldn’t open the 7z archive. Check its password.")
+            }
+            throw error
+        }
+        guard opened else {
             if looksLikeSevenZip(input) {
                 throw ArchivePasswordError(password.isEmpty
                     ? "Enter the password to browse this 7z archive."
@@ -48,7 +59,18 @@ enum ProtectedArchives {
         try meter?.check()
         let decoder = try PLzmaSDK.Decoder(stream: InStream(path: PLzmaSDK.Path(input.path)), fileType: .sevenZ)
         if !password.isEmpty { try decoder.setPassword(password) }
-        guard try decoder.open() else {
+        let opened: Bool
+        do {
+            opened = try decoder.open()
+        } catch {
+            if looksLikeSevenZip(input) {
+                throw ArchivePasswordError(password.isEmpty
+                    ? "Enter the password to open items from this 7z archive."
+                    : "Couldn’t open the 7z archive. Check its password.")
+            }
+            throw error
+        }
+        guard opened else {
             if looksLikeSevenZip(input) {
                 throw ArchivePasswordError(password.isEmpty
                     ? "Enter the password to open items from this 7z archive."
@@ -86,7 +108,13 @@ enum ProtectedArchives {
             }
             if streams.count > 0 {
                 try meter?.check()
-                guard try decoder.extract(itemsToStreams: streams) else {
+                let extracted: Bool
+                do {
+                    extracted = try decoder.extract(itemsToStreams: streams)
+                } catch {
+                    throw ArchivePasswordError("Couldn’t decrypt or unpack this 7z archive. Check the password.")
+                }
+                guard extracted else {
                     throw ArchivePasswordError("Couldn’t decrypt or unpack this 7z archive. Check the password.")
                 }
                 for entry in planned {
