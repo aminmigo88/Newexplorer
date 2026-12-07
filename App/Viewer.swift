@@ -1,6 +1,7 @@
 import SwiftUI
 import QuickLook
 import AVKit
+import AVFoundation
 import Photos
 import UniformTypeIdentifiers
 
@@ -26,8 +27,12 @@ final class ViewerModel: ObservableObject {
     private let outcome: ViewerOutcome
     @Published var index: Int
     @Published var revision = UUID()
+    @Published private(set) var downloadedIDs = Set<String>()
     private var scratch: URL?
     private var prepared: [String: URL] = [:]
+    private var inFlight: [String: Task<URL, Error>] = [:]
+    private var activeMeters: [String: TransferMeter] = [:]
+    private var closed = false
 
     init(_ request: ViewerRequest) {
         items = request.items
@@ -38,6 +43,12 @@ final class ViewerModel: ObservableObject {
 
     var current: Entry { items[index] }
     private var isPhotos: Bool { if case .photos = source { return true }; return false }
+    private var isRemoteOrStaged: Bool {
+        switch source {
+        case .share, .archive, .photos: return true
+        default: return false
+        }
+    }
 
     // The folder a file sits in on disk. Photos and archive items have none.
     func sourceFolder(for entry: Entry) -> URL? {
@@ -57,9 +68,11 @@ final class ViewerModel: ObservableObject {
 
     func page(_ index: Int) -> PageController {
         let entry = items[index]
-        return PageController(index: index, cancelWhenHidden: CADReader.handles(entry.name) || SCADDocument.handles(entry.name)) { [weak self] in
+        let cancelHidden = CADReader.handles(entry.name) || SCADDocument.handles(entry.name) || isRemoteOrStaged || entry.inCloud
+        return PageController(index: index, cancelWhenHidden: cancelHidden) { [weak self] in
             guard let self else { return .failure("") }
             do { return try await self.content(for: entry) }
+            catch is CancellationError { return .failure("") }
             catch { return .failure(error.localizedDescription) }
         }
     }
@@ -119,6 +132,16 @@ final class ViewerModel: ObservableObject {
         if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audiovisualContent) {
             return .video(AVPlayerItem(url: url))
         }
+        if MarkdownDocument.handles(url.lastPathComponent) {
+            let folder = sourceFolder(for: entry)
+            if let rendered = try? await Task.detached(priority: .userInitiated, operation: { () -> (PlainTextDocument, String) in
+                let doc = try PlainTextFile.load(url)
+                let html = MarkdownDocument.renderHTML(doc.text, sourceFolder: folder)
+                return (doc, html)
+            }).value {
+                return .markdown(rendered.0, rendered.1)
+            }
+        }
         if PlainTextFile.handles(url.lastPathComponent),
            let doc = try? await Task.detached(priority: .userInitiated, operation: { try PlainTextFile.load(url) }).value {
             return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent))
@@ -158,38 +181,67 @@ final class ViewerModel: ObservableObject {
     }
 
     // A local file for the item: the file on disk, unpacked from an archive, or exported from Photos.
+    // Deduplicates concurrent requests (e.g. Info/Share while loading) and supports cancellation.
     func file(for entry: Entry) async throws -> URL {
         if let ready = prepared[entry.id] { return ready }
-        let url: URL
-        switch source {
-        case let .archive(ref, _):
-            let folder = try workspace().appendingPathComponent(UUID().uuidString)
-            url = try await Task.detached { try ArchiveTools.unpack(entry, from: ref, into: folder) }.value
-        case .photos:
-            let folder = try workspace().appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            url = try await PhotosAccess.export(entry, into: folder)
-        case let .share(server, path):
-            // A file on a Windows share is downloaded once, then opens like any other file.
-            let folder = try workspace().appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let target = folder.appendingPathComponent(try safeName(entry.name))
-            try await Transfer.download(entry, server: server, from: path, to: target, meter: TransferMeter())
-            url = target
-        default:
-            guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
-            if entry.inCloud {
-                // A coordinated read waits for iCloud to download the file.
-                try await Task.detached {
-                    try? Files.fm.startDownloadingUbiquitousItem(at: local)
-                    try Files.read(local) { _ in }
-                }.value
-                outcome.downloaded = true
-            }
-            url = local
+        guard !closed else { throw CancellationError() }
+        if let existing = inFlight[entry.id] {
+            return try await existing.value
         }
-        prepared[entry.id] = url
-        return url
+        let meter = TransferMeter()
+        activeMeters[entry.id] = meter
+        let source = self.source
+        let task = Task<URL, Error> { @MainActor in
+            defer {
+                inFlight.removeValue(forKey: entry.id)
+                activeMeters.removeValue(forKey: entry.id)
+            }
+            let url: URL
+            switch source {
+            case let .archive(ref, _):
+                let folder = try workspace().appendingPathComponent(UUID().uuidString)
+                url = try await withTaskCancellationHandler {
+                    try await Task.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
+                } onCancel: { meter.cancel() }
+            case .photos:
+                let folder = try workspace().appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                url = try await withTaskCancellationHandler {
+                    try await PhotosAccess.export(entry, into: folder, meter: meter)
+                } onCancel: { meter.cancel() }
+            case let .share(server, path):
+                // A file on a Windows share is downloaded once, then opens like any other file.
+                let folder = try workspace().appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let target = folder.appendingPathComponent(try safeName(entry.name))
+                try await withTaskCancellationHandler {
+                    try await Transfer.download(entry, server: server, from: path, to: target, meter: meter)
+                } onCancel: { meter.cancel() }
+                url = target
+            default:
+                guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
+                if entry.inCloud && !downloadedIDs.contains(entry.id) {
+                    // A coordinated read waits for iCloud to download the file.
+                    try await Task.detached {
+                        try? Files.fm.startDownloadingUbiquitousItem(at: local)
+                        try Files.read(local) { _ in }
+                    }.value
+                    outcome.downloaded = true
+                    downloadedIDs.insert(entry.id)
+                }
+                url = local
+            }
+            guard !closed, !meter.isCancelled else { throw CancellationError() }
+            prepared[entry.id] = url
+            return url
+        }
+        inFlight[entry.id] = task
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            meter.cancel()
+            task.cancel()
+        }
     }
 
     // What Send copies. A photo or archive file already prepared for viewing is sent from there,
@@ -207,7 +259,8 @@ final class ViewerModel: ObservableObject {
     }
 
     func editableTarget(for entry: Entry) -> (url: URL, keep: AnyObject?)? {
-        guard !entry.isFolder, !entry.inCloud, PlainTextFile.canEdit(entry.name),
+        let isLocalNow = !entry.inCloud || downloadedIDs.contains(entry.id)
+        guard !entry.isFolder, isLocalNow, PlainTextFile.canEdit(entry.name),
               (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return nil }
         switch source {
         case let .folder(grant, folder):
@@ -235,14 +288,25 @@ final class ViewerModel: ObservableObject {
     private func workspace() throws -> URL {
         if let scratch { return scratch }
         let made = try Files.workspace()
+        Files.protectWorkspace(made)
         scratch = made
         return made
     }
     func cleanup() {
+        closed = true
+        for meter in activeMeters.values { meter.cancel() }
+        activeMeters.removeAll()
+        let pending = Array(inFlight.values)
+        for task in pending { task.cancel() }
+        inFlight.removeAll()
+        prepared.removeAll()
         guard let scratch else { return }
         self.scratch = nil
-        prepared.removeAll()
-        Task.detached { try? FileManager.default.removeItem(at: scratch) }
+        Task.detached {
+            for task in pending { _ = try? await task.value }
+            Files.releaseWorkspace(scratch)
+            try? FileManager.default.removeItem(at: scratch)
+        }
     }
 }
 
@@ -255,8 +319,8 @@ struct SharedFile: Identifiable {
 struct ViewerView: View {
     @StateObject private var model: ViewerModel
     @ObservedObject private var other: Pane
+    @ObservedObject private var transfers: TransferCenter
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var transfers = TransferCenter()
     @State private var sent = Set<String>()
     @State private var problem: String?
     @State private var showingInfo = false
@@ -264,9 +328,10 @@ struct ViewerView: View {
     @State private var preparingShare = false
     @State private var editing: TextEditorRequest?
 
-    init(request: ViewerRequest, other: Pane) {
+    init(request: ViewerRequest, other: Pane, transfers: TransferCenter) {
         _model = StateObject(wrappedValue: ViewerModel(request))
         _other = ObservedObject(wrappedValue: other)
+        _transfers = ObservedObject(wrappedValue: transfers)
     }
 
     private var entry: Entry { model.current }
@@ -429,6 +494,7 @@ struct PagerView: UIViewControllerRepresentable {
 enum PageContent {
     case file(URL)
     case text(PlainTextDocument, Bool)
+    case markdown(PlainTextDocument, String)
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
@@ -502,6 +568,8 @@ final class PageController: UIViewController {
             embed(preview)
         case let .text(doc, mono):
             embed(TextPreviewController(document: doc, monospaced: mono))
+        case let .markdown(doc, html):
+            embed(MarkdownPreviewController(document: doc, html: html))
         case let .image(image):
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):
@@ -511,6 +579,8 @@ final class PageController: UIViewController {
         case let .model(model, folder):
             embed(Model3DViewController(content: model, folder: folder))
         case let .video(item):
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
             let controller = AVPlayerViewController()
             let player = AVPlayer(playerItem: item)
             controller.player = player

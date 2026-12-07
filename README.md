@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.16.27 (build 27)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.17.33 (build 33)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -33,7 +33,8 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Selected files | Single files chosen with **Browse Files locations**, for this session. |
 | Photos | The photo library in folders: All, Pictures, Videos, Screenshots, Others and your albums. |
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
-| Archive | A ZIP, RAR, TAR, TGZ or ISO file, opened read-only. |
+| SFTP server | A remote SSH/SFTP server opened from **⚙︎ → SFTP connection…**, with trusted host-key verification and upload/download to **App files**. |
+| Archive | A ZIP, RAR, TAR, TGZ or ISO file opened read-only (plus local `.7z` and password-protected `.7z`/`.zip` extraction via **Extract here** / **Extract with password…**). |
 
 What you can do in each:
 
@@ -44,6 +45,7 @@ What you can do in each:
 | Selected files | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Photos | ✅ | ✅ ³ | ❌ | ✅ ⁴ | ❌ | ❌ | ✅ |
 | Windows share | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| SFTP server | ✅ ⁶ | ✅ ⁶ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Archive | ✅ ⁵ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 
 1. Paste and New folder act on the top level. Inside an added app folder, the pane works like a Files folder.
@@ -51,12 +53,13 @@ What you can do in each:
 3. Images and videos only. Pasting into an album folder also adds them to that album.
 4. iOS asks you to confirm. With iCloud Photos on, they're deleted on your other devices too.
 5. Copy then Paste unpacks only the selected items.
+6. Downloads into **App files** and uploads from **App files** or Files via **⚙︎ → SFTP connection…**.
 
 ### On My iPhone and iCloud Drive
 
 - Choose **On My iPhone** or **iCloud Drive** in a pane's location menu. The first time, tap **Open the top of On My iPhone** (or iCloud Drive) and press **Open** at the top level in Files.
 - iOS gives an app only the items stored directly at that top level. Each app's folder (in iCloud Drive, for example Pages) is a separate grant, so tap **Add app folders** and tick the ones you want, several at a time when the picker allows.
-- Both panes share the list, and it stays after a relaunch. Long-press an added folder for **Rename in list** or **Remove from list**. Neither changes the folder itself.
+- Both panes share the list, and it stays after a relaunch. If iOS supplies only the name `Documents`, NewExplorer offers an optional friendly display name with a small contents preview. Long-press an added folder for **Rename in list** or **Remove from list**. The larger rename sheet changes only the saved shortcut name, not the folder or its permissions.
 - iCloud files that aren't downloaded show a cloud icon and download when you open or copy them.
 
 ### Files folders and single files
@@ -150,8 +153,14 @@ What you can do in each:
 - Copies go straight into the destination under a hidden `.NX-` name and get their real name when complete. On the same drive, files are cloned instantly; elsewhere they're copied in 4 MB chunks.
 - When a name is taken, choose **Replace**, **Keep both** (adds a number) or **Skip**, the same for all remaining items, or **Stop**. Replace keeps the old item as a hidden backup until the new one has its name, so a dropped connection doesn't lose it.
 - If a paste fails, or you cancel or stop it, the clipboard keeps only the items that weren't finished, and **Paste here** carries on from there.
-- The bar under the panes shows MB and percent and has **Cancel**. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
+- The bar under the panes shows MB, percent, rolling effective transfer speed and estimated time remaining when the byte total is known. It has **Cancel** and suppresses the ETA during a conflict, stall or unknown-size operation. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
 - Long-press an item for **Send to** *(the other pane's address)*, **Share**, **Info**, **Rename**, **Delete…**, **Extract here** and **Create ZIP**. Send isn't offered when the other pane shows Photos, iCloud Drive, Selected files, an archive or the item's own folder.
+
+### SMB speed test
+
+- Connect to a writable Windows share in either pane, open the pane's ⋯ menu and select **SMB speed test…**. Choose 16, 32, 64 or 128 MiB and start.
+- The benchmark uploads and downloads random data through the existing SMB connection, verifies the round-trip SHA-256 and deletes its own temporary file. Cancel is available; if cleanup is interrupted, reopen the same shared folder with the same account to reconcile the journal.
+- Results report each direction in MB/s and Mbps. This measures effective SMB throughput, including storage/cache and protocol overhead, not raw Wi-Fi or internet speed. Compare with a separate LAN benchmark under the same conditions.
 
 ### Archives
 
@@ -245,10 +254,10 @@ Keep the same bundle ID for every update. iOS treats a different bundle ID as a 
 
 The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
 
-1. It prepares the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
+1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main` and `dev/v0.16.0`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.16.24-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the artifact **Newexplorer-v0.17.33-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -256,7 +265,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SFTP client and Manifold + Clipper2 CSG sources.
+1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SMB client, SFTP client and Manifold + Clipper2 CSG sources.
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -272,7 +281,7 @@ Notes:
 - `Scripts/generate_project.py` generates the Xcode project, so make lasting project changes there. Running it again overwrites `project.pbxproj`.
 - The version and build numbers are set in `Scripts/generate_project.py` and checked by `Scripts/package_ipa.py`.
 - Xcode resolves these Swift packages:
-  - AMSMB2 4.0.3 for Windows shares (LGPL-2.1)
+  - AMSMB2 4.0.3 (patched with credit-aware pipelining, Apple CommonCrypto AES-CMAC/CCM batching and diagnostic tracing via `Scripts/prepare_amsmb2.sh`) for Windows shares (LGPL-2.1)
   - ZIPFoundation 0.9.20 for making ZIPs (MIT)
   - LibArchive 0.1.6 for reading archives (BSD)
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
@@ -291,7 +300,7 @@ Notes:
   - the On My iPhone and iCloud Drive lists and their deletes, and picked files
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
-  - share paths, case-only renames, and two connections to the same share
+  - share paths, case-only renames, SMB engine settings, mock SMB transfer/benchmark/recovery flows and two connections to the same share
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
@@ -313,6 +322,50 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.17.33 (build 33)
+
+- **Formatted Markdown (`.md`) preview**:
+  - `.md`, `.markdown`, `.mdown`, `.mkd` and `.mkdn` files now open in a formatted offline Markdown viewer with full GitHub-Flavored Markdown (GFM) support: horizontally scrollable tables (with alignment, escaped pipes, pipes inside inline code and `<br>` breaks), headings with anchor links, fenced and indented code blocks with language badges, nested lists and task checkboxes, blockquotes and GitHub callout alerts, YAML frontmatter cards, inline bold/italic/strikethrough with intraword-underscore preservation, reference and bare links, local relative image embedding, native Light/Dark Mode styling and Find-in-page.
+  - Adds a **Preview | Raw** switch in the status bar while keeping the toolbar **Edit** button and atomic text editor (refreshing the formatted view on save).
+  - Hardened with JavaScript disabled, strict Content Security Policy and external link routing so untrusted Markdown files cannot run scripts or fetch remote resources.
+
+### 0.17.32 (build 32)
+
+- **SMB, transfer diagnostics & networking fixes**:
+  - **Compare SMB read sizes** now runs both the 512 KiB and server-maximum passes through the active SMB engine (including pipelined chunk-size capping and detailed call/request/peak-inflight timings) instead of mixing Pipelined vs Legacy.
+  - Hardened pipelined SMB transfers against oversized server I/O counts and zero-credit deadlocks, fixed lock-gap races when invalidating broken sessions, zeroized failed AES-CCM encryptions, and added automatic SMB share reconnection so recovery and refreshes succeed after a dropped pipelined transfer.
+  - Fixed `TransferRate` stall-recovery spikes, excluded conflict-prompt wait time and metadata-only moves from average transfer speed, preserved benchmark run errors if cleanup also fails, added a fast 10 s connect timeout to **Test LAN connection** (with corrected `py -3 Scripts/lan_peer.py` hint), improved Find Devices over USB-C Ethernet and first-time Local Network permission prompts, and added SFTP cancellation, relaxed file-type detection, and coordinated iCloud uploads.
+- **Files, viewer, iCloud, search, favorites, archives & text editor fixes**:
+  - Replaced SwiftUI's smart-quote `TextEditor` with a code-safe `UITextView` (`smartQuotesType = .no`, `smartDashesType = .no`) with debounced stats and POSIX permission/creation-date preservation on save.
+  - Fixed symlink path normalization across Storage review, breadcrumbs and subfolder search; extended folder-grant lifetimes through SHA-256 hashing; hardened SMB/local tree copies and ZIP creation against symlinks, `.NX-` staging files, and nested undownloaded iCloud stubs.
+  - Protected active viewer, share, OpenSCAD export and Inbox archive temp workspaces from **Clear temporary transfer files**, cleaned up Inbox archive temp folders when closed, deduplicated subfolder search results by canonical path, skipped unreadable SMB subfolders during search/Info, deduplicated Files favorites and saved shares cleanly without overwriting **Reopen**, matched **Delete selected…** to visible filtered items, enabled audio playback with the silent switch on, deduplicated/cancelled viewer downloads, made **ⓘ Info** hashing and Photos export genuinely cancellable, and tightened single-line rename / New folder inputs.
+- **OpenSCAD, CAD Inspector, 3D models & DXF fixes**:
+  - Eliminated the `SCADEnv` closure retain cycle on every `.scad` evaluation, fixed `for(...)` / `{ ... }` grouping inside `difference()` and `intersection()`, propagated dynamic `$`-variables into `children()`, fixed `-2^2` precedence, `cylinder(h, r, center)`, `linear_extrude` positional args, `$preview = false` on STL export, STL/C++ cancellation, and Customizer continuation/deduplication/negative-slider input/save-conflict recovery.
+  - Fixed concave `polyhedron` triangulation, overlapping variable-font glyph rendering (`NonZero` fill rule), Z-translated 2D shapes staying 2D, OCCT thread locking and mirrored 2D face orientation, CAD Inspector isolation/deselection, 3MF XML size limits, zero-overhead sequential 3D index buffers, and DXF `230`-only normals and CR-only line endings.
+
+### 0.17.31 (build 31)
+
+- **Fast pipelined SMB transfers (`Pipelined (Fast)` engine, Milestone 1 / Option A)**:
+  - Replaces sequential 8 MiB stop-and-wait SMB reads and writes with credit-aware pipelining (`1 MiB` target chunks, up to 8 concurrent requests in flight / 8 MiB window, overlapped background disk I/O via POSIX `pread`/`pwrite`, and zero-copy scatter-gather SMB3 AES-128-CMAC signing using a reused CommonCrypto `CCCryptorRef` plus reused ECB cryptor for AES-128-CCM).
+  - Introduces the `SMBBackend` protocol abstraction and a selectable **SMB engine** (`Pipelined (Fast)` default vs `Legacy (8 MiB)` for direct A/B comparison) in **⚙︎**, **Connect to Windows**, and **SMB speed test**, while keeping Build 29/30's session & timing diagnostics and read-size comparison intact.
+  - Preserves `ShareRecovery` staging and cancellation semantics, draining in-flight chunks and closing remote handles cleanly on cancel, and appends average transfer speed to completion banners.
+
+### 0.17.30 (build 30)
+
+- In a Windows share, open the pane menu → **SMB speed test**, select **32 MiB**, enable **Compare SMB read sizes** and start. One upload stages a random file. Four downloads reuse it with two request sizes in balanced order. Compare elapsed seconds and the largest completed read in **Request timings**. The cap is 512 KiB or the negotiated maximum, whichever is smaller. The ordinary speed test and file copies continue to use the negotiated maximum.
+- Each download has an independent SHA-256 check outside the timed interval. Read times include file opening, local writes and close. The server may serve cached data. One outstanding read per pass isolates the effect of request size.
+
+### 0.17.29 (build 29)
+- Ordinary file and folder Rename now uses a sheet. Both rename editors give the text room above and below its baseline and wrap long names.
+- SMB speed test reports transfer call counts, session settings, local stream time, SMB call time and final flush. Request counts describe application calls. Wire-level limits may reduce a request.
+- To compare raw TCP throughput on the same LAN, run `py -3 Scripts/lan_peer.py` on the Windows share host, then select **Test LAN connection** in the SMB speed test. The peer listens on TCP 49729 until Ctrl+C. It transfers memory buffers and accepts no file paths. Repeat at 32 and 128 MiB and compare whole-run speeds in each direction.
+
+### 0.17.28 (build 28)
+
+- Live effective transfer rate and rolling countdown for known-size copy/move operations; conflict, stall and finalization states.
+- Bidirectional SMB benchmark using the same upload/download implementation, random temporary payload, SHA-256 verification and durable cleanup journal.
+- Improved app-folder name lookup, optional aliases for unidentified Documents folders, larger rename sheet with contents preview and independent saved shortcut identities.
 
 ### 0.16.27 (build 27)
 

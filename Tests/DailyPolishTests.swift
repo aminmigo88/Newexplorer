@@ -528,3 +528,128 @@ final class DailyPolishTests: XCTestCase {
         XCTAssertEqual(parts.last, build, "Expected CFBundleShortVersionString (\(shortVersion ?? "nil")) to end with CFBundleVersion (\(build ?? "nil"))")
     }
 }
+
+
+extension DailyPolishTests {
+    func testBenchmarkStageCleansUpOnSuccessAndFailure() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let recovery = ShareRecovery(directory: root)
+        let server = try Share(host: "nas", share: "work", user: "fixture", password: "pw")
+        let folder = ShareFolder(server, "/")
+        let remote = BenchmarkMock()
+        let value = try await recovery.withBenchmarkStage(in: folder, remote: remote) { stage in
+            await remote.add(stage)
+            return 42
+        }
+        XCTAssertEqual(value, 42)
+        let namesAfter = try await remote.names()
+        XCTAssertEqual(namesAfter, ["keep.txt"])
+        do {
+            let _: Bool = try await recovery.withBenchmarkStage(in: folder, remote: remote) { stage in
+                await remote.add(stage)
+                throw CancellationError()
+            }
+            XCTFail("Cancelled test must not succeed")
+        } catch is CancellationError {}
+        let namesAfterCancel = try await remote.names()
+        XCTAssertEqual(namesAfterCancel, ["keep.txt"])
+        XCTAssertTrue(try Files.fm.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    private actor BenchmarkMock: RecoveryDirectory {
+        var items = Set(["keep.txt"])
+        var disconnected = false
+        func names() async throws -> [String] { items.sorted() }
+        func rename(_ from: String, to: String) async throws { throw ExplorerError("Unexpected rename") }
+        func remove(_ name: String) async throws {
+            if disconnected { throw ExplorerError("Disconnected") }
+            items.remove(name)
+        }
+        func add(_ name: String) { items.insert(name) }
+        func setDisconnected(_ value: Bool) { disconnected = value }
+    }
+
+    func testBenchmarkReadSizeOrderAndIndependentVerification() async throws {
+        typealias Size = Transfer.BenchmarkReadSize
+        XCTAssertEqual(Size.passes(compare: false, smallFirst: true), [.negotiated])
+        XCTAssertEqual(Size.passes(compare: true, smallFirst: true), [.small, .negotiated, .negotiated, .small])
+        let passes = Size.passes(compare: true, smallFirst: false)
+        XCTAssertEqual(passes, [.negotiated, .small, .small, .negotiated])
+        XCTAssertNil(Size.negotiated.limit)
+        XCTAssertEqual(Size.small.limit, 524_288)
+
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let target = root.appendingPathComponent("download")
+        let data = Data("benchmark bytes".utf8)
+        let digest = SHA256.hash(data: data)
+        let samples = try await Transfer.verifiedBenchmarkReads(passes: passes, target: target, expected: digest,
+                                                                meter: TransferMeter()) { _, pass in
+            XCTAssertFalse(Files.fm.fileExists(atPath: target.path))
+            try data.write(to: target)
+            return Double(pass)
+        }
+        XCTAssertEqual(samples.map(\.size), passes)
+        XCTAssertEqual(samples.map(\.seconds), [1, 2, 3, 4])
+        XCTAssertFalse(Files.fm.fileExists(atPath: target.path))
+
+        var lastPass = 0
+        do {
+            _ = try await Transfer.verifiedBenchmarkReads(passes: passes, target: target, expected: digest,
+                                                         meter: TransferMeter()) { _, pass in
+                lastPass = pass
+                try (pass == 3 ? Data(repeating: 0, count: data.count) : data).write(to: target)
+                return 1
+            }
+            XCTFail("An equal-length corrupt third download must invalidate the comparison")
+        } catch let error as ExplorerError {
+            XCTAssertTrue(error.localizedDescription.contains("SHA-256"))
+        }
+        XCTAssertEqual(lastPass, 3)
+    }
+
+    func testBenchmarkRandomPayloadDigestAndCancellation() throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let file = root.appendingPathComponent("data")
+        let meter = TransferMeter()
+        let count: Int64 = 1_048_579
+        let hash = try Transfer.benchmarkPayload(at: file, bytes: count, meter: meter)
+        XCTAssertEqual(Int64(try Data(contentsOf: file).count), count)
+        XCTAssertEqual(hash, try Transfer.benchmarkDigest(at: file, meter: meter))
+        XCTAssertNotEqual(hash, SHA256.hash(data: Data(repeating: 0, count: Int(count))))
+        meter.cancel()
+        XCTAssertThrowsError(try Transfer.benchmarkDigest(at: file, meter: meter))
+    }
+}
+
+
+extension DailyPolishTests {
+    func testBenchmarkCleanupRecoversAfterDisconnection() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let recovery = ShareRecovery(directory: root)
+        let server = try Share(host: "nas", share: "work", user: "fixture", password: "pw")
+        let folder = ShareFolder(server, "/")
+        let remote = BenchmarkMock()
+        do {
+            let _: Int = try await recovery.withBenchmarkStage(in: folder, remote: remote) { stage in
+                await remote.add(stage)
+                await remote.setDisconnected(true)
+                return 1
+            }
+            XCTFail("A pending cleanup must not be reported as successful")
+        } catch is ExplorerError {}
+        let pending = try await remote.names()
+        XCTAssertEqual(pending.count, 2)
+        XCTAssertTrue(pending.contains { $0.hasPrefix(".NX-") })
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: root.path).count, 1)
+        await remote.setDisconnected(false)
+        let relaunched = ShareRecovery(directory: root)
+        try await relaunched.recover(in: folder, remote: remote)
+        let recovered = try await remote.names()
+        XCTAssertEqual(recovered, ["keep.txt"])
+        XCTAssertTrue(try Files.fm.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+}

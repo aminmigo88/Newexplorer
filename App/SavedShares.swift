@@ -7,7 +7,8 @@ struct SavedShare: Codable, Hashable, Identifiable {
     let user: String
     // The PC's name, such as MSI, when it is known; shown instead of an IP address.
     var name: String? = nil
-    var id: String { user + "@" + host + "/" + share }
+    var id: String { user.lowercased() + "@" + host.lowercased() + "/" + share.lowercased() }
+    fileprivate var legacyID: String { user + "@" + host + "/" + share }
     var title: String { (name ?? host) + "/" + share }
 }
 
@@ -22,13 +23,18 @@ final class SavedShares: ObservableObject {
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.storeKey),
            let list = try? JSONDecoder().decode([SavedShare].self, from: data) {
-            all = list
+            var seen = Set<String>()
+            all = list.filter { seen.insert($0.id).inserted }
         }
     }
 
     // The share is listed even if the Keychain refuses the password; it then asks for it when opened.
     @discardableResult
     func remember(_ share: SavedShare, password: String) -> Bool {
+        for existing in all where existing.id == share.id && existing.legacyID != share.id {
+            Keychain.remove(account: existing.legacyID)
+        }
+        if share.legacyID != share.id { Keychain.remove(account: share.legacyID) }
         let stored = Keychain.set(password, account: share.id)
         all.removeAll { $0.id == share.id }
         all.append(share)
@@ -36,7 +42,9 @@ final class SavedShares: ObservableObject {
         persist()
         return stored
     }
-    func password(for share: SavedShare) -> String? { Keychain.get(account: share.id) }
+    func password(for share: SavedShare) -> String? {
+        Keychain.get(account: share.id) ?? (share.legacyID != share.id ? Keychain.get(account: share.legacyID) : nil)
+    }
     // Keeps a PC name learned later, such as from a NetBIOS answer, without touching the password.
     func update(_ share: SavedShare) {
         guard let index = all.firstIndex(where: { $0.id == share.id }) else { return }
@@ -44,14 +52,19 @@ final class SavedShares: ObservableObject {
         persist()
     }
     func forget(_ share: SavedShare) {
+        for existing in all where existing.id == share.id && existing.legacyID != share.id {
+            Keychain.remove(account: existing.legacyID)
+        }
         Keychain.remove(account: share.id)
+        if share.legacyID != share.id { Keychain.remove(account: share.legacyID) }
         all.removeAll { $0.id == share.id }
         persist()
     }
     func match(_ server: Share) -> SavedShare? {
         all.first {
             $0.host.caseInsensitiveCompare(server.host) == .orderedSame
-                && $0.share.caseInsensitiveCompare(server.name) == .orderedSame && $0.user == server.user
+                && $0.share.caseInsensitiveCompare(server.name) == .orderedSame
+                && $0.user.caseInsensitiveCompare(server.user) == .orderedSame
         }
     }
     private func persist() {

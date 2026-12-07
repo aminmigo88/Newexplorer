@@ -25,6 +25,31 @@ enum Files {
         return try result.get()
     }
 
+    private static let workspaceLock = NSLock()
+    private static var protectedWorkspaces: [String: Int] = [:]
+
+    static func protectWorkspace(_ url: URL) {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        workspaceLock.lock()
+        protectedWorkspaces[key, default: 0] += 1
+        workspaceLock.unlock()
+    }
+    static func releaseWorkspace(_ url: URL) {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        workspaceLock.lock()
+        if let count = protectedWorkspaces[key] {
+            if count <= 1 { protectedWorkspaces.removeValue(forKey: key) }
+            else { protectedWorkspaces[key] = count - 1 }
+        }
+        workspaceLock.unlock()
+    }
+    static func isProtectedWorkspace(_ url: URL) -> Bool {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        workspaceLock.lock()
+        defer { workspaceLock.unlock() }
+        return (protectedWorkspaces[key] ?? 0) > 0
+    }
+
     static func workspace() throws -> URL {
         let url = fm.temporaryDirectory.appendingPathComponent("NX-" + UUID().uuidString)
         try fm.createDirectory(at: url, withIntermediateDirectories: false)
@@ -33,22 +58,59 @@ enum Files {
     // On the same volume files are cloned, which is instant and takes no extra space.
     // Across volumes, such as a USB drive, they are streamed in chunks so progress and Cancel work.
     static func copyTree(_ source: URL, to target: URL, clone: Bool = true, meter: TransferMeter? = nil) throws {
+        try copyTreeNode(source, to: target, clone: clone, meter: meter, isRoot: true)
+    }
+    private static func copyTreeNode(_ source: URL, to target: URL, clone: Bool, meter: TransferMeter?, isRoot: Bool) throws {
         try meter?.check()
-        let info = try source.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey])
-        guard info.isSymbolicLink != true else { throw ExplorerError("Copying symbolic links is unsupported.") }
+        let rawName = source.lastPathComponent
+        if let realName = Directory.cloudStubName(rawName) {
+            let realURL = source.deletingLastPathComponent().appendingPathComponent(realName)
+            try? fm.startDownloadingUbiquitousItem(at: realURL)
+            try read(realURL) { coordinated in
+                try copyTreeNode(coordinated, to: target, clone: clone, meter: meter, isRoot: isRoot)
+            }
+            return
+        }
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
+        let info = try source.resourceValues(forKeys: keys)
+        if info.isSymbolicLink == true {
+            if isRoot { throw ExplorerError("Copying symbolic links is unsupported.") }
+            return
+        }
         if info.isDirectory == true {
             try fm.createDirectory(at: target, withIntermediateDirectories: false)
-            for item in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
-                try copyTree(item, to: target.appendingPathComponent(try safeName(item.lastPathComponent)), clone: clone, meter: meter)
+            let items = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
+            var seen = Set<String>()
+            let realItems = items.filter { Directory.cloudStubName($0.lastPathComponent) == nil }
+            let stubItems = items.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
+            for item in realItems + stubItems {
+                let name = item.lastPathComponent
+                if name.hasPrefix(".NX-") { continue }
+                let logical = Directory.cloudStubName(name) ?? name
+                guard seen.insert(logical.lowercased()).inserted else { continue }
+                try copyTreeNode(item, to: target.appendingPathComponent(try safeName(logical)), clone: clone, meter: meter, isRoot: false)
             }
         } else if info.isRegularFile == true {
-            if clone {
+            if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                try? fm.startDownloadingUbiquitousItem(at: source)
+                try read(source) { coordinated in
+                    if clone {
+                        try fm.copyItem(at: coordinated, to: target)
+                        let size = (try? coordinated.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? info.fileSize ?? 0
+                        meter?.add(Int64(size))
+                    } else {
+                        try streamCopy(coordinated, to: target, meter: meter)
+                    }
+                }
+            } else if clone {
                 try fm.copyItem(at: source, to: target)
                 meter?.add(Int64(info.fileSize ?? 0))
             } else {
                 try streamCopy(source, to: target, meter: meter)
             }
-        } else { throw ExplorerError("Unsupported file type.") }
+        } else if isRoot {
+            throw ExplorerError("Unsupported file type.")
+        }
     }
     static func streamCopy(_ source: URL, to target: URL, meter: TransferMeter?) throws {
         guard fm.createFile(atPath: target.path, contents: nil) else { throw ExplorerError("Couldn’t create “\(target.lastPathComponent)”.") }
@@ -233,21 +295,39 @@ enum Files {
         defer { try? fm.removeItem(at: scratch) }
         let output = scratch.appendingPathComponent(name)
         let archive = try Archive(url: output, accessMode: .create)
+        let childKeys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey]
         for item in items {
-            // A coordinated read waits for an item still in iCloud to download.
-            try read(item) { (_: URL) throws -> Void in
-                let base = item.deletingLastPathComponent()
-                let info = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            // Trigger iCloud download and read through the coordinated URL.
+            try? fm.startDownloadingUbiquitousItem(at: item)
+            try read(item) { coordinated in
+                let base = coordinated.deletingLastPathComponent()
+                let info = try coordinated.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard info.isSymbolicLink != true else { return }
-                try archive.addEntry(with: item.lastPathComponent, relativeTo: base, compressionMethod: .deflate)
+                try archive.addEntry(with: coordinated.lastPathComponent, relativeTo: base, compressionMethod: .deflate)
                 guard info.isDirectory == true,
-                      let walker = fm.enumerator(at: item, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return }
-                let root = item.resolvingSymlinksInPath().path
+                      let walker = fm.enumerator(at: coordinated, includingPropertiesForKeys: childKeys) else { return }
+                let root = coordinated.standardizedFileURL.resolvingSymlinksInPath().path
+                var seen = Set<String>()
                 for case let child as URL in walker {
-                    if (try? child.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
-                    let full = child.resolvingSymlinksInPath().path
-                    guard full.hasPrefix(root + "/") else { continue }
-                    let relative = item.lastPathComponent + "/" + full.dropFirst(root.count + 1)
+                    let raw = child.lastPathComponent
+                    if raw.hasPrefix(".NX-") { continue }
+                    let target: URL
+                    if let realName = Directory.cloudStubName(raw) {
+                        target = child.deletingLastPathComponent().appendingPathComponent(realName)
+                        try? fm.startDownloadingUbiquitousItem(at: target)
+                        try read(target) { _ in }
+                    } else {
+                        target = child
+                    }
+                    let childInfo = try? target.resourceValues(forKeys: Set(childKeys))
+                    if childInfo?.isSymbolicLink == true { continue }
+                    if childInfo?.ubiquitousItemDownloadingStatus == .notDownloaded {
+                        try? fm.startDownloadingUbiquitousItem(at: target)
+                        try read(target) { _ in }
+                    }
+                    let full = target.standardizedFileURL.resolvingSymlinksInPath().path
+                    guard full.hasPrefix(root + "/"), seen.insert(full.lowercased()).inserted else { continue }
+                    let relative = coordinated.lastPathComponent + "/" + full.dropFirst(root.count + 1)
                     try archive.addEntry(with: relative, relativeTo: base, compressionMethod: .deflate)
                 }
             }
@@ -312,47 +392,51 @@ struct ScanReport {
     }
 
     static func scan(_ roots: [ScanRoot]) throws -> ScanReport {
-        var report = ScanReport()
-        var sizes: [Int64: [(display: String, url: URL)]] = [:]
-        var allFiles: [RankedFile] = []
-        var visitedFiles = Set<String>()
-        var visitedDirs = Set<String>()
+        let grants = roots.map(\.grant)
+        return try withExtendedLifetime(grants) {
+            var report = ScanReport()
+            var sizes: [Int64: [(display: String, url: URL)]] = [:]
+            var allFiles: [RankedFile] = []
+            var visitedFiles = Set<String>()
+            var visitedDirs = Set<String>()
 
-        func makeDisplayPath(label: String, relative: String, rootIndex: Int) -> String {
-            let base = label.isEmpty ? relative : (relative.isEmpty ? label : label + "/" + relative)
-            if report.locations[base] == nil {
-                report.locations[base] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
-                return base
-            }
-            var n = 2
-            while true {
-                let disambiguated = label.isEmpty ? "\(relative) (\(n))" : "\(label) (\(n))/\(relative)"
-                if report.locations[disambiguated] == nil {
-                    report.locations[disambiguated] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
-                    return disambiguated
+            func makeDisplayPath(label: String, relative: String, rootIndex: Int) -> String {
+                let base = label.isEmpty ? relative : (relative.isEmpty ? label : label + "/" + relative)
+                if report.locations[base] == nil {
+                    report.locations[base] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
+                    return base
                 }
-                n += 1
+                var n = 2
+                while true {
+                    let disambiguated = label.isEmpty ? "\(relative) (\(n))" : "\(label) (\(n))/\(relative)"
+                    if report.locations[disambiguated] == nil {
+                        report.locations[disambiguated] = ItemLocation(rootIndex: rootIndex, relativePath: relative)
+                        return disambiguated
+                    }
+                    n += 1
+                }
             }
-        }
 
-        for (rootIndex, scanRoot) in roots.enumerated() {
-            try withExtendedLifetime(scanRoot.grant) {
+            for (rootIndex, scanRoot) in roots.enumerated() {
+                try Task.checkCancellation()
                 try Files.read(scanRoot.url) { coordinatedRoot in
-                    let baseRoot = coordinatedRoot.standardizedFileURL
+                    let baseRoot = coordinatedRoot.standardizedFileURL.resolvingSymlinksInPath()
                     let baseCount = baseRoot.pathComponents.count
                     func relative(_ url: URL) -> String {
-                        url.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/")
+                        url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.dropFirst(baseCount).joined(separator: "/")
                     }
                     func collect(_ directory: URL) throws {
+                        try Task.checkCancellation()
                         let canonicalDir = directory.standardizedFileURL.resolvingSymlinksInPath().path
                         guard visitedDirs.insert(canonicalDir).inserted else { return }
                         let contents = try Files.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Directory.keys))
-                        if contents.isEmpty && directory.standardizedFileURL != baseRoot {
+                        if contents.isEmpty && canonicalDir != baseRoot.path {
                             let rel = relative(directory)
                             let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
                             report.emptyFolders.append(display)
                         }
                         for url in contents {
+                            try Task.checkCancellation()
                             let rawName = url.lastPathComponent
                             if rawName.hasPrefix(".NX-") || Files.samePath(url, Incoming.inbox) { continue }
                             if Directory.cloudStubName(rawName) != nil {
@@ -376,36 +460,44 @@ struct ScanReport {
                                     sizes[byteCount, default: []].append((display, url))
                                     allFiles.append(RankedFile(path: display, bytes: byteCount, date: info.contentModificationDate))
                                 }
+                            } catch is CancellationError {
+                                throw CancellationError()
                             } catch { report.skipped += 1 }
                         }
                     }
                     try collect(baseRoot)
                 }
             }
-        }
 
-        report.largestFiles = Array(allFiles.sorted {
-            if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
-            return $0.path.localizedStandardCompare($1.path) == .orderedAscending
-        }.prefix(largestLimit))
+            report.largestFiles = Array(allFiles.sorted {
+                if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+                return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }.prefix(largestLimit))
 
-        var pairedGroups: [([String], Int64)] = []
-        for (size, candidates) in sizes where candidates.count > 1 {
-            var hashes: [Data: [String]] = [:]
-            for candidate in candidates {
-                do { hashes[Data(try Files.digest(candidate.url)), default: []].append(candidate.display) }
-                catch { report.skipped += 1 }
+            var pairedGroups: [([String], Int64)] = []
+            for (size, candidates) in sizes where candidates.count > 1 {
+                try Task.checkCancellation()
+                var hashes: [Data: [String]] = [:]
+                for candidate in candidates {
+                    try Task.checkCancellation()
+                    do {
+                        let hash = try Files.read(candidate.url) { try Files.digest($0) }
+                        hashes[Data(hash), default: []].append(candidate.display)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch { report.skipped += 1 }
+                }
+                for matches in hashes.values where matches.count > 1 {
+                    pairedGroups.append((matches.sorted(), size))
+                    report.reclaimable += size * Int64(matches.count - 1)
+                }
             }
-            for matches in hashes.values where matches.count > 1 {
-                pairedGroups.append((matches.sorted(), size))
-                report.reclaimable += size * Int64(matches.count - 1)
-            }
+            pairedGroups.sort { $0.0[0] < $1.0[0] }
+            report.groups = pairedGroups.map(\.0)
+            report.groupSizes = pairedGroups.map(\.1)
+            report.emptyFolders.sort()
+            return report
         }
-        pairedGroups.sort { $0.0[0] < $1.0[0] }
-        report.groups = pairedGroups.map(\.0)
-        report.groupSizes = pairedGroups.map(\.1)
-        report.emptyFolders.sort()
-        return report
     }
 
     static func looksLikeDuplicateCopyName(_ path: String) -> Bool {

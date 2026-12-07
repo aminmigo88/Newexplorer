@@ -7,3 +7,10 @@ Trace failures through the production entry point. Preserve files on failure or 
 Update HANDOVER.md with decisions, evidence, open issues and the next check. Report simulator, package validation, performance measurements and physical device results separately. Device target is iPhone 17 Pro Max, iOS 27.2.1, signed with KravaSigner. Keep signing material and credentials out of git.
 
 For archive changes, exercise both wrong and correct passwords, inspect extracted bytes, read libarchive entry paths as UTF-8 (`archive_entry_pathname_utf8` with `LC_CTYPE` set to UTF-8) and test non-ASCII entry names under `LC_CTYPE = "C"`. For SFTP changes, verify host keys before sending credentials and preserve destination files on transfer failure.
+
+
+For SMB benchmark changes, use random bounded payloads, measure directions separately, verify the round-trip digest, never replace user files, and keep cleanup recoverable after an interrupted session. Distinguish SMB throughput from raw LAN speed. App-folder naming must never change grants, physical folders or existing manual aliases.
+
+For SMB timing changes, verify the pinned AMSMB2 patch and compare same-direction whole-run timings with the independent LAN peer.
+
+For SMB read-size comparisons, use the same payload and session, verify each pass separately, and compare whole-download times. Record the actual returned size because SMB credits can shorten a read.

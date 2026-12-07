@@ -23,8 +23,13 @@ enum DeepSearch {
             return try await local(text, below: url, grant: grant, hidden: hidden)
         case let .place(place):
             var results: [Found] = []
+            var seen = Set<String>()
             for (grant, url, label) in await placeFolders(place) {
-                results += try await local(text, below: url, grant: grant, hidden: hidden, label: label)
+                let batch = try await local(text, below: url, grant: grant, hidden: hidden, label: label)
+                for found in batch where seen.insert(found.entry.id).inserted {
+                    results.append(found)
+                    if results.count >= limit { break }
+                }
                 if results.count >= limit { break }
             }
             return Array(results.prefix(limit))
@@ -65,10 +70,12 @@ enum DeepSearch {
     }
     static func scan(_ text: String, below folder: URL, hidden: Bool, label: String = "", stop: TransferMeter? = nil) throws -> [(Entry, URL)] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey]
-        guard let walker = Files.fm.enumerator(at: folder, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants],
+        let resolvedRoot = folder.standardizedFileURL.resolvingSymlinksInPath()
+        guard let walker = Files.fm.enumerator(at: resolvedRoot, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants],
                                                errorHandler: { _, _ in true }) else { return [] }
-        let top = folder.standardizedFileURL.pathComponents.count
+        let top = resolvedRoot.pathComponents.count
         var results: [(Entry, URL)] = []
+        var seen = Set<String>()
         for case let url as URL in walker {
             try stop?.check()
             let raw = url.lastPathComponent
@@ -82,9 +89,11 @@ enum DeepSearch {
             }
             let name = stub ?? raw
             guard name.localizedCaseInsensitiveContains(text) else { continue }
-            let parent = url.deletingLastPathComponent()
-            let folders = (label.isEmpty ? [] : [label]) + parent.standardizedFileURL.pathComponents.dropFirst(top)
-            let entry = Entry(id: (folders + [name]).joined(separator: "/"), name: name, isFolder: isFolder,
+            let parent = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let canonicalID = parent.appendingPathComponent(name).path
+            guard seen.insert(canonicalID).inserted else { continue }
+            let folders = (label.isEmpty ? [] : [label]) + parent.pathComponents.dropFirst(top)
+            let entry = Entry(id: canonicalID, name: name, isFolder: isFolder,
                               bytes: isFolder ? nil : info?.fileSize.map { Int64($0) }, date: info?.contentModificationDate,
                               note: note(folders),
                               inCloud: stub != nil || info?.ubiquitousItemDownloadingStatus == .notDownloaded)
@@ -103,7 +112,15 @@ enum DeepSearch {
             let (folder, names) = next
             try Task.checkCancellation()
             visited += 1
-            for child in try await server.entries(folder) {
+            let children: [Entry]
+            do {
+                children = try await server.entries(folder)
+            } catch {
+                // Skip unreadable subfolders (such as $RECYCLE.BIN or System Volume Information) instead of aborting the whole search.
+                if visited == 1 { throw error }
+                continue
+            }
+            for child in children {
                 if !hidden && child.name.hasPrefix(".") { continue }
                 let inner = server.child(folder, child.name)
                 if child.name.localizedCaseInsensitiveContains(text) {

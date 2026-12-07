@@ -26,7 +26,8 @@ SCADFastShape *SCADFastFromTriangles(const float *positions, long floatCount);
 SCADFastShape *SCADFastMakeCircle2D(double r, int segments);
 SCADFastShape *SCADFastMakeSquare2D(double dx, double dy, int centered);
 SCADFastShape *SCADFastMakePolygon2D(const double *points, int pointCount,
-                                     const int *ringIndices, const int *ringCounts, int ringCount);
+                                     const int *ringIndices, const int *ringCounts, int ringCount,
+                                     int nonZeroFill);
 
 // 2D <-> 3D operations and Clipper2 2D offsetting.
 SCADFastShape *SCADFastLinearExtrude(const SCADFastShape *shape2D, double height, int centered,

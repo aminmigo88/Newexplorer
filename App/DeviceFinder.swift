@@ -130,22 +130,29 @@ enum LocalNetwork {
         return (host, true, await netbiosName(host))
     }
 
-    // The Wi-Fi address and netmask, in host byte order.
+    // Active LAN IPv4 address and netmask in host byte order (prefers Wi-Fi en0, supports USB-C Ethernet en*).
     static func wifiAddress() -> (address: UInt32, mask: UInt32)? {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return nil }
         defer { freeifaddrs(list) }
+        var fallback: (address: UInt32, mask: UInt32)?
         var pointer: UnsafeMutablePointer<ifaddrs>? = first
         while let current = pointer {
             let entry = current.pointee
             pointer = entry.ifa_next
-            guard String(cString: entry.ifa_name) == "en0", let address = entry.ifa_addr, let mask = entry.ifa_netmask,
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let address = entry.ifa_addr, let mask = entry.ifa_netmask,
                   address.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: entry.ifa_name)
+            guard name.hasPrefix("en") else { continue }
             let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             let net = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            return (ip, net)
+            guard ip != 0, (ip >> 24) != 169 else { continue }
+            if name == "en0" { return (ip, net) }
+            if fallback == nil { fallback = (ip, net) }
         }
-        return nil
+        return fallback
     }
 
     // The other addresses of the network, at most the 254 of the iPhone's own /24.
@@ -160,39 +167,65 @@ enum LocalNetwork {
         "\(value >> 24 & 255).\(value >> 16 & 255).\(value >> 8 & 255).\(value & 255)"
     }
 
+    private static func isDefiniteRefusal(_ error: NWError) -> Bool {
+        if case let .posix(code) = error {
+            return code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH
+        }
+        return false
+    }
+
     static func isOpen(_ host: String, port: UInt16, timeout: TimeInterval = 1.2) async -> Bool {
         await withCheckedContinuation { continuation in
-            let once = Once(continuation)
             let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 445, using: .tcp)
+            let once = Once(continuation)
+            let timeoutItem = DispatchWorkItem {
+                once.finish(false)
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
+                    timeoutItem.cancel()
                     once.finish(true)
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
-                case .waiting, .failed:
+                case .failed:
+                    timeoutItem.cancel()
                     once.finish(false)
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
+                case let .waiting(error):
+                    if isDefiniteRefusal(error) {
+                        timeoutItem.cancel()
+                        once.finish(false)
+                        connection.stateUpdateHandler = nil
+                        connection.cancel()
+                    }
                 case .cancelled:
+                    timeoutItem.cancel()
                     once.finish(false)
                 default:
                     break
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                once.finish(false)
-                connection.cancel()
-            }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
         }
     }
 
     // The IPv4 address of a Bonjour service.
     static func resolve(_ endpoint: NWEndpoint, timeout: TimeInterval = 3) async -> String? {
         await withCheckedContinuation { continuation in
-            let once = Once<String?>(continuation)
             let parameters = NWParameters.tcp
             if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
             let connection = NWConnection(to: endpoint, using: parameters)
+            let once = Once<String?>(continuation)
+            let timeoutItem = DispatchWorkItem {
+                once.finish(nil)
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
@@ -200,22 +233,31 @@ enum LocalNetwork {
                     if case let .hostPort(address, _)? = connection.currentPath?.remoteEndpoint, case let .ipv4(ip) = address {
                         host = "\(ip)"
                     }
+                    timeoutItem.cancel()
                     once.finish(host)
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
-                case .waiting, .failed:
+                case .failed:
+                    timeoutItem.cancel()
                     once.finish(nil)
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
+                case let .waiting(error):
+                    if isDefiniteRefusal(error) {
+                        timeoutItem.cancel()
+                        once.finish(nil)
+                        connection.stateUpdateHandler = nil
+                        connection.cancel()
+                    }
                 case .cancelled:
+                    timeoutItem.cancel()
                     once.finish(nil)
                 default:
                     break
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                once.finish(nil)
-                connection.cancel()
-            }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
         }
     }
 
@@ -254,28 +296,42 @@ enum LocalNetwork {
         await withCheckedContinuation { continuation in
             let once = Once<String?>(continuation)
             let connection = NWConnection(host: NWEndpoint.Host(host), port: 137, using: .udp)
+            let timeoutItem = DispatchWorkItem {
+                once.finish(nil)
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     connection.send(content: LocalNetwork.netbiosQuery(), completion: .contentProcessed { _ in })
                     connection.receiveMessage { data, _, _, _ in
+                        timeoutItem.cancel()
                         once.finish(data.flatMap { LocalNetwork.parseNetbiosName($0) })
+                        connection.stateUpdateHandler = nil
                         connection.cancel()
                     }
-                case .waiting, .failed:
+                case .failed:
+                    timeoutItem.cancel()
                     once.finish(nil)
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
+                case let .waiting(error):
+                    if isDefiniteRefusal(error) {
+                        timeoutItem.cancel()
+                        once.finish(nil)
+                        connection.stateUpdateHandler = nil
+                        connection.cancel()
+                    }
                 case .cancelled:
+                    timeoutItem.cancel()
                     once.finish(nil)
                 default:
                     break
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                once.finish(nil)
-                connection.cancel()
-            }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
         }
     }
 }
@@ -284,12 +340,19 @@ enum LocalNetwork {
 private final class Once<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Never>?
-    init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+    private var onFinish: (() -> Void)?
+    init(_ continuation: CheckedContinuation<Value, Never>, onFinish: (() -> Void)? = nil) {
+        self.continuation = continuation
+        self.onFinish = onFinish
+    }
     func finish(_ value: Value) {
         lock.lock()
         let waiting = continuation
+        let cleanup = onFinish
         continuation = nil
+        onFinish = nil
         lock.unlock()
+        cleanup?()
         waiting?.resume(returning: value)
     }
 }

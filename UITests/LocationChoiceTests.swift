@@ -64,11 +64,28 @@ final class LocationChoiceTests: XCTestCase {
             XCTContext.runActivity(named: "Tapping a folder while adding opened it") { _ in }
         }
         open(confirm, until: addedFolder, in: app)
+        // If iOS returned an unidentified Documents folder, keep the default shortcut name.
+        let keepName = app.buttons["alias-keep-name"]
+        if keepName.waitForExistence(timeout: 5) && keepName.isHittable { keepName.tap() }
+        XCTAssertTrue(addedFolder.waitForExistence(timeout: 10))
         XCTContext.runActivity(named: "Added folder shows as \(addedFolder.identifier)") { _ in }
         addedFolder.tap()
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["item-A-Downloads"].tap()
         XCTAssertTrue(app.buttons["item-A-inside.txt"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["item-A-inside.txt"].press(forDuration: 1)
+        app.buttons["Rename"].tap()
+        let field = app.descendants(matching: .any).matching(identifier: "item-rename-name").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        field.typeText("gyp")
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Rename with keyboard and descenders"
+        capture.lifetime = .keepAlways
+        add(capture)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["item-A-inside.txt"].exists)
         let up = app.buttons.matching(identifier: "arrow.up").firstMatch
         up.tap()
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
@@ -292,6 +309,12 @@ final class LocationChoiceTests: XCTestCase {
         for attempt in 1...3 {
             if confirm.exists && confirm.isEnabled { confirm.tap() }
             if target.waitForExistence(timeout: 6) { return }
+            // The optional alias sheet may hide the row until the user chooses its name.
+            let keep = app.buttons["alias-keep-name"]
+            if keep.exists && keep.isHittable {
+                keep.tap()
+                if target.waitForExistence(timeout: 6) { return }
+            }
             XCTContext.runActivity(named: "Pick not delivered on attempt \(attempt)") { _ in }
         }
         XCTFail("The pick never reached the pane. " + app.debugDescription)

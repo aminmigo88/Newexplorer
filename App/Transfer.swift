@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Security
 
 struct Shelf {
     let id = UUID()
@@ -28,10 +30,17 @@ final class TransferMeter: @unchecked Sendable {
     private let lock = NSLock()
     private let parent: TransferMeter?
     private var done: Int64 = 0
+    private var movedBytes: Int64 = 0
     private var stopped = false
     init(parent: TransferMeter? = nil) { self.parent = parent }
-    func add(_ bytes: Int64) { lock.lock(); done += bytes; lock.unlock() }
+    func add(_ bytes: Int64, transferred: Bool = true) {
+        lock.lock()
+        done += bytes
+        if transferred { movedBytes += bytes }
+        lock.unlock()
+    }
     var bytes: Int64 { lock.lock(); defer { lock.unlock() }; return done }
+    var transferredBytes: Int64 { lock.lock(); defer { lock.unlock() }; return movedBytes }
     func cancel() { lock.lock(); stopped = true; lock.unlock() }
     var isCancelled: Bool {
         lock.lock()
@@ -118,9 +127,10 @@ enum Transfer {
     }
 
     // Bytes a transfer will move, when every item's size is known.
-    static func plannedBytes(_ items: [Entry], from origin: Location) async -> Int64? {
+    static func plannedBytes(_ items: [Entry], from origin: Location, meter: TransferMeter? = nil) async -> Int64? {
         var total: Int64 = 0
         for item in items {
+            if meter?.isCancelled == true { return nil }
             if !item.isFolder {
                 guard let bytes = item.bytes else { return nil }
                 total += bytes
@@ -129,7 +139,7 @@ enum Transfer {
             switch origin {
             case .folder, .place:
                 guard let url = origin.fileURL(for: item),
-                      let size = try? await Task.detached(operation: { try withExtendedLifetime(origin) { try Files.measure(url) } }).value
+                      let size = try? await Task.detached(operation: { try withExtendedLifetime(origin) { try Files.measure(url, meter: meter) } }).value
                 else { return nil }
                 total += size.bytes
             case let .archive(ref, _):
@@ -179,7 +189,7 @@ enum Transfer {
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: source) }
                     if fast {
                         try Files.move(source, into: folder, as: name, replacing: replacing)
-                        meter.add(size)
+                        meter.add(size, transferred: false)
                     } else {
                         try Files.copy(source, into: folder, as: name, replacing: replacing, meter: meter)
                         if move { try Files.remove(source) }
@@ -236,9 +246,9 @@ enum Transfer {
         if move, let item {
             try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: false,
                                                    replacing: replacing, prepare: { _ in try hooks.meter.check() }) { _ in
-                try await server.client.moveItem(atPath: item, toPath: final)
+                try await server.backend.moveItem(atPath: item, toPath: final)
             }
-            hooks.meter.add(entry.bytes ?? 0)
+            hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return true
         }
         // Files on disk upload directly; other items get a temporary local copy first.
@@ -307,7 +317,7 @@ enum Transfer {
             return output
         case .photos:
             guard !entry.isFolder else { throw ExplorerError("Open the Photos folder and select the items to copy.") }
-            let exported = try await PhotosAccess.export(entry, into: folder)
+            let exported = try await PhotosAccess.export(entry, into: folder, meter: meter)
             meter.add(Int64((try? exported.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
             return try rename(exported, to: output)
         case let .archive(ref, _):
@@ -325,7 +335,7 @@ enum Transfer {
     private static func removeSource(_ entry: Entry, _ origin: Location) async throws {
         switch origin {
         case let .share(server, path):
-            try await server.client.removeItem(atPath: server.child(path, try safeName(entry.name)))
+            try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name)))
         default:
             guard let source = diskSource(entry, origin) else { return }
             try await Task.detached { try withExtendedLifetime(origin) { try Files.remove(source) } }.value
@@ -362,19 +372,19 @@ enum Transfer {
         }
         return name
     }
-    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter) async throws {
+    static func download(_ entry: Entry, server: Share, from parent: String, to output: URL, meter: TransferMeter, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil) async throws {
         try meter.check()
         let path = server.child(parent, try safeName(entry.name))
         if entry.isFolder {
             try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
             for child in try await server.entries(path) {
-                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter)
+                try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter, maximumReadSize: maximumReadSize, trace: trace)
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
             let counter = ByteCounter()
             do {
-                try await server.client.downloadItem(atPath: path, to: output, progress: { bytes, _ in
+                try await server.backend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -388,18 +398,163 @@ enum Transfer {
             }
         }
     }
-    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter) async throws {
-        try meter.check()
-        let info = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-        if info.isDirectory == true {
-            try await server.client.createDirectory(atPath: path)
-            for child in try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
-                try await upload(child, server: server, path: server.child(path, try windowsName(child.lastPathComponent)), meter: meter)
+    enum BenchmarkReadSize: String {
+        case negotiated = "Server maximum"
+        case small = "512 KiB cap"
+
+        var limit: Int? { self == .small ? 512 * 1024 : nil }
+
+        // Reverse the order on half the runs to reduce cache and ordering bias.
+        static func passes(compare: Bool, smallFirst: Bool) -> [Self] {
+            guard compare else { return [.negotiated] }
+            return smallFirst ? [.small, .negotiated, .negotiated, .small] : [.negotiated, .small, .small, .negotiated]
+        }
+    }
+
+    struct BenchmarkRead {
+        let size: BenchmarkReadSize
+        let seconds: TimeInterval
+    }
+
+    struct BenchmarkResult {
+        let bytes: Int64
+        let uploadSeconds: TimeInterval
+        let reads: [BenchmarkRead]
+        let diagnostics: String
+        let engine: SMBEngine
+        var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
+    }
+
+    // Generate genuinely random bytes so compression does not inflate measured throughput.
+    static func benchmarkPayload(at url: URL, bytes: Int64, meter: TransferMeter) throws -> SHA256.Digest {
+        guard bytes > 0, bytes <= 128 * 1024 * 1024 else { throw ExplorerError("Invalid speed-test size.") }
+        guard Files.fm.createFile(atPath: url.path, contents: nil) else { throw ExplorerError("Cannot create speed-test file.") }
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        var remaining = bytes
+        while remaining > 0 {
+            try meter.check()
+            let count = Int(min(remaining, 1024 * 1024))
+            var buffer = Data(count: count)
+            let status = buffer.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, count, base)
             }
-        } else {
+            guard status == errSecSuccess else { throw ExplorerError("Cannot generate random test data.") }
+            try file.write(contentsOf: buffer)
+            digest.update(data: buffer)
+            remaining -= Int64(count)
+        }
+        return digest.finalize()
+    }
+
+    static func benchmarkDigest(at url: URL, meter: TransferMeter) throws -> SHA256.Digest {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            try meter.check()
+            digest.update(data: chunk)
+        }
+        return digest.finalize()
+    }
+
+    static func verifiedBenchmarkReads(passes: [BenchmarkReadSize], target: URL, expected: SHA256.Digest,
+                                       meter: TransferMeter,
+                                       read: (BenchmarkReadSize, Int) async throws -> TimeInterval) async throws -> [BenchmarkRead] {
+        var samples: [BenchmarkRead] = []
+        for (index, size) in passes.enumerated() {
+            try meter.check()
+            let seconds = try await read(size, index + 1)
+            try meter.check()
+            let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
+            guard expected == actual else { throw ExplorerError("SHA-256 verification failed on download \(index + 1) (\(size.rawValue)).") }
+            try Files.fm.removeItem(at: target)
+            samples.append(BenchmarkRead(size: size, seconds: seconds))
+        }
+        try meter.check()
+        return samples
+    }
+
+    static func benchmark(server: Share, path: String, bytes: Int64, meter: TransferMeter, compareReadSizes: Bool = false,
+                          phase: @escaping @MainActor (String) -> Void) async throws -> BenchmarkResult {
+        let directory = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("upload.bin")
+        let target = directory.appendingPathComponent("download.bin")
+        let engine = server.backend.activeEngine
+        await phase("Preparing random test data…")
+        let expected = try await Task.detached { try benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
+        try meter.check()
+        let remote = SMBDirectory(server: server, path: path)
+        return try await ShareRecovery.shared.withBenchmarkStage(in: ShareFolder(server, path), remote: remote) { stage in
+            try meter.check()
+            await phase("Uploading to Windows (\(engine.shortTitle))…")
+            let log = BenchmarkLog()
+            let start = ProcessInfo.processInfo.systemUptime
+            try await upload(source, server: server, path: server.child(path, stage), meter: meter, trace: { log.append("Upload · \(engine.title)", $0) })
+            let uploadSeconds = ProcessInfo.processInfo.systemUptime - start
+            try meter.check()
+            let entry = Entry(id: stage, name: stage, isFolder: false, bytes: bytes, date: nil)
+            let passes = BenchmarkReadSize.passes(compare: compareReadSizes, smallFirst: Bool.random())
+            let reads = try await verifiedBenchmarkReads(passes: passes, target: target, expected: expected, meter: meter) { size, pass in
+                let title = compareReadSizes ? "Download \(pass)/\(passes.count) · \(size.rawValue)" : "Downloading from Windows (\(engine.shortTitle))"
+                await phase(title + "…")
+                let downloadStart = ProcessInfo.processInfo.systemUptime
+                try await download(entry, server: server, from: path, to: target, meter: meter, maximumReadSize: size.limit,
+                                   trace: { log.append(title, $0) })
+                let seconds = ProcessInfo.processInfo.systemUptime - downloadStart
+                await phase("Verifying downloaded data…")
+                return seconds
+            }
+            await phase("Cleaning up…")
+            return BenchmarkResult(bytes: bytes, uploadSeconds: uploadSeconds, reads: reads, diagnostics: log.text, engine: engine)
+        }
+    }
+
+    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil, isRoot: Bool = true) async throws {
+        try meter.check()
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
+        let rawName = url.lastPathComponent
+        if let realName = Directory.cloudStubName(rawName) {
+            let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
+            try await Task.detached {
+                try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
+                try Files.read(realURL) { _ in }
+            }.value
+            try await upload(realURL, server: server, path: path, meter: meter, trace: trace, isRoot: isRoot)
+            return
+        }
+        let info = try url.resourceValues(forKeys: keys)
+        if info.isSymbolicLink == true {
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            return
+        }
+        if info.isDirectory == true {
+            try await server.backend.createDirectory(atPath: path)
+            let children = try Files.fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
+            var seen = Set<String>()
+            let realChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) == nil }
+            let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
+            for child in realChildren + stubChildren {
+                let childRaw = child.lastPathComponent
+                if childRaw.hasPrefix(".NX-") { continue }
+                let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
+                guard seen.insert(logicalName.lowercased()).inserted else { continue }
+                try await upload(child, server: server, path: server.child(path, try windowsName(logicalName)), meter: meter, isRoot: false)
+            }
+        } else if info.isRegularFile == true {
+            if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                try await Task.detached {
+                    try? Files.fm.startDownloadingUbiquitousItem(at: url)
+                    try Files.read(url) { _ in }
+                }.value
+            }
+            let refreshedSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? info.fileSize
             let counter = ByteCounter()
             do {
-                try await server.client.uploadItem(at: url, toPath: path, progress: { bytes in
+                try await server.backend.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
                     meter.add(counter.delta(to: bytes))
                     return !meter.isCancelled
                 })
@@ -408,10 +563,26 @@ enum Transfer {
                 throw error
             }
             try meter.check()
-            let attrs = try await server.client.attributesOfItem(atPath: path)
-            guard let count = attrs[.fileSizeKey] as? NSNumber, count.int64Value == Int64(info.fileSize ?? -1) else {
+            guard let count = try await server.backend.fileSize(atPath: path), count == Int64(refreshedSize ?? -1) else {
                 throw ExplorerError("The uploaded file size could not be verified.")
             }
+        } else if isRoot {
+            throw ExplorerError("Unsupported file type.")
         }
+    }
+}
+
+private final class BenchmarkLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ direction: String, _ summary: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(direction + "\n" + summary)
+    }
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.joined(separator: "\n\n")
     }
 }

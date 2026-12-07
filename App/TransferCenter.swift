@@ -1,5 +1,71 @@
 import SwiftUI
 
+// Rolling, monotonic byte-rate measurement. A pause or stalled callback invalidates the ETA.
+struct TransferRate {
+    private var samples: [(time: TimeInterval, bytes: Int64)] = []
+    private var lastAdvance: TimeInterval?
+    private var lastBytes: Int64 = 0
+    private var started: TimeInterval?
+    private(set) var bytesPerSecond: Double?
+    private(set) var stalled = false
+
+    mutating func reset(bytes: Int64, now: TimeInterval) {
+        samples = [(now, bytes)]
+        lastBytes = bytes
+        lastAdvance = nil
+        started = now
+        bytesPerSecond = nil
+        stalled = false
+    }
+
+    mutating func observe(bytes: Int64, now: TimeInterval) {
+        if started == nil || bytes < lastBytes || now < (samples.last?.time ?? now) {
+            reset(bytes: bytes, now: now)
+            return
+        }
+        if bytes > lastBytes {
+            if stalled {
+                reset(bytes: bytes, now: now)
+                return
+            }
+            lastAdvance = now
+        }
+        lastBytes = bytes
+        if now - (lastAdvance ?? started ?? now) >= 3 {
+            stalled = true
+            bytesPerSecond = nil
+            samples = [(now, bytes)]
+            return
+        }
+        stalled = false
+        samples.append((now, bytes))
+        // Keep a short rolling window, plus the sample immediately before its boundary.
+        while samples.count > 2 && samples[1].time <= now - 5 { samples.removeFirst() }
+        guard let first = samples.first, now - first.time >= 0.75, bytes > first.bytes else {
+            bytesPerSecond = nil
+            return
+        }
+        bytesPerSecond = Double(bytes - first.bytes) / (now - first.time)
+    }
+
+    func remaining(bytes: Int64, total: Int64?) -> TimeInterval? {
+        guard let total, total > bytes, let rate = bytesPerSecond, rate.isFinite, rate > 0 else { return nil }
+        return Double(total - bytes) / rate
+    }
+
+    static func speedText(_ rate: Double) -> String {
+        String(format: "%.2f MB/s · %.1f Mbps", rate / 1_000_000, rate * 8 / 1_000_000)
+    }
+
+    static func etaText(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < 365 * 24 * 3600 else { return "ETA unavailable" }
+        let n = Int(ceil(seconds))
+        if n >= 3600 { return String(format: "%d h %02d min", n / 3600, (n % 3600) / 60) }
+        if n >= 60 { return String(format: "%d min %02d s", n / 60, n % 60) }
+        return "\(n) s"
+    }
+}
+
 // Runs a copy or move in the background: progress, Cancel, and the question asked when a name already exists.
 @MainActor
 final class TransferCenter: ObservableObject {
@@ -17,11 +83,19 @@ final class TransferCenter: ObservableObject {
         var cancelled = false
         var stopped = false
         var failure: String?
+        var bytes: Int64 = 0
+        var elapsed: TimeInterval = 0
+
+        var averageBytesPerSecond: Double? {
+            guard bytes > 0, elapsed >= 0.25 else { return nil }
+            return Double(bytes) / elapsed
+        }
     }
     @Published private(set) var running = false
     @Published private(set) var title = ""
     @Published private(set) var detail = ""
     @Published private(set) var fraction: Double?
+    @Published private(set) var timing = ""
     @Published private(set) var prompt: Prompt? { didSet { asking = prompt != nil } }
     // Drives the question. Closing it without a choice stops; a tapped choice clears the prompt first,
     // so the check below finds nothing left to answer.
@@ -36,6 +110,8 @@ final class TransferCenter: ObservableObject {
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
     private var meter = TransferMeter()
+    private var promptStartedAt: TimeInterval?
+    private var pausedDuration: TimeInterval = 0
 
     struct Waiting: Identifiable {
         let id = UUID()
@@ -48,6 +124,7 @@ final class TransferCenter: ObservableObject {
     private var items: [Entry] = []
     private var position = 0
     private var total: Int64?
+    private var rate = TransferRate()
     private var verb = ""
 
     // homes gives the folder of items found by a search inside subfolders; other items come from origin.
@@ -63,6 +140,8 @@ final class TransferCenter: ObservableObject {
         }
         running = true
         always = nil
+        promptStartedAt = nil
+        pausedDuration = 0
         meter = TransferMeter()
         self.items = items
         position = 0
@@ -71,10 +150,21 @@ final class TransferCenter: ObservableObject {
         title = "\(verb)…"
         detail = ""
         fraction = nil
+        timing = "Calculating size…"
+        rate = TransferRate()
         let meter = self.meter
         Task {
             var report = Report()
-            total = await Self.planned(items, from: origin, homes: homes)
+            var sizes: [Int64?] = []
+            for item in items {
+                if meter.isCancelled { break }
+                sizes.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter))
+            }
+            if sizes.count == items.count && sizes.allSatisfy({ $0 != nil }) {
+                total = sizes.compactMap { $0 }.reduce(0, +)
+            }
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
                     self?.showProgress()
@@ -82,6 +172,8 @@ final class TransferCenter: ObservableObject {
                 }
             }
             for (index, item) in items.enumerated() {
+                if meter.isCancelled { report.cancelled = true; break }
+                let before = meter.bytes
                 position = index
                 showProgress()
                 let more = index < items.count - 1
@@ -93,6 +185,11 @@ final class TransferCenter: ObservableObject {
                     if try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks) { report.done += 1 }
                     else { report.skipped += 1 }
                     report.finished = index + 1
+                    // Skipped items and metadata-only moves do not contribute transferred bytes.
+                    // Remove their untransferred planned bytes from the remaining work.
+                    if let planned = sizes[index], let known = total {
+                        total = max(meter.bytes, known - planned + (meter.bytes - before))
+                    }
                 } catch is TransferStopped {
                     report.stopped = true
                     break
@@ -107,21 +204,15 @@ final class TransferCenter: ObservableObject {
                 }
             }
             ticker.cancel()
+            endPromptPause()
+            report.bytes = meter.transferredBytes
+            report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt - pausedDuration, 0)
             prompt = nil
             running = false
+            timing = ""
             finished(report)
             if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
         }
-    }
-
-    private static func planned(_ items: [Entry], from origin: Location, homes: [String: Location]) async -> Int64? {
-        guard !homes.isEmpty else { return await Transfer.plannedBytes(items, from: origin) }
-        var total: Int64 = 0
-        for item in items {
-            guard let bytes = await Transfer.plannedBytes([item], from: homes[item.id] ?? origin) else { return nil }
-            total += bytes
-        }
-        return total
     }
 
     func cancel() {
@@ -131,10 +222,19 @@ final class TransferCenter: ObservableObject {
 
     func choose(_ choice: ConflictChoice, forAll: Bool) {
         if forAll { always = choice }
+        endPromptPause()
         prompt = nil
+        rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
         let waiting = answer
         answer = nil
         waiting?.resume(returning: choice)
+    }
+
+    private func endPromptPause() {
+        if let pausedAt = promptStartedAt {
+            pausedDuration += max(ProcessInfo.processInfo.systemUptime - pausedAt, 0)
+            promptStartedAt = nil
+        }
     }
 
     private func ask(_ name: String, place: String, more: Bool) async -> ConflictChoice {
@@ -142,6 +242,7 @@ final class TransferCenter: ObservableObject {
         if meter.isCancelled { return .stop }
         return await withCheckedContinuation { continuation in
             answer = continuation
+            promptStartedAt = ProcessInfo.processInfo.systemUptime
             prompt = Prompt(name: name, place: place, more: more)
         }
     }
@@ -151,6 +252,27 @@ final class TransferCenter: ObservableObject {
         let name = items[min(position, items.count - 1)].name
         title = items.count == 1 ? "\(verb) \(name)" : "\(verb) \(position + 1) of \(items.count) · \(name)"
         let bytes = meter.bytes
+        let now = ProcessInfo.processInfo.systemUptime
+        if prompt != nil {
+            rate.reset(bytes: bytes, now: now)
+            timing = "Waiting for your choice"
+        } else if meter.isCancelled {
+            timing = "Cancelling…"
+        } else {
+            rate.observe(bytes: bytes, now: now)
+            if let total, total > 0, bytes >= total {
+                timing = "Finishing…"
+            } else if rate.stalled {
+                timing = "Waiting for data…"
+            } else if let speed = rate.bytesPerSecond {
+                timing = TransferRate.speedText(speed)
+                if let eta = rate.remaining(bytes: bytes, total: total) {
+                    timing += " · " + TransferRate.etaText(eta) + " remaining"
+                }
+            } else {
+                timing = "Measuring speed…"
+            }
+        }
         let size = { (value: Int64) in ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
         if let total, total > 0 {
             let part = min(Double(bytes) / Double(total), 1)
@@ -182,6 +304,10 @@ struct TransferBar: View {
             }
             if let fraction = center.fraction { ProgressView(value: fraction) } else { ProgressView().progressViewStyle(.linear) }
             if !center.detail.isEmpty { Text(center.detail).foregroundStyle(.secondary) }
+            if !center.timing.isEmpty {
+                Text(center.timing).foregroundStyle(.secondary).monospacedDigit()
+                    .accessibilityIdentifier("transfer-timing")
+            }
         }
         .font(.footnote)
         .padding(.horizontal, 16)

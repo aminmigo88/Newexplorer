@@ -1,0 +1,401 @@
+diff --git a/AMSMB2/AMSMB2.swift b/AMSMB2/AMSMB2.swift
+index 651c1bd..fad1c8a 100644
+--- a/AMSMB2/AMSMB2.swift
++++ b/AMSMB2/AMSMB2.swift
+@@ -8,6 +8,11 @@
+ //
+ 
+ import Foundation
++#if canImport(Darwin)
++import Darwin
++#elseif canImport(Glibc)
++import Glibc
++#endif
+ #if !canImport(Darwin)
+ import FoundationNetworking
+ #endif
+@@ -1365,6 +1370,52 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
+             )
+         }
+     }
++
++    /**
++     Uploads local file contents using credit-aware SMB pipelining and overlapped local disk I/O.
++     */
++    open func uploadItemPipelined(
++        at url: URL, toPath: String, trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler,
++        completionHandler: SimpleCompletionHandler
++    ) {
++        with(completionHandler: completionHandler) { client in
++            try self.writePipelined(client: client, from: url, toPath: toPath, trace: trace, progress: progress)
++        }
++    }
++
++    open func uploadItemPipelined(
++        at url: URL, toPath: String, trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler
++    ) async throws {
++        try await withCheckedThrowingContinuation { continuation in
++            uploadItemPipelined(
++                at: url, toPath: toPath, trace: trace, progress: progress,
++                completionHandler: asyncHandler(continuation)
++            )
++        }
++    }
++
++    /**
++     Downloads file contents to a local url using credit-aware SMB pipelining and overlapped local disk I/O.
++     */
++    open func downloadItemPipelined(
++        atPath path: String, to url: URL, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler,
++        completionHandler: SimpleCompletionHandler
++    ) {
++        with(completionHandler: completionHandler) { client in
++            try self.readPipelined(client: client, path: path, to: url, maximumReadSize: maximumReadSize, trace: trace, progress: progress)
++        }
++    }
++
++    open func downloadItemPipelined(
++        atPath path: String, to url: URL, maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler
++    ) async throws {
++        try await withCheckedThrowingContinuation { continuation in
++            downloadItemPipelined(
++                atPath: path, to: url, maximumReadSize: maximumReadSize, trace: trace, progress: progress,
++                completionHandler: asyncHandler(continuation)
++            )
++        }
++    }
+     
+     /// Monitor file/folder for changes and calls `completionHandler` when a change occurs.
+     ///
+@@ -1758,6 +1809,148 @@ extension SMB2Manager {
+         try file.fsync()
+         timings.flush = clock() - begin
+     }
++
++    private func readPipelined(
++        client: SMB2Client, path: String, to url: URL,
++        maximumReadSize: Int? = nil, trace: (@Sendable (String) -> Void)? = nil, progress: ReadProgressHandler
++    ) throws {
++        guard url.isFileURL else {
++            throw POSIXError(.EINVAL, description: "Given URL is not a local file.")
++        }
++        if let maximumReadSize, maximumReadSize <= 0 {
++            throw POSIXError(.EINVAL)
++        }
++        let session = trace == nil ? "" : (try client.withThreadSafeContext { context in
++            let s = context.pointee
++            return String(format: "Dialect 0x%04X · read/write max %u/%u B · initial credits %d · sign %d · seal %d", s.dialect, s.max_read_size, s.max_write_size, s.credits, Int(s.sign), Int(s.seal))
++        })
++        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
++        let fileSize = try file.fstat().smb2_size
++        let fd = url.withUnsafeFileSystemRepresentation { pathPtr -> Int32 in
++            guard let pathPtr else { return -1 }
++            return open(pathPtr, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
++        }
++        guard fd >= 0 else {
++            #if canImport(Darwin)
++            let openErrno = Darwin.errno
++            #else
++            let openErrno = Glibc.errno
++            #endif
++            throw POSIXError(.init(openErrno), description: "Could not open destination file for writing.")
++        }
++        defer { _ = close(fd) }
++
++        let start = trace == nil ? 0.0 : ProcessInfo.processInfo.systemUptime
++        var transferSeconds: Double?
++        var finalCredits = 0
++        var stats = smb2_pipeline_stats()
++        defer {
++            if let trace {
++                let elapsed = transferSeconds ?? (ProcessInfo.processInfo.systemUptime - start)
++                trace(session + "\n" + String(
++                    format: "Pipelined (chunk %u B · peak %d/%d) · %llu data calls · requested/returned %llu/%llu B · largest completed %u B\n%.3f s · end credits %d",
++                    stats.chunk_size, stats.peak_inflight, stats.max_inflight,
++                    stats.calls, stats.requested_bytes, stats.returned_bytes, stats.largest_io,
++                    elapsed, finalCredits
++                ))
++            }
++        }
++        let completed = try file.downloadPipelined(
++            to: fd,
++            fileSize: fileSize,
++            maximumReadSize: maximumReadSize,
++            stats: &stats,
++            progress: progress
++        )
++        if trace != nil {
++            transferSeconds = ProcessInfo.processInfo.systemUptime - start
++            finalCredits = (try? client.withThreadSafeContext { Int($0.pointee.credits) }) ?? 0
++        }
++        if completed {
++            try file.closeAsync()
++        } else {
++            try? file.closeAsync()
++        }
++    }
++
++    private func writePipelined(
++        client: SMB2Client, from url: URL, toPath: String,
++        trace: (@Sendable (String) -> Void)? = nil, progress: WriteProgressHandler
++    ) throws {
++        guard try url.checkResourceIsReachable(), url.isFileURL else {
++            throw POSIXError(
++                .EIO,
++                description: "Could not open local file, or given URL is not a local file."
++            )
++        }
++        let session = trace == nil ? "" : (try client.withThreadSafeContext { context in
++            let s = context.pointee
++            return String(format: "Dialect 0x%04X · read/write max %u/%u B · initial credits %d · sign %d · seal %d", s.dialect, s.max_read_size, s.max_write_size, s.credits, Int(s.sign), Int(s.seal))
++        })
++        let fd = url.withUnsafeFileSystemRepresentation { pathPtr -> Int32 in
++            guard let pathPtr else { return -1 }
++            return open(pathPtr, O_RDONLY)
++        }
++        guard fd >= 0 else {
++            #if canImport(Darwin)
++            let openErrno = Darwin.errno
++            #else
++            let openErrno = Glibc.errno
++            #endif
++            throw POSIXError(.init(openErrno), description: "Could not open source file for reading.")
++        }
++        defer { _ = close(fd) }
++
++        var st = stat()
++        guard fstat(fd, &st) == 0 else {
++            #if canImport(Darwin)
++            let statErrno = Darwin.errno
++            #else
++            let statErrno = Glibc.errno
++            #endif
++            throw POSIXError(.init(statErrno), description: "Could not read source file metadata.")
++        }
++        guard st.st_size >= 0 else {
++            throw POSIXError(.EINVAL, description: "Invalid source file size.")
++        }
++
++        let fileSize = UInt64(st.st_size)
++        let file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
++        let start = trace == nil ? 0.0 : ProcessInfo.processInfo.systemUptime
++        var transferSeconds: Double?
++        var flushSeconds = 0.0
++        var finalCredits = 0
++        var stats = smb2_pipeline_stats()
++        defer {
++            if let trace {
++                let elapsed = transferSeconds ?? (ProcessInfo.processInfo.systemUptime - start)
++                trace(session + "\n" + String(
++                    format: "Pipelined (chunk %u B · peak %d/%d) · %llu data calls · requested/returned %llu/%llu B · largest completed %u B\n%.3f s · flush %.3f s · end credits %d",
++                    stats.chunk_size, stats.peak_inflight, stats.max_inflight,
++                    stats.calls, stats.requested_bytes, stats.returned_bytes, stats.largest_io,
++                    elapsed, flushSeconds, finalCredits
++                ))
++            }
++        }
++        let completed = try file.uploadPipelined(
++            from: fd,
++            fileSize: fileSize,
++            stats: &stats,
++            progress: progress
++        )
++        if trace != nil {
++            transferSeconds = ProcessInfo.processInfo.systemUptime - start
++            finalCredits = (try? client.withThreadSafeContext { Int($0.pointee.credits) }) ?? 0
++        }
++        if completed {
++            let flushStart = trace == nil ? 0.0 : ProcessInfo.processInfo.systemUptime
++            try file.fsync()
++            if trace != nil { flushSeconds = ProcessInfo.processInfo.systemUptime - flushStart }
++            try file.closeAsync()
++        } else {
++            try? file.closeAsync()
++        }
++    }
+ }
+ 
+ private struct TransferTimings {
+diff --git a/AMSMB2/Context.swift b/AMSMB2/Context.swift
+index e3dd09e..ad0474b 100644
+--- a/AMSMB2/Context.swift
++++ b/AMSMB2/Context.swift
+@@ -8,6 +8,11 @@
+ //
+ 
+ import Foundation
++#if canImport(Darwin)
++import Darwin
++#elseif canImport(Glibc)
++import Glibc
++#endif
+ import SMB2
+ 
+ /// Provides synchronous operation on SMB2
+@@ -361,6 +366,15 @@ extension SMB2Client {
+         }
+     }
+ 
++    func invalidateBrokenContext() {
++        _context_lock.lock()
++        defer { _context_lock.unlock() }
++        if let ctx = context {
++            context = nil
++            smb2_destroy_context(ctx)
++        }
++    }
++
+     private func wait_for_reply(_ cb: inout CBData) throws {
+         let startDate = Date()
+         while !cb.isFinished {
+@@ -368,8 +382,19 @@ extension SMB2Client {
+             pfd.fd = fileDescriptor
+             pfd.events = try whichEvents()
+ 
+-            if pfd.fd < 0 || (poll(&pfd, 1, 1000) < 0 && errno != EAGAIN) {
+-                throw POSIXError(.init(errno), description: error)
++            if pfd.fd < 0 {
++                throw POSIXError(.ENOTCONN, description: error)
++            }
++            if poll(&pfd, 1, 1000) < 0 {
++                #if canImport(Darwin)
++                let pollErrno = Darwin.errno
++                #else
++                let pollErrno = Glibc.errno
++                #endif
++                if pollErrno == EAGAIN || pollErrno == EINTR {
++                    continue
++                }
++                throw POSIXError(.init(pollErrno), description: error)
+             }
+ 
+             if pfd.revents == 0 {
+diff --git a/AMSMB2/FileHandle.swift b/AMSMB2/FileHandle.swift
+index 88d1278..b571c3e 100644
+--- a/AMSMB2/FileHandle.swift
++++ b/AMSMB2/FileHandle.swift
+@@ -136,6 +136,118 @@ final class SMB2FileHandle: @unchecked Sendable {
+         }
+     }
+ 
++    func closeAsync() throws {
++        guard let handle = handle else { return }
++        self.handle = nil
++        try client.async_await { context, cbPtr -> Int32 in
++            smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
++        }
++    }
++
++    private final class PipelineProgressBox {
++        let handler: (Int64, Int64) -> Bool
++        init(_ handler: @escaping (Int64, Int64) -> Bool) {
++            self.handler = handler
++        }
++    }
++
++    private static let pipelineProgressCallback: smb2_pipeline_progress_cb = { done, total, rawPtr in
++        guard let rawPtr else { return 1 }
++        let box = Unmanaged<PipelineProgressBox>.fromOpaque(rawPtr).takeUnretainedValue()
++        return box.handler(Int64(clamping: done), Int64(clamping: total)) ? 1 : 0
++    }
++
++    func downloadPipelined(
++        to localFD: Int32,
++        fileSize: UInt64,
++        maximumReadSize: Int? = nil,
++        stats: inout smb2_pipeline_stats,
++        progress: SMB2Manager.ReadProgressHandler
++    ) throws -> Bool {
++        let handle = try self.handle.unwrap()
++        let timeoutMs = client.timeout > 0 ? Int32(min(client.timeout * 1000.0, Double(Int32.max))) : 0
++        let maxChunk: UInt32
++        if let maximumReadSize {
++            guard maximumReadSize > 0 else { throw POSIXError(.EINVAL) }
++            maxChunk = UInt32(min(maximumReadSize, Int(UInt32.max)))
++        } else {
++            maxChunk = 0
++        }
++        let box = progress.map { cb in
++            PipelineProgressBox { done, total in cb(done, total) }
++        }
++        let outcome: (result: Int32, errorMessage: String?) = try withExtendedLifetime(box) {
++            let rawPtr = box.map { Unmanaged.passUnretained($0).toOpaque() }
++            return try client.withThreadSafeContext { context in
++                var broken: Int32 = 0
++                let rc = smb2_pipeline_download(
++                    context,
++                    handle,
++                    localFD,
++                    fileSize,
++                    maxChunk,
++                    timeoutMs,
++                    rawPtr != nil ? Self.pipelineProgressCallback : nil,
++                    rawPtr,
++                    &broken,
++                    &stats
++                )
++                let message = smb2_get_error(context).map(String.init(cString:))
++                if broken != 0 {
++                    self.handle = nil
++                    client.invalidateBrokenContext()
++                }
++                return (rc, message)
++            }
++        }
++        if outcome.result == -ECANCELED {
++            return false
++        }
++        try POSIXError.throwIfError(outcome.result, description: outcome.errorMessage)
++        return true
++    }
++
++    func uploadPipelined(
++        from localFD: Int32,
++        fileSize: UInt64,
++        stats: inout smb2_pipeline_stats,
++        progress: SMB2Manager.WriteProgressHandler
++    ) throws -> Bool {
++        let handle = try self.handle.unwrap()
++        let timeoutMs = client.timeout > 0 ? Int32(min(client.timeout * 1000.0, Double(Int32.max))) : 0
++        let box = progress.map { cb in
++            PipelineProgressBox { done, _ in cb(done) }
++        }
++        let outcome: (result: Int32, errorMessage: String?) = try withExtendedLifetime(box) {
++            let rawPtr = box.map { Unmanaged.passUnretained($0).toOpaque() }
++            return try client.withThreadSafeContext { context in
++                var broken: Int32 = 0
++                let rc = smb2_pipeline_upload(
++                    context,
++                    handle,
++                    localFD,
++                    fileSize,
++                    timeoutMs,
++                    rawPtr != nil ? Self.pipelineProgressCallback : nil,
++                    rawPtr,
++                    &broken,
++                    &stats
++                )
++                let message = smb2_get_error(context).map(String.init(cString:))
++                if broken != 0 {
++                    self.handle = nil
++                    client.invalidateBrokenContext()
++                }
++                return (rc, message)
++            }
++        }
++        if outcome.result == -ECANCELED {
++            return false
++        }
++        try POSIXError.throwIfError(outcome.result, description: outcome.errorMessage)
++        return true
++    }
++
+     func fstat() throws -> smb2_stat_64 {
+         let handle = try handle.unwrap()
+         var st = smb2_stat_64()
+diff --git a/Dependencies/libsmb2 b/Dependencies/libsmb2
+--- a/Dependencies/libsmb2
++++ b/Dependencies/libsmb2
+@@ -1 +1 @@
+-Subproject commit aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03
++Subproject commit aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03-dirty

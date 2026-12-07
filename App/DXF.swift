@@ -214,19 +214,24 @@ enum DXFReader {
             if end >= 3 && base[0] == 0xEF && base[1] == 0xBB && base[2] == 0xBF { position = 3 }
             while position < end {
                 let codeStart = position
-                while position < end && base[position] != 10 { position += 1 }
+                while position < end && base[position] != 10 && base[position] != 13 { position += 1 }
                 let codeEnd = position
-                position += 1
+                if position < end {
+                    if base[position] == 13 && position + 1 < end && base[position + 1] == 10 { position += 2 }
+                    else { position += 1 }
+                }
                 guard let code = integer(base, codeStart, codeEnd) else {
                     if blank(base, codeStart, codeEnd) { continue }
                     broken = true
                     return
                 }
                 let valueStart = position
-                while position < end && base[position] != 10 { position += 1 }
-                var valueEnd = position
-                position += 1
-                while valueEnd > valueStart && base[valueEnd - 1] == 13 { valueEnd -= 1 }
+                while position < end && base[position] != 10 && base[position] != 13 { position += 1 }
+                let valueEnd = position
+                if position < end {
+                    if base[position] == 13 && position + 1 < end && base[position + 1] == 10 { position += 2 }
+                    else { position += 1 }
+                }
                 switch kind(code) {
                 case .number:
                     tags.append(DXFTag(code: code, value: .number(number(base, valueStart, valueEnd))))
@@ -373,7 +378,7 @@ struct DXFEntity {
     func point(_ code: Int) -> DXFVec { DXFVec(double(code), double(code + 10), double(code + 20)) }
     // The extrusion direction of a flat entity; up when the file gives none.
     func normal() -> DXFVec {
-        has(210) ? DXFVec(double(210), double(220), double(230, 1)) : DXFVec(0, 0, 1)
+        (has(210) || has(220) || has(230)) ? DXFVec(double(210), double(220), double(230, 1)) : DXFVec(0, 0, 1)
     }
 }
 

@@ -4,6 +4,7 @@ import Photos
 struct ConnectionView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var saved = SavedShares.shared
+    @ObservedObject private var smbSettings = SMBSettings.shared
     @StateObject private var finder = DeviceFinder()
     @State private var host: String
     @State private var share: String
@@ -16,6 +17,7 @@ struct ConnectionView: View {
     @State private var shares: [String] = []
     @State private var picked: FoundDevice?
     @State private var attempt: Task<Void, Never>?
+    @State private var listTask: Task<Void, Never>?
     let connected: (Share) -> Void
 
     init(prefill: SavedShare? = nil, connected: @escaping (Share) -> Void) {
@@ -90,6 +92,16 @@ struct ConnectionView: View {
                 } footer: {
                     Text("Use the account password for the shared folder. Your Windows Hello PIN is for signing in on the laptop. A remembered password is kept in this iPhone’s Keychain.")
                 }
+                Section {
+                    Picker("Transfer engine", selection: $smbSettings.engine) {
+                        ForEach(SMBEngine.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .accessibilityIdentifier("smb-engine-picker")
+                } header: { Text("Transfer speed") } footer: {
+                    Text(smbSettings.engine.detail)
+                }
                 if let error { Text(error).foregroundStyle(.red) }
                 Button { connect() } label: { if busy { ProgressView() } else { Text("Connect") } }
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
@@ -97,9 +109,9 @@ struct ConnectionView: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .navigationTitle("Windows share")
             // Cancel and swipe-down work even while connecting; the attempt is dropped.
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); listTask?.cancel(); dismiss() } } }
         }
-        .onDisappear { finder.stop(); attempt?.cancel() }
+        .onDisappear { finder.stop(); attempt?.cancel(); listTask?.cancel() }
     }
 
     // A saved share connects at once when its password is in the Keychain; otherwise it fills the form.
@@ -128,13 +140,13 @@ struct ConnectionView: View {
                 let server = try Share(host: host, share: share, user: user, password: password)
                 try await Share.checkAnswering(server.host)
                 try Task.checkCancellation()
-                try await server.client.connectShare(name: server.name)
+                try await server.backend.connect(share: server.name)
                 // Addresses show the PC's name; a PC reached by IP address is asked for it.
                 var known = name
                 if known == nil, LocalNetwork.isAddress(host) { known = await LocalNetwork.netbiosName(host) }
                 // Cancel closed the sheet while this was connecting: drop the connection.
                 guard !Task.isCancelled else {
-                    try? await server.client.disconnectShare()
+                    try? await server.backend.disconnect()
                     return
                 }
                 server.displayName = known ?? host
@@ -148,16 +160,21 @@ struct ConnectionView: View {
         }
     }
     private func listShares() {
+        listTask?.cancel()
         listing = true
         error = nil
         let host = self.host.trimmingCharacters(in: .whitespacesAndNewlines), user = self.user, password = self.password
-        Task {
+        listTask = Task {
             defer { listing = false }
             do {
-                shares = try await Share.list(host: host, user: user, password: password)
+                let found = try await Share.list(host: host, user: user, password: password)
+                guard !Task.isCancelled else { return }
+                shares = found
                 if shares.isEmpty { error = "No shared folders were found on \(host)." }
                 else if shares.count == 1 { share = shares[0] }
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
         }
     }
 }
@@ -247,22 +264,37 @@ struct PhotoThumbnail: View {
             if let picture { Image(uiImage: picture).resizable().scaledToFill() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }.frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 5))
-        .onAppear {
-            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+        .task(id: id) {
+            picture = nil
+            let assetID = id
+            let asset = await Task.detached(priority: .utility) {
+                PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject
+            }.value
+            guard !Task.isCancelled, let asset else { return }
             let options = PHImageRequestOptions()
-            options.deliveryMode = .fastFormat
+            options.deliveryMode = .opportunistic
+            options.isNetworkAccessAllowed = true
             request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 108, height: 108),
                                                             contentMode: .aspectFill, options: options) { image, _ in
-                DispatchQueue.main.async { picture = image }
+                guard let image else { return }
+                DispatchQueue.main.async {
+                    if id == assetID { picture = image }
+                }
             }
         }
-        .onDisappear { PHImageManager.default().cancelImageRequest(request) }
+        .onDisappear {
+            if request != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(request)
+                request = PHInvalidImageRequestID
+            }
+        }
     }
 }
 
 struct ReportView: View {
     let session: ReportSession
     @ObservedObject var otherPane: Pane
+    @ObservedObject var transfers: TransferCenter
     let onChanged: @MainActor () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var report: ScanReport
@@ -274,9 +306,10 @@ struct ReportView: View {
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
 
-    init(session: ReportSession, otherPane: Pane, onChanged: @escaping @MainActor () async -> Void) {
+    init(session: ReportSession, otherPane: Pane, transfers: TransferCenter, onChanged: @escaping @MainActor () async -> Void) {
         self.session = session
         _otherPane = ObservedObject(wrappedValue: otherPane)
+        _transfers = ObservedObject(wrappedValue: transfers)
         self.onChanged = onChanged
         _report = State(initialValue: session.initial)
     }
@@ -510,7 +543,7 @@ struct ReportView: View {
             }
             viewerOutcome = nil
         }) { request in
-            ViewerView(request: request, other: otherPane)
+            ViewerView(request: request, other: otherPane, transfers: transfers)
         }
     }
 
@@ -591,5 +624,299 @@ struct ReportView: View {
         report = updated
         selectedFiles.formIntersection(updated.fileSizes.keys)
         selectedFolders.formIntersection(updated.emptyFolders)
+    }
+}
+
+
+// A writable SMB folder is required; this measures the actual SMB path, not Wi-Fi PHY rate.
+struct ShareSpeedRequest: Identifiable {
+    let id = UUID()
+    let server: Share
+    let path: String
+}
+
+struct ShareSpeedSheet: View {
+    let request: ShareSpeedRequest
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var smbSettings = SMBSettings.shared
+    @State private var size = 32
+    @State private var compareReadSizes = false
+    @State private var running = false
+    @State private var meter = TransferMeter()
+    @State private var phase = ""
+    @State private var error: String?
+    @State private var lanTask: Task<Void, Never>?
+    @State private var lanResult = ""
+    @State private var result: Transfer.BenchmarkResult?
+    @State private var cancelling = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Connected share") {
+                    LabeledContent("Computer", value: request.server.displayName)
+                    LabeledContent("Folder", value: request.server.name + request.path)
+                }
+                Section {
+                    Picker("SMB engine", selection: $smbSettings.engine) {
+                        ForEach(SMBEngine.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .disabled(running || lanTask != nil)
+                    .accessibilityIdentifier("speed-smb-engine-picker")
+                    Text(smbSettings.engine.detail)
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Picker("Test size", selection: $size) {
+                        ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
+                    }.disabled(running || lanTask != nil)
+                    Toggle("Compare SMB read sizes", isOn: $compareReadSizes)
+                        .disabled(running || lanTask != nil)
+                    if compareReadSizes {
+                        Text("Downloads the same file four times, twice per request size. Each pass verifies the data.").font(.footnote)
+                    }
+                    Text("Uploads and downloads random data through the existing SMB connection. Requires write access and temporarily uses this much space on Windows and twice as much on iPhone.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Raw LAN comparison") {
+                    Text("Run py -3 Scripts/lan_peer.py on the Windows computer. Allow TCP 49729 on your private LAN.").font(.footnote)
+                    if lanTask != nil {
+                        Button("Cancel LAN test") { lanTask?.cancel() }
+                    } else {
+                        Button("Test LAN connection") {
+                            lanResult = ""
+                            let testSize = size
+                            lanTask = Task {
+                                defer { lanTask = nil }
+                                do { lanResult = try await LANBenchmark.measure(host: request.server.host, mib: testSize) }
+                                catch { lanResult = Task.isCancelled ? "Cancelled" : error.localizedDescription }
+                            }
+                        }.disabled(running || lanTask != nil)
+                    }
+                    if !lanResult.isEmpty { Text(lanResult).textSelection(.enabled) }
+                }
+                if running {
+                    Section {
+                        Text(cancelling ? "Cancelling and cleaning up…" : phase)
+                        TimelineView(.periodic(from: .now, by: 0.3)) { _ in
+                            ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * (compareReadSizes ? 5 : 2) * 1024 * 1024)))
+                        }
+                        Button("Cancel test", role: .destructive) {
+                            cancelling = true
+                            meter.cancel()
+                        }.disabled(cancelling)
+                    }
+                }
+                if let result {
+                    Section("Measured SMB throughput · \(result.engine.title)") {
+                        metric("iPhone → Windows", rate: result.uploadRate, seconds: result.uploadSeconds)
+                        ForEach(result.reads.indices, id: \.self) { index in
+                            let sample = result.reads[index]
+                            let title = result.reads.count == 1 ? "Windows → iPhone" : "Download \(index + 1) · \(sample.size.rawValue)"
+                            metric(title, rate: Double(result.bytes) / max(sample.seconds, 0.001), seconds: sample.seconds)
+                        }
+                        Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
+                            .foregroundStyle(.green).font(.footnote)
+                    }
+                    Section("Request timings") { Text(result.diagnostics).font(.footnote).textSelection(.enabled) }
+                    Section("Interpretation") {
+                        Text("This includes SMB, both devices' storage/cache and network overhead. Compare each direction with a separate local LAN speed test to distinguish an SMB bottleneck from Wi-Fi or Ethernet. It is not an internet speed test.")
+                            .font(.footnote)
+                    }
+                }
+                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if !running && lanTask == nil {
+                    Section { Button("Start speed test", systemImage: "speedometer") { start() } }
+                }
+            }
+            .navigationTitle("SMB speed test")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(running || lanTask != nil) } }
+        }
+        .interactiveDismissDisabled(running || lanTask != nil)
+    }
+
+    private func metric(_ title: String, rate: Double, seconds: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline)
+            Text(TransferRate.speedText(rate)).font(.title3.bold()).monospacedDigit()
+            Text(String(format: "%.2f seconds", seconds)).font(.caption).foregroundStyle(.secondary)
+        }.padding(.vertical, 4)
+    }
+
+    private func start() {
+        guard !running else { return }
+        result = nil
+        error = nil
+        cancelling = false
+        running = true
+        meter = TransferMeter()
+        let current = meter
+        let bytes = Int64(size) * 1024 * 1024
+        Task {
+            defer { running = false; cancelling = false }
+            do {
+                result = try await Transfer.benchmark(server: request.server, path: request.path, bytes: bytes, meter: current, compareReadSizes: compareReadSizes) { phase = $0 }
+            } catch is CancellationError {
+                self.error = "Test cancelled."
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+
+// Editing a saved name never changes the actual folder or its access grant.
+struct FolderAliasSheet: View {
+    let session: FolderAliasSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var index = 0
+    @State private var name = ""
+    @State private var examples: [String] = []
+    @FocusState private var focused: Bool
+    private var request: FolderAliasRequest { session.requests[index] }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    RenameNameField(prompt: "Folder display name", name: $name)
+                        .focused($focused)
+                        .accessibilityIdentifier("alias-editor-name")
+                } header: {
+                    Text("Display name")
+                } footer: {
+                    Text("Only changes the name in NewExplorer. Files, folders and permissions stay unchanged.")
+                }
+                Section("Selected folder") {
+                    LabeledContent("Original name", value: request.original)
+                    LabeledContent("Location", value: request.place.title)
+                    if !examples.isEmpty {
+                        Text("Contains: " + examples.joined(separator: ", ")).font(.callout)
+                    }
+                    if request.suggested {
+                        Text("iOS did not supply an identifiable app name. Give this folder a friendly name, or keep its current name.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if session.requests.count > 1 {
+                        Text("Folder \(index + 1) of \(session.requests.count)").font(.caption)
+                    }
+                }
+            }
+            .navigationTitle(request.suggested ? "Name folder shortcut" : "Rename shortcut")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(request.suggested ? "Keep name" : "Cancel") { advance() }
+                        .accessibilityIdentifier("alias-keep-name")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleaned = RenameNameField.sanitized(name)
+                        guard !cleaned.isEmpty else { return }
+                        Places.shared.rename(id: request.id, in: request.place, to: cleaned)
+                        advance()
+                    }.disabled(RenameNameField.sanitized(name).isEmpty)
+                    .accessibilityIdentifier("alias-save")
+                }
+            }
+        }
+        .task(id: request.id) {
+            let current = request
+            name = current.name
+            examples = []
+            focused = true
+            guard let grant = Places.shared.folderGrant(id: current.id, in: current.place) else { return }
+            let url = grant.url
+            let result = await Task.detached { () -> [String] in
+                (try? withExtendedLifetime(grant) {
+                    try Files.read(url) { folder in
+                        guard let listing = Files.fm.enumerator(at: folder, includingPropertiesForKeys: nil,
+                                                                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return [String]() }
+                        var names: [String] = []
+                        for case let item as URL in listing {
+                            names.append(item.lastPathComponent)
+                            if names.count == 3 { break }
+                        }
+                        return names
+                    }
+                }) ?? []
+            }.value
+            if !Task.isCancelled, request.id == current.id { examples = result }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func advance() {
+        if index + 1 < session.requests.count {
+            index += 1
+            name = request.name
+            examples = []
+        } else { dismiss() }
+    }
+}
+
+private struct RenameNameField: View {
+    let prompt: String
+    @Binding var name: String
+
+    static func sanitized(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        TextField(prompt, text: $name, axis: .vertical)
+            .font(.title2)
+            .lineLimit(1...5)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .onChange(of: name) { _, updated in
+                if updated.contains("\n") || updated.contains("\r") {
+                    name = updated.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+                }
+            }
+    }
+}
+
+struct ItemRenameSheet: View {
+    @State private var name: String
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+    let save: (String) -> Void
+
+    init(name: String, save: @escaping (String) -> Void) {
+        _name = State(initialValue: name)
+        self.save = save
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                RenameNameField(prompt: "Name", name: $name)
+                    .focused($focused)
+                    .accessibilityIdentifier("item-rename-name")
+            }
+            .navigationTitle("Rename")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleaned = RenameNameField.sanitized(name)
+                        guard !cleaned.isEmpty else { return }
+                        dismiss()
+                        save(cleaned)
+                    }
+                    .disabled(RenameNameField.sanitized(name).isEmpty)
+                }
+            }
+        }
+        .onAppear { focused = true }
     }
 }

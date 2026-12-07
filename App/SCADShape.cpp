@@ -35,6 +35,7 @@
 #include <Bnd_Box.hxx>
 #include <GCPnts_TangentialDeflection.hxx>
 #include <GC_MakeCircle.hxx>
+#include <Geom_Surface.hxx>
 #include <GProp_GProps.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <Interface_Static.hxx>
@@ -408,7 +409,9 @@ Mesh2D extract2DMesh(const TopoDS_Shape &shape2D, CADReadProgress &progress) {
     for (const auto &kv : directedCount) {
         int u = kv.first.first;
         int v = kv.first.second;
-        if (kv.second > directedCount[{v, u}]) {
+        auto rev = directedCount.find({v, u});
+        int revCount = (rev != directedCount.end()) ? rev->second : 0;
+        if (kv.second > revCount) {
             out.boundaryEdges.push_back({u, v});
         }
     }
@@ -684,7 +687,7 @@ std::vector<std::array<Vec3, 3>> convexHull3D(const std::vector<Vec3> &rawPoints
         for (const auto &kv : edgeCount) {
             int u = kv.first.first;
             int v = kv.first.second;
-            if (kv.second == 1 && edgeCount[{v, u}] == 0) {
+            if (kv.second == 1 && edgeCount.find({v, u}) == edgeCount.end()) {
                 faces.push_back(makeFace(u, v, static_cast<int>(idx), center));
             }
         }
@@ -740,6 +743,7 @@ extern "C" SCADShape *SCADMakeBox(double dx, double dy, double dz, int centered)
         return emptyShape(false);
     }
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         gp_Pnt origin = centered ? gp_Pnt(-dx * 0.5, -dy * 0.5, -dz * 0.5) : gp_Pnt(0, 0, 0);
         return wrapShape(BRepPrimAPI_MakeBox(origin, dx, dy, dz).Shape(), false);
     } catch (...) {
@@ -750,6 +754,7 @@ extern "C" SCADShape *SCADMakeBox(double dx, double dy, double dz, int centered)
 extern "C" SCADShape *SCADMakeSphere(double r, int segments) {
     if (!std::isfinite(r) || r <= kEps) return emptyShape(false);
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         if (segments >= 3 && segments <= 24) {
             int lon = segments;
             int lat = std::max(2, (segments + 1) / 2);
@@ -789,6 +794,7 @@ extern "C" SCADShape *SCADMakeCylinder(double h, double r1, double r2, int cente
         return emptyShape(false);
     }
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         double z0 = centered ? -h * 0.5 : 0.0;
         if (segments >= 3 && segments <= 24) {
             int n = segments;
@@ -833,6 +839,7 @@ extern "C" SCADShape *SCADMakePolyhedron(const double *points, int pointCount,
                                          const int *faceIndices, const int *faceCounts, int faceCount) {
     if (!points || pointCount < 3 || !faceIndices || !faceCounts || faceCount < 1) return emptyShape(false);
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         std::vector<gp_Pnt> pts(pointCount);
         for (int i = 0; i < pointCount; ++i) {
             pts[i] = gp_Pnt(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]);
@@ -876,6 +883,7 @@ extern "C" SCADShape *SCADMakePolyhedron(const double *points, int pointCount,
 extern "C" SCADShape *SCADFromTriangles(const float *positions, long floatCount) {
     if (!positions || floatCount < 9) return emptyShape(false);
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         long triCount = floatCount / 9;
         if (triCount > 250000) return emptyShape(false);
         std::vector<TopoDS_Face> faces;
@@ -898,6 +906,7 @@ extern "C" SCADShape *SCADFromTriangles(const float *positions, long floatCount)
 extern "C" SCADShape *SCADMakeCircle2D(double r, int segments) {
     if (!std::isfinite(r) || r <= kEps) return emptyShape(true);
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         if (segments >= 3 && segments <= 24) {
             std::vector<Vec2> ring(segments);
             for (int i = 0; i < segments; ++i) {
@@ -922,6 +931,7 @@ extern "C" SCADShape *SCADMakeSquare2D(double dx, double dy, int centered) {
     double y0 = centered ? -dy * 0.5 : 0.0;
     std::vector<Vec2> ring = {{x0, y0}, {x0 + dx, y0}, {x0 + dx, y0 + dy}, {x0, y0 + dy}};
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         return wrapShape(buildPolygonsWithHoles2D({ring}), true);
     } catch (...) {
         return emptyShape(true);
@@ -929,9 +939,11 @@ extern "C" SCADShape *SCADMakeSquare2D(double dx, double dy, int centered) {
 }
 
 extern "C" SCADShape *SCADMakePolygon2D(const double *points, int pointCount,
-                                        const int *ringIndices, const int *ringCounts, int ringCount) {
+                                        const int *ringIndices, const int *ringCounts, int ringCount,
+                                        int nonZeroFill) {
     if (!points || pointCount < 3) return emptyShape(true);
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
         std::vector<std::vector<Vec2>> rings;
         if (!ringIndices || !ringCounts || ringCount <= 0) {
             std::vector<Vec2> single;
@@ -951,6 +963,18 @@ extern "C" SCADShape *SCADMakePolygon2D(const double *points, int pointCount,
                 if (ring.size() >= 3) rings.push_back(std::move(ring));
             }
         }
+        if (nonZeroFill) {
+            manifold::Polygons polys;
+            polys.reserve(rings.size());
+            for (const auto &ring : rings) {
+                manifold::SimplePolygon sp;
+                sp.reserve(ring.size());
+                for (const auto &pt : ring) sp.push_back({pt.x, pt.y});
+                polys.push_back(std::move(sp));
+            }
+            manifold::CrossSection cs(polys, manifold::CrossSection::FillRule::NonZero);
+            return wrapShape(crossSectionToShape2D(cs), true);
+        }
         return wrapShape(buildPolygonsWithHoles2D(rings), true);
     } catch (...) {
         return emptyShape(true);
@@ -964,6 +988,8 @@ extern "C" SCADShape *SCADLinearExtrude(const SCADShape *shape2D, double height,
     if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || scaleX < 0 || scaleY < 0) return emptyShape(false);
     try {
         Handle(CADReadProgress) progress = new CADReadProgress(token);
+        std::unique_lock<std::timed_mutex> lock(CADGate(), std::defer_lock);
+        while (!lock.try_lock_for(std::chrono::milliseconds(50))) progress->check();
         progress->check();
         double z0 = centered ? -height * 0.5 : 0.0;
 
@@ -1031,6 +1057,8 @@ extern "C" SCADShape *SCADLinearExtrude(const SCADShape *shape2D, double height,
             }
         }
         return wrapShape(sewFacesToSolid(faces), false);
+    } catch (const CADCancelled &) {
+        return emptyShape(false);
     } catch (...) {
         return emptyShape(false);
     }
@@ -1043,6 +1071,8 @@ extern "C" SCADShape *SCADRotateExtrude(const SCADShape *shape2D, double angleDe
     }
     try {
         Handle(CADReadProgress) progress = new CADReadProgress(token);
+        std::unique_lock<std::timed_mutex> lock(CADGate(), std::defer_lock);
+        while (!lock.try_lock_for(std::chrono::milliseconds(50))) progress->check();
         progress->check();
         double clampedDeg = std::clamp(angleDegrees, -360.0, 360.0);
 
@@ -1141,6 +1171,8 @@ extern "C" SCADShape *SCADRotateExtrude(const SCADShape *shape2D, double angleDe
         double rad = std::abs(clampedDeg) * (kPi / 180.0);
         TopoDS_Shape rev = BRepPrimAPI_MakeRevol(inXZ, axis, rad, Standard_True).Shape();
         return wrapShape(rev, false);
+    } catch (const CADCancelled &) {
+        return emptyShape(false);
     } catch (...) {
         return emptyShape(false);
     }
@@ -1200,6 +1232,8 @@ extern "C" SCADShape *SCADProjection2D(const SCADShape *shape3D, int cutAtZ0, co
         if (projTris.empty()) return emptyShape(true);
         manifold::CrossSection merged(projTris, manifold::CrossSection::FillRule::Positive);
         return wrapShape(crossSectionToShape2D(merged), true);
+    } catch (const CADCancelled &) {
+        return emptyShape(true);
     } catch (...) {
         return emptyShape(true);
     }
@@ -1276,6 +1310,8 @@ extern "C" SCADShape *SCADOffset2D(const SCADShape *shape2D, double delta, int r
             for (const auto &m : marginParts) cutList.push_back(m);
             return wrapShape(unifyIfReasonable(booleanShapes(1, cutList, *progress)), true);
         }
+    } catch (const CADCancelled &) {
+        return emptyShape(true);
     } catch (...) {
         return emptyShape(true);
     }
@@ -1287,6 +1323,13 @@ extern "C" SCADShape *SCADTransform(const SCADShape *shape, const double m[16]) 
         if (!std::isfinite(m[i])) return emptyShape(shape->is2D);
     }
     try {
+        std::lock_guard<std::timed_mutex> lock(CADGate());
+        // Pure 2D transforms ignore Z translation (m[11]) in OpenSCAD so 2D shapes stay in XY.
+        bool stays2D = shape->is2D &&
+            std::abs(m[8]) <= 1e-9 && std::abs(m[9]) <= 1e-9 &&
+            std::abs(m[2]) <= 1e-9 && std::abs(m[6]) <= 1e-9;
+        double tz = stays2D ? 0.0 : m[11];
+
         gp_Mat lin(m[0], m[1], m[2],
                    m[4], m[5], m[6],
                    m[8], m[9], m[10]);
@@ -1324,36 +1367,44 @@ extern "C" SCADShape *SCADTransform(const SCADShape *shape, const double m[16]) 
             gp_Trsf trsf;
             trsf.SetValues(a00, a01, a02, m[3],
                            a10, a11, a12, m[7],
-                           a20, a21, a22, m[11]);
+                           a20, a21, a22, tz);
             current = BRepBuilderAPI_Transform(current, trsf, Standard_True).Shape();
         } else {
             gp_GTrsf gtrsf(gp_Mat(a00, a01, a02,
                                   a10, a11, a12,
                                   a20, a21, a22),
-                           gp_XYZ(m[3], m[7], m[11]));
+                           gp_XYZ(m[3], m[7], tz));
             current = BRepBuilderAPI_GTransform(current, gtrsf, Standard_True).Shape();
         }
 
-        bool stays2D = shape->is2D &&
-            std::abs(m[8]) <= 1e-9 && std::abs(m[9]) <= 1e-9 && std::abs(m[11]) <= 1e-9 &&
-            std::abs(m[2]) <= 1e-9 && std::abs(m[6]) <= 1e-9;
         if (stays2D) {
-            // Ensure 2D face normal still points +Z after mirror/2D reflection.
+            // Ensure every 2D face normal still points +Z after mirror/2D reflection and preserve multi-face compounds.
             BRep_Builder builder;
             TopoDS_Compound fixed2D;
             builder.MakeCompound(fixed2D);
             int count = 0;
             for (TopExp_Explorer ex(current, TopAbs_FACE); ex.More(); ex.Next()) {
                 TopoDS_Face f = TopoDS::Face(ex.Current());
-                GProp_GProps props;
-                BRepGProp::SurfaceProperties(f, props);
-                // Re-orient if needed via wire check.
+                Standard_Real umin = 0, umax = 0, vmin = 0, vmax = 0;
+                BRepTools::UVBounds(f, umin, umax, vmin, vmax);
+                TopLoc_Location loc;
+                Handle(Geom_Surface) surf = BRep_Tool::Surface(f, loc);
+                if (!surf.IsNull()) {
+                    gp_Pnt pt;
+                    gp_Vec du, dv;
+                    surf->D1(0.5 * (umin + umax), 0.5 * (vmin + vmax), pt, du, dv);
+                    gp_Vec n = du.Crossed(dv).Transformed(loc.Transformation());
+                    if (f.Orientation() == TopAbs_REVERSED) n.Reverse();
+                    if (n.Z() < 0) f.Reverse();
+                }
                 builder.Add(fixed2D, f);
                 ++count;
             }
             if (count == 1) {
                 TopoDS_Iterator it(fixed2D);
                 if (it.More()) current = it.Value();
+            } else if (count > 1) {
+                current = fixed2D;
             }
         }
         return wrapShape(current, stays2D);
@@ -1378,6 +1429,15 @@ extern "C" SCADShape *SCADBoolean(int op, const SCADShapeList *list, const CADCa
     if (!list || list->items.empty()) return emptyShape(false);
     const auto &shapes = list->items;
     const int count = static_cast<int>(shapes.size());
+    bool is2D = shapes[0] ? shapes[0]->is2D : false;
+    if (op == 0) {
+        for (int i = 0; i < count; ++i) {
+            if (shapes[i] && !shapes[i]->shape.IsNull()) {
+                is2D = shapes[i]->is2D;
+                break;
+            }
+        }
+    }
     try {
         Handle(CADReadProgress) progress = new CADReadProgress(token);
         std::unique_lock<std::timed_mutex> lock(CADGate(), std::defer_lock);
@@ -1394,7 +1454,6 @@ extern "C" SCADShape *SCADBoolean(int op, const SCADShapeList *list, const CADCa
             }
         }
 
-        bool is2D = shapes[0] ? shapes[0]->is2D : false;
         std::vector<TopoDS_Shape> valid;
         for (int i = 0; i < count; ++i) {
             if (shapes[i] && !shapes[i]->shape.IsNull() && shapes[i]->is2D == is2D) {
@@ -1403,8 +1462,10 @@ extern "C" SCADShape *SCADBoolean(int op, const SCADShapeList *list, const CADCa
         }
         if (valid.empty()) return emptyShape(is2D);
         return wrapShape(booleanShapes(op, valid, *progress), is2D);
+    } catch (const CADCancelled &) {
+        return emptyShape(is2D);
     } catch (...) {
-        return emptyShape(shapes[0] ? shapes[0]->is2D : false);
+        return emptyShape(is2D);
     }
 }
 
@@ -1457,6 +1518,8 @@ extern "C" SCADShape *SCADHull(const SCADShapeList *list, const CADCancel *token
             if (!f.IsNull()) faces.push_back(f);
         }
         return wrapShape(unifyIfReasonable(sewFacesToSolid(faces)), false);
+    } catch (const CADCancelled &) {
+        return emptyShape(false);
     } catch (...) {
         return emptyShape(false);
     }
@@ -1528,6 +1591,8 @@ extern "C" SCADShape *SCADMinkowski(const SCADShape *a, const SCADShape *b, cons
             if (!f.IsNull()) faces.push_back(f);
         }
         return wrapShape(unifyIfReasonable(sewFacesToSolid(faces)), false);
+    } catch (const CADCancelled &) {
+        return emptyShape(false);
     } catch (...) {
         return emptyShape(false);
     }

@@ -26,7 +26,8 @@ SCADShape *SCADFromTriangles(const float *positions, long floatCount);
 SCADShape *SCADMakeCircle2D(double r, int segments);
 SCADShape *SCADMakeSquare2D(double dx, double dy, int centered);
 SCADShape *SCADMakePolygon2D(const double *points, int pointCount,
-                             const int *ringIndices, const int *ringCounts, int ringCount);
+                             const int *ringIndices, const int *ringCounts, int ringCount,
+                             int nonZeroFill);
 
 // 2D <-> 3D operations and 2D offsetting.
 SCADShape *SCADLinearExtrude(const SCADShape *shape2D, double height, int centered,

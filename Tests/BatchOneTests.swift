@@ -341,3 +341,29 @@ final class BatchOneTests: XCTestCase {
         return out
     }
 }
+
+
+extension BatchOneTests {
+    func testTransferRateUsesRollingBytesAndSuppressesStalledETA() throws {
+        var rate = TransferRate()
+        rate.reset(bytes: 0, now: 10)
+        rate.observe(bytes: 500_000, now: 10.5)
+        XCTAssertNil(rate.bytesPerSecond)
+        rate.observe(bytes: 1_000_000, now: 11)
+        XCTAssertEqual(try XCTUnwrap(rate.bytesPerSecond), 1_000_000, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(rate.remaining(bytes: 1_000_000, total: 4_000_000)), 3, accuracy: 0.001)
+        XCTAssertNil(rate.remaining(bytes: 1_000_000, total: nil))
+        XCTAssertNil(rate.remaining(bytes: 1_000_000, total: 1_000_000))
+        rate.observe(bytes: 1_000_000, now: 14)
+        XCTAssertTrue(rate.stalled)
+        XCTAssertNil(rate.remaining(bytes: 1_000_000, total: 4_000_000))
+        rate.observe(bytes: 1_100_000, now: 15)
+        XCTAssertNil(rate.bytesPerSecond)
+        rate.observe(bytes: 2_100_000, now: 16)
+        XCTAssertFalse(rate.stalled)
+        XCTAssertNotNil(rate.bytesPerSecond)
+        rate.reset(bytes: 2_100_000, now: 17)
+        XCTAssertNil(rate.bytesPerSecond)
+        XCTAssertEqual(TransferRate.etaText(62), "1 min 02 s")
+    }
+}

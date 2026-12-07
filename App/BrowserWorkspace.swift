@@ -38,6 +38,7 @@ struct FavoriteLocation: Codable, Identifiable {
     let title: String
     let spot: PaneSpot
     let bookmark: Data?
+    var pathKey: String? = nil
 }
 
 @MainActor
@@ -52,9 +53,24 @@ final class FavoriteLocations: ObservableObject {
     func add(from pane: Pane) throws {
         guard let spot = pane.favoriteSpot else { return }
         var bookmark: Data?
-        if spot.kind == .folder, case let .folder(grant, _) = pane.location { bookmark = try grant.bookmark() }
-        let item = FavoriteLocation(title: pane.location.addressText, spot: spot, bookmark: bookmark)
-        guard !items.contains(where: { $0.spot == spot && $0.bookmark == bookmark && $0.title == item.title }) else { return }
+        var pathKey: String?
+        if spot.kind == .folder, case let .folder(grant, url) = pane.location {
+            bookmark = try grant.bookmark()
+            pathKey = url.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let item = FavoriteLocation(title: pane.location.addressText, spot: spot, bookmark: bookmark, pathKey: pathKey)
+        guard !items.contains(where: { existing in
+            if let pathKey {
+                if let existingPath = existing.pathKey { return existingPath == pathKey }
+                if existing.spot == spot, let data = existing.bookmark,
+                   let (grant, _) = try? FolderGrant.restore(data) {
+                    let resolved = PaneSpot.descend(grant.url, existing.spot.path).standardizedFileURL.resolvingSymlinksInPath().path
+                    return resolved == pathKey
+                }
+                return false
+            }
+            return existing.spot == spot && existing.title == item.title
+        }) else { return }
         items.append(item)
         save()
     }

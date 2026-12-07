@@ -27,13 +27,13 @@ struct SMBDirectory: RecoveryDirectory {
     let server: Share
     let path: String
     func names() async throws -> [String] {
-        try await server.client.contentsOfDirectory(atPath: path).compactMap { $0[.nameKey] as? String }
+        try await server.backend.contentsOfDirectory(atPath: path).map(\.name)
     }
     func rename(_ from: String, to: String) async throws {
-        try await server.client.moveItem(atPath: server.child(path, from), toPath: server.child(path, to))
+        try await server.backend.moveItem(atPath: server.child(path, from), toPath: server.child(path, to))
     }
     func remove(_ name: String) async throws {
-        try await server.client.removeItem(atPath: server.child(path, name))
+        try await server.backend.removeItem(atPath: server.child(path, name))
     }
 }
 
@@ -104,6 +104,35 @@ actor ShareRecovery {
             if replacing { try await remote.remove(record.backup) }
             try FileManager.default.removeItem(at: file(record.id))
         } catch { /* The durable record is reconciled on the next successful listing. */ }
+    }
+
+    // A benchmark only ever owns its unique staging file; nothing is published or replaced.
+    // The durable upload record also allows recovery after cancellation, disconnection or app termination.
+    func withBenchmarkStage<T>(in folder: ShareFolder, remote: RecoveryDirectory,
+                               run: (String) async throws -> T) async throws -> T {
+        try await recover(in: folder, remote: remote)
+        let id = UUID()
+        let record = Record(id: id, folder: folder, name: "Benchmark-" + id.uuidString,
+                            upload: true, replacing: false)
+        // Fail before writing if an unexpected existing path matches our staging name.
+        let existing = try await remote.names()
+        guard !existing.contains(where: {
+            $0.caseInsensitiveCompare(record.stage) == .orderedSame
+        }) else { throw ExplorerError("The temporary speed-test filename already exists.") }
+        try save(record)
+        active.insert(record.id)
+        defer { active.remove(record.id) }
+        let result: Result<T, Error>
+        do { result = .success(try await run(record.stage)) }
+        catch { result = .failure(error) }
+        do { try await reconcile(record, remote) }
+        catch {
+            if case let .failure(runError) = result {
+                throw ExplorerError("Speed test failed (\(runError.localizedDescription)). Cleanup is pending — reopen this shared folder to remove the temporary file. " + error.localizedDescription)
+            }
+            throw ExplorerError("Speed-test cleanup is pending. Reopen this shared folder to recover the temporary file. " + error.localizedDescription)
+        }
+        return try result.get()
     }
 
     func renameCaseOnly(in folder: ShareFolder, remote: RecoveryDirectory, from original: String, to name: String) async throws {

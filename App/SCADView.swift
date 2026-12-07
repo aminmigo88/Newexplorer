@@ -58,6 +58,7 @@ final class SCADViewController: UIViewController {
         activeCancellation?.cancel()
         workTask?.cancel()
         if let folder = tempExportFolder {
+            Files.releaseWorkspace(folder)
             try? FileManager.default.removeItem(at: folder)
         }
     }
@@ -123,6 +124,9 @@ final class SCADViewController: UIViewController {
             paramsButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             paramsButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
+            exportButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            exportButton.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8),
+
             modeSwitch.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
             modeSwitch.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
@@ -132,6 +136,8 @@ final class SCADViewController: UIViewController {
             contentHost.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
+        exportLeadingToParams = exportButton.leadingAnchor.constraint(equalTo: paramsButton.trailingAnchor, constant: 8)
+        exportLeadingToEdge = exportButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12)
         updateExportConstraint()
         refreshToolbar()
         refreshContent()
@@ -143,18 +149,12 @@ final class SCADViewController: UIViewController {
     private func updateExportConstraint() {
         exportLeadingToParams?.isActive = false
         exportLeadingToEdge?.isActive = false
-        let toParams = exportButton.leadingAnchor.constraint(equalTo: paramsButton.trailingAnchor, constant: 8)
-        let toEdge = exportButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12)
-        exportLeadingToParams = toParams
-        exportLeadingToEdge = toEdge
-        exportButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor).isActive = true
-        exportButton.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8).isActive = true
         if parameters.isEmpty {
             paramsButton.isHidden = true
-            toEdge.isActive = true
+            exportLeadingToEdge?.isActive = true
         } else {
             paramsButton.isHidden = false
-            toParams.isActive = true
+            exportLeadingToParams?.isActive = true
         }
     }
 
@@ -341,21 +341,43 @@ final class SCADViewController: UIViewController {
         activeCancellation = cancel
 
         workTask = Task { [weak self] in
-            do {
-                let updatedDoc: PlainTextDocument
-                let effectiveOverrides: [String: SCADValue]
-                if saveToFile, let target {
-                    let rewritten = SCADDocument.rewriteSource(currentDoc.text, parameters: currentParams, overrides: newOverrides)
+            let updatedDoc: PlainTextDocument
+            let effectiveOverrides: [String: SCADValue]
+            if saveToFile, let target {
+                let rewritten = SCADDocument.rewriteSource(currentDoc.text, parameters: currentParams, overrides: newOverrides)
+                do {
                     updatedDoc = try await Task.detached(priority: .userInitiated) {
                         try withExtendedLifetime(target.keep) {
                             try PlainTextFile.save(rewritten, to: target.url, document: currentDoc)
                         }
                     }.value
-                    effectiveOverrides = [:]
-                } else {
-                    updatedDoc = currentDoc
-                    effectiveOverrides = newOverrides
+                } catch is CancellationError {
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.refreshToolbar()
+                    return
+                } catch {
+                    // Preserve the existing rendered model if saving failed (for example on an external-change conflict).
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.refreshToolbar()
+                    self.showBanner(error.localizedDescription, shareURL: nil)
+                    return
                 }
+                guard let self, !Task.isCancelled else { return }
+                // Commit the saved file version immediately so a later evaluation error never leaves a stale TextFileVersion.
+                self.document = updatedDoc
+                self.parameters = SCADDocument.parseParameters(in: updatedDoc.text)
+                self.overrides = [:]
+                self.onRecordModified()
+                self.updateExportConstraint()
+                effectiveOverrides = [:]
+            } else {
+                updatedDoc = currentDoc
+                effectiveOverrides = newOverrides
+            }
+
+            do {
                 let output = try await Task.detached(priority: .userInitiated) {
                     try SCADDocument.evaluate(source: updatedDoc.text, folder: folder,
                                               overrides: effectiveOverrides, cancellation: cancel)
@@ -365,7 +387,6 @@ final class SCADViewController: UIViewController {
                 if saveToFile {
                     self.parameters = output.parameters
                     self.overrides = [:]
-                    self.onRecordModified()
                 } else {
                     self.overrides = newOverrides
                 }
@@ -426,6 +447,7 @@ final class SCADViewController: UIViewController {
                         scratch = existing
                     } else {
                         let made = try Files.workspace()
+                        Files.protectWorkspace(made)
                         self.tempExportFolder = made
                         scratch = made
                     }
@@ -582,7 +604,7 @@ struct SCADParametersSheet: View {
                         get: { values[param.name]?.numberValue ?? param.defaultValue.numberValue ?? lo },
                         set: { values[param.name] = .number($0) }
                     ), format: .number)
-                    .keyboardType(.decimalPad)
+                    .keyboardType(lo < 0 ? .numbersAndPunctuation : .decimalPad)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 84)
                     .textFieldStyle(.roundedBorder)

@@ -62,7 +62,7 @@ enum FileActions {
         case let .share(server, path):
             switch action {
             case let .createFolder(name):
-                try await server.client.createDirectory(atPath: server.child(path, try Transfer.windowsName(name)))
+                try await server.backend.createDirectory(atPath: server.child(path, try Transfer.windowsName(name)))
             case .createFile:
                 throw ExplorerError("Create the text file in a folder on this iPhone, then copy it to the share.")
             case let .rename(entry, name):
@@ -70,7 +70,7 @@ enum FileActions {
                 try await renameOnShare(entry, to: name, siblings: siblings,
                                         remote: SMBDirectory(server: server, path: path), in: ShareFolder(server, path))
             case let .delete(entries):
-                for entry in entries { try await server.client.removeItem(atPath: server.child(path, try safeName(entry.name))) }
+                for entry in entries { try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name))) }
             }
             return nil
         case .archive:
@@ -145,7 +145,7 @@ enum FileActions {
     static func clearTemporaryFiles() async throws {
         try await Task.detached {
             for url in try Files.fm.contentsOfDirectory(at: Files.fm.temporaryDirectory, includingPropertiesForKeys: nil) {
-                guard url.lastPathComponent.hasPrefix("NX-") else { continue }
+                guard url.lastPathComponent.hasPrefix("NX-"), !Files.isProtectedWorkspace(url) else { continue }
                 try Files.fm.removeItem(at: url)
             }
         }.value
