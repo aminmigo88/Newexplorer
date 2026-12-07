@@ -210,8 +210,8 @@ final class Build37Tests: XCTestCase {
             isCompanion: false
         )
         defer { store.forget(anon) }
-        reloaded.remember(anon, auth: .none)
-        XCTAssertEqual(reloaded.auth(for: anon), .none)
+        reloaded.remember(anon, auth: WebDAVAuth.none)
+        XCTAssertEqual(reloaded.auth(for: anon), WebDAVAuth.none)
 
         reloaded.forget(server)
         reloaded.forget(anon)

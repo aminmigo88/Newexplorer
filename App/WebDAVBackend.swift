@@ -279,7 +279,7 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     }
 
     func unregisterUploadProgress(taskID: Int) {
-        lock.withLock { uploadProgressHandlers.removeValue(forKey: taskID) }
+        _ = lock.withLock { uploadProgressHandlers.removeValue(forKey: taskID) }
     }
 
     func registerStreamDownload(taskID: Int, state: StreamingDownloadState) {
@@ -320,7 +320,7 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.performDefaultHandling, nil)
@@ -461,7 +461,7 @@ final class SavedWebDAVServers: ObservableObject {
     func auth(for server: SavedWebDAVServer) -> WebDAVAuth? {
         switch server.authKind {
         case .none:
-            return .none
+            return WebDAVAuth.none
         case .token:
             guard let tok = WebDAVKeychain.get(account: server.id), !tok.isEmpty else { return nil }
             return .token(tok)
@@ -1280,7 +1280,10 @@ final class WebDAVSession: @unchecked Sendable {
                                   trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
         let streamCount = max(2, min(capabilities.maxStreams, 6))
-        let chunkSize = Int64(max(1 * 1024 * 1024, min(capabilities.chunkSize, 4 * 1024 * 1024)))
+        let minChunk = 1_048_576
+        let maxChunk = 4_194_304
+        let clampedChunk = max(minChunk, min(capabilities.chunkSize, maxChunk))
+        let chunkSize = Int64(clampedChunk)
         let url = itemURL(forPath: path)
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
@@ -1487,7 +1490,9 @@ final class WebDAVSession: @unchecked Sendable {
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
 
         let uploadID = initInfo.id
-        let chunkSize = max(512 * 1024, min(initInfo.chunk_size, 8 * 1024 * 1024))
+        let minUploadChunk = 524_288
+        let maxUploadChunk = 8_388_608
+        let chunkSize = max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk))
         let maxStreams = max(1, min(initInfo.max_streams ?? capabilities.maxStreams, 6))
 
         let abortRemote: () async -> Void = {
