@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.18.35 (build 35)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.19.36 (build 36)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -253,18 +253,18 @@ Keep the same bundle ID for every update. iOS treats a different bundle ID as a 
 
 The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
 
-1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
+1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.18.35-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+4. It uploads the artifact **Newexplorer-v0.19.36-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
 ### Xcode
 
-You need a Mac with Xcode 16.3 or later and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
+You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
-1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh` and `bash Scripts/prepare_manifold.sh` to prepare the pinned SMB client, SFTP client and Manifold + Clipper2 CSG sources.
+1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh`, `bash Scripts/prepare_manifold.sh` and `bash Scripts/build_rust_smb.sh` to prepare the pinned AMSMB2 client, SFTP client, Manifold + Clipper2 CSG sources, and pure-Rust `smb2` static library (`Vendor/rust-smb`).
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
 3. In the same folder, run this with your App ID:
 
@@ -285,6 +285,7 @@ Notes:
   - LibArchive 0.1.6 for reading archives (BSD)
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
   - Citadel 0.12.1 for SSH and SFTP (MIT)
+- `smb2` 0.43.4 (`vdavid/smb2`, MIT OR Apache-2.0) provides the optional pure-Rust **Rust (smb2)** SMB2/3 engine (`RustSMB/`, built by `Scripts/build_rust_smb.sh` and statically linked into the app).
 - Manifold 3.0.1 (Apache-2.0) and Clipper2 1.5.2 (Boost-1.0) evaluate interactive OpenSCAD 3D CSG previews, 2D offsets and STL exports (`Scripts/prepare_manifold.sh`).
 - Open CASCADE Technology 7.9.3 reads STEP and IGES files and exports OpenSCAD B-Rep `.step`/`.stp` CAD solids (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
@@ -321,6 +322,14 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.19.36 (build 36)
+
+- **Pure-Rust SMB2/3 Engine (`Rust (smb2)`, Milestone 2 / Option B)**:
+  - Integrates the pure-Rust `vdavid/smb2` (`0.43.4`, MIT OR Apache-2.0, zero C dependencies) SMB2/3 client as a selectable **SMB engine** (**Rust (smb2)**) alongside **Pipelined (Fast)** (default) and **Legacy (8 MiB)** across **⚙︎**, **Connect to Windows**, and **SMB speed test**.
+  - Supports SMB 2.0.2–3.1.1, AES-CMAC/GMAC/HMAC signing, SMB3 encryption, LZ4 compression, adaptive sliding-window pipelined reads and writes, dedicated background transfer sessions, read-size comparison, and detailed per-transfer session & timing diagnostics.
+  - Adds live engine switching (`SwitchableSMBBackend`) with lazy per-engine share connection so you can switch between **Pipelined (Fast)**, **Rust (smb2)**, and **Legacy (8 MiB)** on an already-open Windows share and benchmark all three back-to-back without reconnecting.
+  - Statically linked into the app binary (`libnx_smb_rust.a`), requiring no extra framework bundle for signing.
 
 ### 0.18.35 (build 35)
 

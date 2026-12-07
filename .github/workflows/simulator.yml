@@ -15,6 +15,22 @@ jobs:
         run: bash Scripts/prepare_citadel.sh
       - name: Prepare Manifold CSG engine
         run: bash Scripts/prepare_manifold.sh
+      # Pure-Rust SMB2/3 engine (RustSMB wrapping vdavid/smb2 0.43.4), cached across runs when unchanged.
+      - name: Restore Rust SMB client
+        id: rust_smb
+        uses: actions/cache/restore@v4
+        with:
+          path: Vendor/rust-smb
+          key: rust-smb-${{ hashFiles('Scripts/build_rust_smb.sh', 'RustSMB/Cargo.toml', 'RustSMB/src/**', 'RustSMB/include/**') }}
+      - name: Build and test Rust SMB client
+        if: steps.rust_smb.outputs.cache-hit != 'true'
+        run: bash Scripts/build_rust_smb.sh
+      - name: Save Rust SMB client
+        if: steps.rust_smb.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/rust-smb
+          key: ${{ steps.rust_smb.outputs.cache-primary-key }}
       # Open CASCADE (the STEP and IGES reader's library) is built once per version of Scripts/build_occt.sh and kept
       # in the Actions cache. It's saved right after building, so a later failing step doesn't lose it.
       - name: Restore Open CASCADE
@@ -98,7 +114,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -112,14 +128,14 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
         with:
-          name: Newexplorer-v0.18.35-unsigned
+          name: Newexplorer-v0.19.36-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt

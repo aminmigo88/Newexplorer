@@ -67,7 +67,7 @@ final class Share {
         guard !host.isEmpty, !host.contains("/"), !share.isEmpty, !user.isEmpty else {
             throw ExplorerError("Enter a computer name or IP address, share name and username.")
         }
-        self.backend = try backend ?? AMSMB2Backend(host: host, user: user, password: password)
+        self.backend = try backend ?? SwitchableSMBBackend(host: host, user: user, password: password)
         self.host = host
         self.user = user
         self.displayName = host
@@ -105,7 +105,7 @@ final class Share {
         guard !host.isEmpty, !host.contains("/"), !user.isEmpty else {
             throw ExplorerError("Enter a computer name or IP address and username.")
         }
-        let backend = try AMSMB2Backend(host: host, user: user, password: password)
+        let backend = try SwitchableSMBBackend(host: host, user: user, password: password)
         try await checkAnswering(host)
         let shares = try await backend.listShares()
         return shares.filter { !$0.hasSuffix("$") && (try? safeName($0)) != nil }
