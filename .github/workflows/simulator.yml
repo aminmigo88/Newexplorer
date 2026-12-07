@@ -63,6 +63,30 @@ jobs:
           done
           cat "$RUNNER_TEMP/sftp.log"
           exit 1
+      - name: Test and start loopback WebDAV Companion
+        run: |
+          RUSTFLAGS="-D warnings" cargo test --manifest-path Companion/Cargo.toml
+          cargo build --release --manifest-path Companion/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/newexplorer-webdav"
+          token="nx-sim-companion-token-37"
+          Companion/target/release/newexplorer-companion \
+            --root "$RUNNER_TEMP/newexplorer-webdav" \
+            --bind 127.0.0.1 \
+            --port 0 \
+            --token "$token" \
+            --ready-file "$RUNNER_TEMP/newexplorer-webdav.ready" \
+            > "$RUNNER_TEMP/webdav.log" 2>&1 &
+          for attempt in {1..40}; do
+            if [ -f "$RUNNER_TEMP/newexplorer-webdav.ready" ]; then
+              port=$(cut -d= -f2 "$RUNNER_TEMP/newexplorer-webdav.ready")
+              echo "TEST_RUNNER_NX_WEBDAV_PORT=$port" >> "$GITHUB_ENV"
+              echo "TEST_RUNNER_NX_WEBDAV_TOKEN=$token" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          cat "$RUNNER_TEMP/webdav.log"
+          exit 1
       - name: Test the app
         run: |
           xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
@@ -114,7 +138,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build37'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -128,15 +152,47 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build37'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build36'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build37'
         with:
-          name: Newexplorer-v0.19.36-unsigned
+          name: Newexplorer-v0.20.37-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
+          if-no-files-found: error
+
+  companion-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test Companion on Windows
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-D warnings"
+          cargo test --manifest-path Companion/Cargo.toml
+      - name: Build Windows Companion binary
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path Companion/Cargo.toml
+          New-Item -ItemType Directory -Force -Path output-companion | Out-Null
+          Copy-Item "Companion/target/release/newexplorer-companion.exe" "output-companion/newexplorer-companion.exe"
+          $hash = (Get-FileHash "output-companion/newexplorer-companion.exe" -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "output-companion/SHA256.txt"),
+            "$hash  newexplorer-companion.exe`n"
+          )
+          Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
+          Get-Content "output-companion/SHA256.txt"
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build37'
+        with:
+          name: newexplorer-companion-v0.20.37-windows-x86_64
+          path: |
+            output-companion/newexplorer-companion.exe
+            output-companion/SHA256.txt
           if-no-files-found: error

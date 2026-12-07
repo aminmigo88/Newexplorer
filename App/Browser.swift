@@ -303,6 +303,9 @@ final class Pane: ObservableObject {
         case let .sftp(session, path):
             guard let saved = SavedSFTPServers.shared.match(session) else { return nil }
             return PaneSpot(kind: .sftp, id: saved.id, path: SFTPSession.normalizePath(path).split(separator: "/").map(String.init))
+        case let .webdav(session, path):
+            guard let saved = SavedWebDAVServers.shared.match(session) else { return nil }
+            return PaneSpot(kind: .webdav, id: saved.id, path: WebDAVSession.normalizePath(path).split(separator: "/").map(String.init))
         case .selectedFiles, .archive:
             return nil
         }
@@ -353,7 +356,36 @@ final class Pane: ObservableObject {
             } catch {}
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
+        case .webdav:
+            guard let id = spot.id, let saved = SavedWebDAVServers.shared.all.first(where: { $0.id == id }) else { return false }
+            do {
+                if try await connectWebDAV(saved, path: spot.path, recordHistory: recordHistory) { return true }
+            } catch {}
+            note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
+            return false
         }
+        return true
+    }
+    // Connects to a remembered WebDAV / Companion server. False when its credentials are missing.
+    @discardableResult
+    func connectWebDAV(_ saved: SavedWebDAVServer, path: [String] = [], recordHistory: Bool = true) async throws -> Bool {
+        guard let auth = SavedWebDAVServers.shared.auth(for: saved) else { return false }
+        let ticket = generation
+        busy = true
+        defer { if generation == ticket { busy = false } }
+        let session = try await WebDAVSession.connect(
+            url: saved.urlString,
+            auth: auth,
+            pinnedCertSHA256: saved.pinnedCertSHA256,
+            displayName: saved.title
+        )
+        guard generation == ticket else {
+            session.disconnect()
+            return false
+        }
+        busy = false
+        let target = path.isEmpty ? "/" : "/" + path.joined(separator: "/")
+        await open(.webdav(session, target), recordHistory: recordHistory)
         return true
     }
     // Connects to a remembered SFTP server. False when its credentials or pinned host key are missing.
@@ -626,6 +658,7 @@ struct ExplorerView: View {
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
     @ObservedObject private var smbSettings = SMBSettings.shared
+    @ObservedObject private var webdavSettings = WebDAVSettings.shared
     @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
@@ -645,6 +678,7 @@ struct ExplorerView: View {
     @State private var editingFile: TextEditorRequest?
     @State private var remoteEditWorkspace: URL?
     @State private var shareSpeed: ShareSpeedRequest?
+    @State private var webdavSpeed: WebDAVSpeedRequest?
     @State private var compareRequest: PaneCompareRequest?
     @State private var batchRenameRequest: BatchRenameRequest?
     @State private var batchRenamePane: Pane?
@@ -685,6 +719,21 @@ struct ExplorerView: View {
                             }
                         }
                         .accessibilityIdentifier("smb-engine-menu")
+                        Menu("WebDAV mode: \(webdavSettings.mode.shortTitle)") {
+                            ForEach(WebDAVTransportMode.allCases) { option in
+                                Button {
+                                    webdavSettings.mode = option
+                                } label: {
+                                    if webdavSettings.mode == option {
+                                        Label(option.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.title)
+                                    }
+                                }
+                                .accessibilityIdentifier("webdav-mode-\(option.rawValue)")
+                            }
+                        }
+                        .accessibilityIdentifier("webdav-mode-menu")
                         Toggle("Convert HEIC photos to JPEG on Windows shares", isOn: $mediaSettings.convertHEICToJPEGForShares)
                             .accessibilityIdentifier("heic-to-jpeg-toggle")
                         Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
@@ -697,7 +746,7 @@ struct ExplorerView: View {
                                 do { try await FileActions.clearTemporaryFiles(); notice = "Temporary transfer files cleared." }
                                 catch { notice = error.localizedDescription }
                             }
-                        }.disabled(transfers.running || shareSpeed != nil || bgOps.running)
+                        }.disabled(transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running)
                     } label: { Image(systemName: "gearshape") }.disabled(working)
                 }.padding(.horizontal, 16)
                 if tabMode {
@@ -828,6 +877,7 @@ struct ExplorerView: View {
             }
         }) { TextEditorSheet(request: $0) }
         .sheet(item: $shareSpeed) { ShareSpeedSheet(request: $0) }
+        .sheet(item: $webdavSpeed) { WebDAVSpeedSheet(request: $0) }
         .sheet(item: $compareRequest) { req in
             PaneCompareSheet(request: req, transfers: transfers) { items, fromPane, toPane in
                 send(items, from: fromPane, to: toPane)
@@ -868,10 +918,14 @@ struct ExplorerView: View {
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
         return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, canPaste: shelf != nil,
-                        canTestSpeed: !transfers.running && !working && shareSpeed == nil,
+                        canTestSpeed: !transfers.running && !working && shareSpeed == nil && webdavSpeed == nil,
                         testSpeed: { server, path in
-                            guard !transfers.running, !working, shareSpeed == nil else { return }
+                            guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
                             shareSpeed = ShareSpeedRequest(server: server, path: path)
+                        },
+                        testWebDAVSpeed: { session, path in
+                            guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
+                            webdavSpeed = WebDAVSpeedRequest(session: session, path: path)
                         },
                         renameAlias: { request in
                             pendingFolderAliases.append(request)
@@ -969,7 +1023,7 @@ struct ExplorerView: View {
         switch location {
         case .folder: return !location.isAppFiles
         case let .place(place): return Places.shared.hasRoot(place)
-        case .share, .sftp: return true
+        case .share, .sftp, .webdav: return true
         case .photos:
             return urls.allSatisfy { url in
                 UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .movie) } ?? false
@@ -978,7 +1032,7 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard !transfers.running, shareSpeed == nil else { return }
+        guard !transfers.running, shareSpeed == nil, webdavSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil
@@ -1021,7 +1075,7 @@ struct ExplorerView: View {
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
-        guard shareSpeed == nil, let selection = shelf else { return }
+        guard shareSpeed == nil, webdavSpeed == nil, let selection = shelf else { return }
         shelf = nil
         let destination = pane.location
         transferStatus = nil
@@ -1037,7 +1091,7 @@ struct ExplorerView: View {
         }
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
-        guard shareSpeed == nil, !items.isEmpty else { return }
+        guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
         let origin = source.location, destination = target.location
         transferStatus = nil
         transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
@@ -1076,6 +1130,15 @@ struct ExplorerView: View {
                     openRemoteSFTPTextEditor(entry, session: session, path: path, location: location)
                     return
                 }
+                if case let .webdav(session, path) = location {
+                    let normalized = try PlainTextFile.normalizedNewName(name)
+                    try await FileActions.perform(.createFile(normalized), at: location)
+                    await reloadPanes(showing: [location])
+                    let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
+                    working = false
+                    openRemoteWebDAVTextEditor(entry, session: session, path: path, location: location)
+                    return
+                }
                 let created = try await FileActions.createTextFile(named: name, at: location)
                 await reloadPanes(showing: [location])
                 editingFile = TextEditorRequest(url: created.url, keep: created.keep) {
@@ -1089,12 +1152,44 @@ struct ExplorerView: View {
             openRemoteSFTPTextEditor(row, session: session, path: path, location: location)
             return
         }
+        if case let .webdav(session, path) = location {
+            openRemoteWebDAVTextEditor(row, session: session, path: path, location: location)
+            return
+        }
         Task {
             guard let spot = container(of: row, in: location) else { return }
             let (folder, keep) = spot
             let url = folder.appendingPathComponent(row.name)
             editingFile = TextEditorRequest(url: url, keep: keep) {
                 Task { await reloadPanes(showing: [location]) }
+            }
+        }
+    }
+    private func openRemoteWebDAVTextEditor(_ row: Entry, session: WebDAVSession, path: String, location: Location) {
+        guard !working else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                let ws = try Files.workspace()
+                Files.protectWorkspace(ws)
+                let local = ws.appendingPathComponent(try safeName(row.name))
+                let remotePath = session.child(path, try safeName(row.name))
+                do {
+                    try await session.downloadFile(atPath: remotePath, to: local, knownSize: row.bytes)
+                } catch {
+                    Files.releaseWorkspace(ws)
+                    try? Files.fm.removeItem(at: ws)
+                    throw error
+                }
+                remoteEditWorkspace = ws
+                editingFile = TextEditorRequest(url: local, keep: nil, displayName: row.name, remoteSave: { updatedURL in
+                    try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
+                }, onSaved: {
+                    Task { await reloadPanes(showing: [location]) }
+                })
+            } catch {
+                notice = error.localizedDescription
             }
         }
     }
@@ -1240,6 +1335,7 @@ struct PaneView: View {
     @ObservedObject var places = Places.shared
     @ObservedObject var shares = SavedShares.shared
     @ObservedObject var sftpServers = SavedSFTPServers.shared
+    @ObservedObject var webdavServers = SavedWebDAVServers.shared
     @ObservedObject var other: Pane
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
@@ -1247,6 +1343,7 @@ struct PaneView: View {
     let canPaste: Bool
     let canTestSpeed: Bool
     let testSpeed: (Share, String) -> Void
+    let testWebDAVSpeed: (WebDAVSession, String) -> Void
     let renameAlias: (FolderAliasRequest) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
@@ -1266,6 +1363,8 @@ struct PaneView: View {
     @State private var prefill: SavedShare?
     @State private var connectingSFTP = false
     @State private var sftpPrefill: SavedSFTPServer?
+    @State private var connectingWebDAV = false
+    @State private var webdavPrefill: SavedWebDAVServer?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
     @State private var info: InfoRequest?
@@ -1293,6 +1392,7 @@ struct PaneView: View {
     private var archiveLocation: Bool { pane.location.isArchive }
     private var isShare: Bool { if case .share = pane.location { return true }; return false }
     private var isSFTP: Bool { if case .sftp = pane.location { return true }; return false }
+    private var isWebDAV: Bool { if case .webdav = pane.location { return true }; return false }
     private func selectable(_ row: Entry) -> Bool { !(photosTop && row.isFolder) }
     private var currentPlace: Place? { if case let .place(place) = pane.location { return place }; return nil }
     // Under a row's name: its note, then for files and photos the date and time, then a file's size.
@@ -1317,7 +1417,7 @@ struct PaneView: View {
     // The folder a row's file is in, so Send isn't offered into that same folder.
     private func sourceFolder(_ row: Entry) -> URL? {
         switch base(row) {
-        case .photos, .archive, .share, .sftp: return nil
+        case .photos, .archive, .share, .sftp, .webdav: return nil
         default: return base(row).fileURL(for: row)?.deletingLastPathComponent()
         }
     }
@@ -1354,7 +1454,7 @@ struct PaneView: View {
         }
     }
     private var canCreateTextFile: Bool {
-        if local || isSFTP { return true }
+        if local || isSFTP || isWebDAV { return true }
         if let place = currentPlace { return places.hasRoot(place) }
         return false
     }
@@ -1362,7 +1462,7 @@ struct PaneView: View {
         guard !row.isFolder, !row.inCloud, PlainTextFile.canEdit(row.name),
               (row.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return false }
         switch base(row) {
-        case .folder, .sftp: return true
+        case .folder, .sftp, .webdav: return true
         case .place: return row.placeRole == .rootItem
         default: return false
         }
@@ -1395,6 +1495,18 @@ struct PaneView: View {
             }
         }
     }
+    private func connectSavedWebDAV(_ item: SavedWebDAVServer) {
+        Task {
+            do {
+                if try await pane.connectWebDAV(item) == false {
+                    webdavPrefill = item
+                    connectingWebDAV = true
+                }
+            } catch {
+                pane.info = "Couldn’t connect to \(item.title). \(error.localizedDescription)"
+            }
+        }
+    }
 
     @ViewBuilder private var locationChoices: some View {
         ForEach(Place.allCases, id: \.self) { place in
@@ -1411,11 +1523,16 @@ struct PaneView: View {
             .accessibilityIdentifier("connect-windows-" + label)
         Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
             .accessibilityIdentifier("connect-sftp-" + label)
+        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
+            .accessibilityIdentifier("connect-webdav-" + label)
         ForEach(shares.all) { item in
             Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
         }
         ForEach(sftpServers.all) { item in
             Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
+        }
+        ForEach(webdavServers.all) { item in
+            Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
         }
     }
 
@@ -1466,6 +1583,8 @@ struct PaneView: View {
                             .accessibilityIdentifier("connect-windows-" + label)
                         Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
                             .accessibilityIdentifier("connect-sftp-" + label)
+                        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
+                            .accessibilityIdentifier("connect-webdav-" + label)
                     }
                     Section {
                         Button("App files", systemImage: "iphone") { open(.appFiles) }
@@ -1494,13 +1613,16 @@ struct PaneView: View {
                             }
                         }
                     }
-                    if !shares.all.isEmpty || !sftpServers.all.isEmpty {
+                    if !shares.all.isEmpty || !sftpServers.all.isEmpty || !webdavServers.all.isEmpty {
                         Section {
                             ForEach(shares.all) { item in
                                 Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
                             }
                             ForEach(sftpServers.all) { item in
                                 Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
+                            }
+                            ForEach(webdavServers.all) { item in
+                                Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
                             }
                         }
                     }
@@ -1541,6 +1663,10 @@ struct PaneView: View {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
                     if case let .share(server, path) = pane.location {
                         Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
+                            .disabled(!canTestSpeed || pane.busy)
+                    }
+                    if case let .webdav(session, path) = pane.location {
+                        Button("WebDAV speed test…", systemImage: "speedometer") { testWebDAVSpeed(session, path) }
                             .disabled(!canTestSpeed || pane.busy)
                     }
                     Button("Compare with \(other.location.title)…", systemImage: "arrow.left.arrow.right.square") {
@@ -1905,6 +2031,11 @@ struct PaneView: View {
                 open(.sftp(session, session.homePath))
             }
         }
+        .sheet(isPresented: $connectingWebDAV) {
+            WebDAVConnectionSheet(prefill: webdavPrefill) { session in
+                open(.webdav(session, "/"))
+            }
+        }
     }
     private func toggle(_ id: String) {
         if !pane.marked.insert(id).inserted { pane.marked.remove(id) }
@@ -1929,7 +2060,7 @@ struct PaneView: View {
             } else { open(pane.location.subdirectory(row.name), fromRowID: row.id) }
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
             openArchive(row, at: url)
-        } else if photoLocation || archiveLocation || isShare || isSFTP || pane.location.fileURL(for: row) != nil {
+        } else if photoLocation || archiveLocation || isShare || isSFTP || isWebDAV || pane.location.fileURL(for: row) != nil {
             // The viewer swipes through the files of this list in the order shown.
             let files = pane.shown.filter { !$0.isFolder }
             let outcome = ViewerOutcome()

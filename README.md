@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.19.36 (build 36)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.20.37 (build 37)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -19,9 +19,9 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows** and **Connect to SFTP**.
+  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows**, **Connect to SFTP / SSH** and **Connect to WebDAV / Companion**.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
-  - Then your saved Windows shares and saved SFTP servers.
+  - Then your saved Windows shares, saved SFTP servers and saved WebDAV / Companion servers.
 
 ### Locations
 
@@ -34,6 +34,7 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Photos | The photo library in folders: All, Pictures, Videos, Screenshots, Others and your albums. |
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
 | SFTP server | A remote SSH/SFTP server browsed directly inside either pane (Password or SSH private key auth, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials). |
+| WebDAV / Companion | Any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) or the portable zero-dependency Rust Windows `newexplorer-companion.exe` with auto-detected 4-stream parallel transfers, instant server-side search, folder measurement and server-side SHA-256. |
 | Archive | A ZIP, 7z (including password-protected), RAR, TAR, TGZ or ISO file opened read-only like a folder. |
 
 What you can do in each:
@@ -46,6 +47,7 @@ What you can do in each:
 | Photos | ✅ | ✅ ³ | ❌ | ✅ ⁴ | ❌ | ❌ | ✅ |
 | Windows share | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | SFTP server | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| WebDAV / Companion | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Archive | ✅ ⁵ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 
 1. Paste and New folder act on the top level. Inside an added app folder, the pane works like a Files folder.
@@ -161,6 +163,18 @@ What you can do in each:
 - The benchmark uploads and downloads random data through the existing SMB connection, verifies the round-trip SHA-256 and deletes its own temporary file. Cancel is available; if cleanup is interrupted, reopen the same shared folder with the same account to reconcile the journal.
 - Results report each direction in MB/s and Mbps. This measures effective SMB throughput, including storage/cache and protocol overhead, not raw Wi-Fi or internet speed. Compare with a separate LAN benchmark under the same conditions.
 
+### WebDAV & Fast Companion
+
+- **Connect to WebDAV / Companion** works with any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) over HTTP on your local network or HTTPS with strict trust-on-first-use (TOFU) SHA-256 certificate pinning for self-signed LAN certificates. Supports **Companion Token**, **Username & Password** (HTTP Basic), or **No Authentication**, with Keychain saved servers and Bonjour LAN discovery (`_newexplorer._tcp`, `_webdav._tcp`, `_webdavs._tcp`).
+- For maximum LAN transfer speed to a Windows PC without SMB overhead, run the portable zero-dependency Rust companion binary (`newexplorer-companion.exe`, ~500 KB, no runtime or DLLs needed):
+
+  ```powershell
+  .\newexplorer-companion.exe --root D:\Shared
+  ```
+
+  (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token. When Newexplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
+- Switch between **Auto (Companion Fast)** and **Standard WebDAV** in **⚙︎ → WebDAV mode** or inside **⋯ → WebDAV speed test…** to benchmark both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`).
+
 ### Archives
 
 - Tap a ZIP, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
@@ -256,7 +270,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.19.36-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **Newexplorer-v0.20.37-unsigned** (the IPA and `SHA256.txt`) and **newexplorer-companion-v0.20.37-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -286,6 +300,7 @@ Notes:
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
   - Citadel 0.12.1 for SSH and SFTP (MIT)
 - `smb2` 0.43.4 (`vdavid/smb2`, MIT OR Apache-2.0) provides the optional pure-Rust **Rust (smb2)** SMB2/3 engine (`RustSMB/`, built by `Scripts/build_rust_smb.sh` and statically linked into the app).
+- `Companion/` builds `newexplorer-companion` (zero external crate dependencies) for Windows, macOS and Linux using `cargo build --release --manifest-path Companion/Cargo.toml`.
 - Manifold 3.0.1 (Apache-2.0) and Clipper2 1.5.2 (Boost-1.0) evaluate interactive OpenSCAD 3D CSG previews, 2D offsets and STL exports (`Scripts/prepare_manifold.sh`).
 - Open CASCADE Technology 7.9.3 reads STEP and IGES files and exports OpenSCAD B-Rep `.step`/`.stp` CAD solids (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
@@ -301,6 +316,7 @@ Notes:
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
   - share paths, case-only renames, SMB engine settings, mock SMB transfer/benchmark/recovery flows and two connections to the same share
+  - WebDAV URL normalization, RFC 4918 multistatus XML parsing, saved WebDAV servers, settings/reports, and live loopback Fast Companion + Standard WebDAV parallel/streaming transfers, conflict/cancel preservation, case-only rename, search, measure, server-side SHA-256 and bidirectional benchmarks
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
@@ -322,6 +338,13 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.20.37 (build 37)
+
+- **Hybrid WebDAV & Portable Fast Companion (Milestone 3 / Option C)**:
+  - Adds first-class **WebDAV / Companion** browsing in either pane (`Location.webdav`) supporting standard RFC 4918 WebDAV servers (`OPTIONS`, `PROPFIND`, `GET`/`HEAD` with byte ranges, atomic staged `PUT`+`MOVE`, `MKCOL`, `DELETE`, `MOVE`, `COPY`), HTTP on local LAN (`NSAllowsLocalNetworking`), HTTPS with strict trust-on-first-use (TOFU) SHA-256 certificate pinning for self-signed LAN certificates, Bearer Token / HTTP Basic / Anonymous auth, Keychain saved servers, Bonjour discovery (`_newexplorer._tcp`, `_webdav._tcp`, `_webdavs._tcp`), remote text file edit-and-save-back, and **WebDAV speed test…** with **Copy report** and **Raw LAN comparison**.
+  - Adds automatic capability detection (`X-NewExplorer-Companion: 1` + `GET /_nx/v1/caps`) unlocking 4-stream parallel byte-range downloads (`Darwin.pwrite`), 4-stream parallel chunked uploads with SHA-256 commit verification & abort cleanup, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 in **ⓘ Info**, with a **WebDAV mode** selector (**Auto (Companion Fast)** / **Standard WebDAV**) in **⚙︎** and the speed test sheet.
+  - Ships the standalone, zero-dependency Rust Companion (`Companion/` → `newexplorer-companion.exe`, ~500 KB, built and tested in CI for Windows x86_64, macOS, and Linux) with strict root path jailing, mandatory auth by default (auto-generated random token or Basic), Windows-safe parallel upload handles, and atomic case-preserving renames.
 
 ### 0.19.36 (build 36)
 

@@ -126,6 +126,7 @@ enum Location {
     case selectedFiles([FolderGrant])
     case share(Share, String)
     case sftp(SFTPSession, String)
+    case webdav(WebDAVSession, String)
     // nil lists the Photos folders; a folder lists its photos and videos.
     case photos(PhotoFolder?)
     case place(Place)
@@ -147,6 +148,7 @@ enum Location {
             return url.lastPathComponent
         case let .share(server, path): return path == "/" ? server.name : (path as NSString).lastPathComponent
         case let .sftp(session, path): return path == "/" ? session.displayName : (path as NSString).lastPathComponent
+        case let .webdav(session, path): return WebDAVSession.normalizePath(path) == "/" ? session.displayName : (WebDAVSession.normalizePath(path) as NSString).lastPathComponent
         case let .photos(folder): return folder?.title ?? "Photos"
         case .selectedFiles: return "Selected files"
         case let .place(place): return place.title
@@ -158,6 +160,7 @@ enum Location {
         case .folder: return "folder"
         case .share: return "network"
         case .sftp: return "server.rack"
+        case let .webdav(session, _): return session.capabilities.isCompanion ? "bolt.horizontal.circle" : "globe"
         case .photos: return "photo.on.rectangle"
         case .selectedFiles: return "doc.on.doc"
         case let .place(place): return place.symbol
@@ -178,6 +181,9 @@ enum Location {
         case let .sftp(session, path):
             let clean = SFTPSession.normalizePath(path)
             return clean == "/" ? nil : .sftp(session, (clean as NSString).deletingLastPathComponent)
+        case let .webdav(session, path):
+            let clean = WebDAVSession.normalizePath(path)
+            return clean == "/" ? nil : .webdav(session, (clean as NSString).deletingLastPathComponent)
         case let .photos(folder): return folder == nil ? nil : .photos(nil)
         case let .archive(ref, inner):
             return inner.isEmpty ? ref.parent : .archive(ref, (inner as NSString).deletingLastPathComponent)
@@ -194,6 +200,7 @@ enum Location {
         case let .folder(grant, url): return .folder(grant, url.appendingPathComponent(name))
         case let .share(server, path): return .share(server, server.child(path, name))
         case let .sftp(session, path): return .sftp(session, session.child(path, name))
+        case let .webdav(session, path): return .webdav(session, session.child(path, name))
         case let .archive(ref, inner): return .archive(ref, inner.isEmpty ? name : inner + "/" + name)
         case .photos, .selectedFiles, .place: return self
         }
@@ -226,6 +233,7 @@ enum Location {
             return keys
         case let .share(server, path): return ["share:\(server.host)/\(server.name)\(path)"]
         case let .sftp(session, path): return ["sftp:\(session.host.lowercased()):\(session.port)\(SFTPSession.normalizePath(path))"]
+        case let .webdav(session, path): return ["webdav:\(session.baseURLString.lowercased())\(WebDAVSession.normalizePath(path))"]
         case let .photos(folder): return ["photos:" + (folder?.id ?? "")]
         case let .archive(ref, inner): return ["archive:" + ref.url.path + "#" + inner]
         case .selectedFiles: return []
@@ -251,6 +259,8 @@ enum Location {
             return (sa === sb || (sa.host.caseInsensitiveCompare(sb.host) == .orderedSame
                                   && sa.port == sb.port && sa.user == sb.user))
                 && SFTPSession.samePath(pa, pb)
+        case let (.webdav(sa, pa), .webdav(sb, pb)):
+            return sa.sameServer(as: sb) && WebDAVSession.samePath(pa, pb)
         case let (.archive(ra, ia), .archive(rb, ib)):
             return Files.samePath(ra.url, rb.url) && ia == ib
         case let (.place(a), .place(b)):
@@ -272,6 +282,8 @@ enum Location {
             return "share:\(server.host.lowercased())/\(server.name.lowercased())\(Share.pathKey(path))"
         case let .sftp(session, path):
             return "sftp:\(session.host.lowercased()):\(session.port)/\(session.user)\(SFTPSession.normalizePath(path))"
+        case let .webdav(session, path):
+            return "webdav:\(session.baseURLString.lowercased())\(WebDAVSession.normalizePath(path))"
         case let .photos(folder):
             return "photos:" + (folder?.id ?? "root")
         case let .archive(ref, inner):
@@ -316,6 +328,15 @@ enum Location {
             }
             let childParts = SFTPSession.normalizePath(childPath).split(separator: "/").map(String.init)
             let parentParts = SFTPSession.normalizePath(parentPath).split(separator: "/").map(String.init)
+            guard childParts.count > parentParts.count else { return nil }
+            for i in 0..<parentParts.count where childParts[i] != parentParts[i] {
+                return nil
+            }
+            return childParts[parentParts.count]
+        case let (.webdav(childSession, childPath), .webdav(parentSession, parentPath)):
+            guard childSession.sameServer(as: parentSession) else { return nil }
+            let childParts = WebDAVSession.normalizePath(childPath).split(separator: "/").map(String.init)
+            let parentParts = WebDAVSession.normalizePath(parentPath).split(separator: "/").map(String.init)
             guard childParts.count > parentParts.count else { return nil }
             for i in 0..<parentParts.count where childParts[i] != parentParts[i] {
                 return nil
@@ -389,6 +410,7 @@ enum Directory {
             }.value
         case let .share(server, path): items = try await server.entries(path)
         case let .sftp(session, path): items = try await session.entries(path)
+        case let .webdav(session, path): items = try await session.entries(path)
         case let .selectedFiles(grants):
             items = grants.map { grant in
                 let info = try? grant.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey])
@@ -596,9 +618,12 @@ enum SendRule {
         if let origin, case .sftp = origin, case .sftp = destination, destination.sameContainer(as: origin) {
             return false
         }
+        if let origin, case .webdav = origin, case .webdav = destination, destination.sameContainer(as: origin) {
+            return false
+        }
         switch destination {
         case .photos, .selectedFiles, .archive: return false
-        case .share, .sftp: return true
+        case .share, .sftp, .webdav: return true
         case let .place(place):
             guard place != .iCloudDrive, let root = Places.shared.root(place) else { return false }
             return !same(root.url, sourceFolder)

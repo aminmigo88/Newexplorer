@@ -13,7 +13,7 @@ enum DeepSearch {
 
     static func supports(_ location: Location) -> Bool {
         switch location {
-        case .folder, .place, .share, .sftp, .archive: return true
+        case .folder, .place, .share, .sftp, .webdav, .archive: return true
         case .photos, .selectedFiles: return false
         }
     }
@@ -21,7 +21,7 @@ enum DeepSearch {
     static func supportsContentSearch(_ location: Location) -> Bool {
         switch location {
         case .folder, .place: return true
-        case .share, .sftp, .archive, .photos, .selectedFiles: return false
+        case .share, .sftp, .webdav, .archive, .photos, .selectedFiles: return false
         }
     }
 
@@ -45,6 +45,8 @@ enum DeepSearch {
             return try await share(text, server: server, below: path, hidden: hidden)
         case let .sftp(session, path):
             return try await sftp(text, session: session, below: path, hidden: hidden)
+        case let .webdav(session, path):
+            return try await session.search(query: text, below: path, hidden: hidden, limit: limit)
         case let .archive(ref, inner):
             let items = try await Task.detached { try ref.items() }.value
             return archive(text, ref: ref, items: items, below: inner, hidden: hidden)

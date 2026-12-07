@@ -30,6 +30,13 @@ extension Location {
                 current = session.child(current, name)
                 parts.append((name, .sftp(session, current)))
             }
+        case let .webdav(session, path):
+            parts = [(session.displayName, .webdav(session, "/"))]
+            var current = "/"
+            for name in WebDAVSession.normalizePath(path).split(separator: "/").map(String.init) {
+                current = session.child(current, name)
+                parts.append((name, .webdav(session, current)))
+            }
         case let .photos(folder):
             parts = [("Photos", .photos(nil))]
             if let folder { parts.append((folder.title, .photos(folder))) }

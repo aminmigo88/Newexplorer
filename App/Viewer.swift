@@ -45,7 +45,7 @@ final class ViewerModel: ObservableObject {
     private var isPhotos: Bool { if case .photos = source { return true }; return false }
     private var isRemoteOrStaged: Bool {
         switch source {
-        case .share, .sftp, .archive, .photos: return true
+        case .share, .sftp, .webdav, .archive, .photos: return true
         default: return false
         }
     }
@@ -53,7 +53,7 @@ final class ViewerModel: ObservableObject {
     // The folder a file sits in on disk. Photos and archive items have none.
     func sourceFolder(for entry: Entry) -> URL? {
         switch source {
-        case .photos, .archive, .share, .sftp: return nil
+        case .photos, .archive, .share, .sftp, .webdav: return nil
         default: return source.fileURL(for: entry)?.deletingLastPathComponent()
         }
     }
@@ -233,6 +233,14 @@ final class ViewerModel: ObservableObject {
                     try await Transfer.downloadSFTP(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
                 url = target
+            case let .webdav(session, path):
+                let folder = try workspace().appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let target = folder.appendingPathComponent(try safeName(entry.name))
+                try await withTaskCancellationHandler {
+                    try await Transfer.downloadWebDAV(entry, session: session, from: path, to: target, meter: meter)
+                } onCancel: { meter.cancel() }
+                url = target
             default:
                 guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
                 if entry.inCloud && !downloadedIDs.contains(entry.id) {
@@ -264,7 +272,7 @@ final class ViewerModel: ObservableObject {
     // so it isn't exported or unpacked again; the result is the same as Copy and Paste.
     func sendSource(for entry: Entry) -> (entry: Entry, from: Location) {
         switch source {
-        case .photos, .archive, .share, .sftp:
+        case .photos, .archive, .share, .sftp, .webdav:
             guard let ready = prepared[entry.id] else { break }
             let size = (try? ready.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
             let file = Entry(id: ready.lastPathComponent, name: ready.lastPathComponent, isFolder: false, bytes: size, date: entry.date)
@@ -305,11 +313,19 @@ final class ViewerModel: ObservableObject {
                 try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
             })
         }
+        if case let .webdav(session, path) = source {
+            let remotePath = session.child(path, entry.name)
+            return (localURL, { updatedURL in
+                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
+            })
+        }
         return nil
     }
 
     func markEdited(_ entry: Entry) {
         if case .sftp = source {
+            // Keep staged local copy updated so viewer reloads the newly saved contents immediately.
+        } else if case .webdav = source {
             // Keep staged local copy updated so viewer reloads the newly saved contents immediately.
         } else {
             prepared.removeValue(forKey: entry.id)
