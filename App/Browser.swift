@@ -40,8 +40,9 @@ final class Pane: ObservableObject {
             if showHidden != oldValue { searchDeeply() }
         }
     }
-    // Search inside subfolders: the results, and the folder each one is in.
+    // Search inside subfolders and optional full-text grep inside files.
     @Published var deepSearch = false { didSet { if deepSearch != oldValue { searchDeeply() } } }
+    @Published var contentSearch = false { didSet { if contentSearch != oldValue { searchDeeply() } } }
     @Published private(set) var found: [Entry]?
     @Published private(set) var homes: [String: Location] = [:]
     @Published private(set) var searching = false
@@ -54,6 +55,7 @@ final class Pane: ObservableObject {
     @Published var marked = Set<String>()
     @Published var busy = false
     @Published var message: String?
+    @Published var archivePasswordPrompt: (url: URL, parent: Location, message: String)?
     @Published var photoLimit = 150
     @Published var loadingMore = false
     // True when every photo of the open Photos folder is in the list.
@@ -88,15 +90,16 @@ final class Pane: ObservableObject {
     private var sortCancellable: AnyCancellable?
     private var placeKey: String { savedFolderKey + ".place" }
 
-    init(label: String, sortStore: SortStore = .shared) {
-        self.sortStore = sortStore
+    init(label: String, sortStore: SortStore? = nil) {
+        let resolvedStore = sortStore ?? .shared
+        self.sortStore = resolvedStore
         location = .appFiles
         savedFolderKey = "savedFolder." + label
         let defaults = UserDefaults.standard
         savedFolderName = defaults.string(forKey: savedFolderKey + ".name")
         storedFileFallback = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".sort"), fallback: ListOrder(key: .name))
         storedPhotoFallback = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".photoSort"), fallback: ListOrder(key: .date))
-        sortCancellable = sortStore.$revision.dropFirst().sink { [weak self] _ in
+        sortCancellable = resolvedStore.$revision.dropFirst().sink { [weak self] _ in
             self?.handleSortStoreChange()
         }
     }
@@ -135,7 +138,8 @@ final class Pane: ObservableObject {
     }
     private func searchDeeply() {
         searchTask?.cancel()
-        guard deepSearch, !query.isEmpty, DeepSearch.supports(location) else {
+        let wantsGrep = contentSearch && DeepSearch.supportsContentSearch(location)
+        guard (deepSearch || wantsGrep), !query.isEmpty, DeepSearch.supports(location) else {
             found = nil
             homes = [:]
             searching = false
@@ -147,7 +151,7 @@ final class Pane: ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
             do {
-                let results = try await DeepSearch.run(text, in: place, hidden: hidden)
+                let results = try await DeepSearch.run(text, in: place, hidden: hidden, contentSearch: wantsGrep)
                 guard !Task.isCancelled, generation == ticket, query == text else { return }
                 setSearchResults(results)
             } catch {
@@ -296,6 +300,9 @@ final class Pane: ObservableObject {
         case let .share(server, path):
             guard let saved = SavedShares.shared.match(server) else { return nil }
             return PaneSpot(kind: .share, id: saved.id, path: path.split(separator: "/").map(String.init))
+        case let .sftp(session, path):
+            guard let saved = SavedSFTPServers.shared.match(session) else { return nil }
+            return PaneSpot(kind: .sftp, id: saved.id, path: SFTPSession.normalizePath(path).split(separator: "/").map(String.init))
         case .selectedFiles, .archive:
             return nil
         }
@@ -339,7 +346,38 @@ final class Pane: ObservableObject {
             } catch {}
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
+        case .sftp:
+            guard let id = spot.id, let saved = SavedSFTPServers.shared.all.first(where: { $0.id == id }) else { return false }
+            do {
+                if try await connectSFTP(saved, path: spot.path, recordHistory: recordHistory) { return true }
+            } catch {}
+            note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
+            return false
         }
+        return true
+    }
+    // Connects to a remembered SFTP server. False when its credentials or pinned host key are missing.
+    @discardableResult
+    func connectSFTP(_ saved: SavedSFTPServer, path: [String] = [], recordHistory: Bool = true) async throws -> Bool {
+        guard !saved.hostPublicKey.isEmpty, let auth = SavedSFTPServers.shared.auth(for: saved) else { return false }
+        let ticket = generation
+        busy = true
+        defer { if generation == ticket { busy = false } }
+        let session = try await SFTPSession.connect(
+            host: saved.host,
+            port: saved.port,
+            user: saved.user,
+            auth: auth,
+            pinnedHostKey: saved.hostPublicKey,
+            displayName: saved.title
+        )
+        guard generation == ticket else {
+            await session.disconnect()
+            return false
+        }
+        busy = false
+        let target = path.isEmpty ? session.homePath : "/" + path.joined(separator: "/")
+        await open(.sftp(session, target), recordHistory: recordHistory)
         return true
     }
     // Connects to a remembered Windows share. False when its password isn't in the Keychain.
@@ -554,6 +592,7 @@ final class Pane: ObservableObject {
         pendingScrollTarget = nil
         marked.removeAll()
         message = nil
+        archivePasswordPrompt = nil
         defer { if generation == ticket { busy = false } }
         do {
             let result = try await fetch()
@@ -564,6 +603,13 @@ final class Pane: ObservableObject {
                 }
             }
             if case .photos(nil) = location, generation == ticket { countPhotoFolders(ticket) }
+        } catch let pwError as ArchivePasswordError {
+            if generation == ticket {
+                message = pwError.localizedDescription
+                if case let .archive(ref, _) = location {
+                    archivePasswordPrompt = (ref.url, ref.parent, pwError.localizedDescription)
+                }
+            }
         } catch {
             if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
@@ -580,10 +626,12 @@ struct ExplorerView: View {
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
     @ObservedObject private var smbSettings = SMBSettings.shared
+    @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
     @StateObject private var transfers = TransferCenter()
+    @StateObject private var bgOps = BackgroundOpCenter()
     @State private var picker: FilesPickerRequest?
     @State private var shelf: Shelf?
     @State private var transferStatus: String?
@@ -595,7 +643,11 @@ struct ExplorerView: View {
     @State private var incomingPreview: IncomingPreview?
     @State private var incomingPreviewDiscard: [URL]?
     @State private var editingFile: TextEditorRequest?
+    @State private var remoteEditWorkspace: URL?
     @State private var shareSpeed: ShareSpeedRequest?
+    @State private var compareRequest: PaneCompareRequest?
+    @State private var batchRenameRequest: BatchRenameRequest?
+    @State private var batchRenamePane: Pane?
     @State private var folderAliasSession: FolderAliasSession?
     @State private var pendingFolderAliases: [FolderAliasRequest] = []
     @State private var pickerShowing = false
@@ -633,9 +685,11 @@ struct ExplorerView: View {
                             }
                         }
                         .accessibilityIdentifier("smb-engine-menu")
+                        Toggle("Convert HEIC photos to JPEG on Windows shares", isOn: $mediaSettings.convertHEICToJPEGForShares)
+                            .accessibilityIdentifier("heic-to-jpeg-toggle")
                         Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
                             .accessibilityIdentifier("keep-screen-awake-toggle")
-                        Button("SFTP connection…") { showingSFTP = true }
+                        Button("Quick SFTP transfer…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
                             Task {
@@ -643,7 +697,7 @@ struct ExplorerView: View {
                                 do { try await FileActions.clearTemporaryFiles(); notice = "Temporary transfer files cleared." }
                                 catch { notice = error.localizedDescription }
                             }
-                        }.disabled(transfers.running || shareSpeed != nil)
+                        }.disabled(transfers.running || shareSpeed != nil || bgOps.running)
                     } label: { Image(systemName: "gearshape") }.disabled(working)
                 }.padding(.horizontal, 16)
                 if tabMode {
@@ -666,6 +720,7 @@ struct ExplorerView: View {
                         pane(second, label: "B")
                     }.disabled(working)
                 }
+                if bgOps.running { BackgroundOpBar(center: bgOps) }
                 if transfers.running { TransferBar(center: transfers) }
                 else if let status = transferStatus {
                     HStack {
@@ -765,8 +820,24 @@ struct ExplorerView: View {
                 await reloadScannedPanes(for: session.roots)
             }
         }
-        .sheet(item: $editingFile) { TextEditorSheet(request: $0) }
+        .sheet(item: $editingFile, onDismiss: {
+            if let ws = remoteEditWorkspace {
+                Files.releaseWorkspace(ws)
+                try? Files.fm.removeItem(at: ws)
+                remoteEditWorkspace = nil
+            }
+        }) { TextEditorSheet(request: $0) }
         .sheet(item: $shareSpeed) { ShareSpeedSheet(request: $0) }
+        .sheet(item: $compareRequest) { req in
+            PaneCompareSheet(request: req, transfers: transfers) { items, fromPane, toPane in
+                send(items, from: fromPane, to: toPane)
+            }
+        }
+        .sheet(item: $batchRenameRequest) { req in
+            BatchRenameSheet(request: req) { changes in
+                executeBatchRename(changes, in: req.location, pane: batchRenamePane)
+            }
+        }
         .sheet(item: $folderAliasSession, onDismiss: { presentFolderAliases() }) { FolderAliasSheet(session: $0) }
     }
 
@@ -814,6 +885,11 @@ struct ExplorerView: View {
                         },
                         paste: { transfer(into: model) },
                         scan: { scan(model, other: other) },
+                        comparePanes: { compareRequest = PaneCompareRequest(left: model, right: other) },
+                        batchRename: { rows in
+                            batchRenamePane = model
+                            batchRenameRequest = BatchRenameRequest(entries: rows, allSiblings: model.rows.map(\.name), location: model.location)
+                        },
                         send: { items, target in send(items, from: model, to: target) },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
@@ -821,6 +897,24 @@ struct ExplorerView: View {
                         editText: { openTextEditor($0, at: $1) },
                         exportSCAD: { exportSCAD($0, format: $1, pane: model) },
                         action: { edit($0, pane: model) })
+    }
+
+    private func executeBatchRename(_ changes: [(entry: Entry, target: String)], in location: Location, pane: Pane?) {
+        guard !working, !changes.isEmpty else { return }
+        working = true
+        transferStatus = nil
+        Task {
+            defer { working = false }
+            do {
+                let count = try await BatchRenameExecutor.execute(changes, at: location)
+                pane?.setSelecting(false)
+                await reloadPanes(showing: [location])
+                transferStatus = "Renamed \(count) \(count == 1 ? "item" : "items")."
+            } catch {
+                await reloadPanes(showing: [location])
+                notice = error.localizedDescription
+            }
+        }
     }
 
     private func previewIncoming(_ allURLs: [URL], previewable: [URL]) {
@@ -875,7 +969,7 @@ struct ExplorerView: View {
         switch location {
         case .folder: return !location.isAppFiles
         case let .place(place): return Places.shared.hasRoot(place)
-        case .share: return true
+        case .share, .sftp: return true
         case .photos:
             return urls.allSatisfy { url in
                 UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .movie) } ?? false
@@ -973,6 +1067,15 @@ struct ExplorerView: View {
         Task {
             defer { working = false }
             do {
+                if case let .sftp(session, path) = location {
+                    let normalized = try PlainTextFile.normalizedNewName(name)
+                    try await FileActions.perform(.createFile(normalized), at: location)
+                    await reloadPanes(showing: [location])
+                    let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
+                    working = false
+                    openRemoteSFTPTextEditor(entry, session: session, path: path, location: location)
+                    return
+                }
                 let created = try await FileActions.createTextFile(named: name, at: location)
                 await reloadPanes(showing: [location])
                 editingFile = TextEditorRequest(url: created.url, keep: created.keep) {
@@ -982,6 +1085,10 @@ struct ExplorerView: View {
         }
     }
     private func openTextEditor(_ row: Entry, at location: Location) {
+        if case let .sftp(session, path) = location {
+            openRemoteSFTPTextEditor(row, session: session, path: path, location: location)
+            return
+        }
         Task {
             guard let spot = container(of: row, in: location) else { return }
             let (folder, keep) = spot
@@ -991,8 +1098,35 @@ struct ExplorerView: View {
             }
         }
     }
-    @MainActor private func scan(_ pane: Pane, other: Pane) {
+    private func openRemoteSFTPTextEditor(_ row: Entry, session: SFTPSession, path: String, location: Location) {
         guard !working else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                let ws = try Files.workspace()
+                Files.protectWorkspace(ws)
+                let local = ws.appendingPathComponent(try safeName(row.name))
+                let remotePath = session.child(path, try safeName(row.name))
+                do {
+                    try await session.downloadFile(atPath: remotePath, to: local)
+                } catch {
+                    Files.releaseWorkspace(ws)
+                    try? Files.fm.removeItem(at: ws)
+                    throw error
+                }
+                remoteEditWorkspace = ws
+                editingFile = TextEditorRequest(url: local, keep: nil, displayName: row.name, remoteSave: { updatedURL in
+                    try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
+                }, onSaved: {
+                    Task { await reloadPanes(showing: [location]) }
+                })
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+    }
+    @MainActor private func scan(_ pane: Pane, other: Pane) {
         let roots: [ScanRoot]
         var missingTopLevel: String?
         switch pane.location {
@@ -1009,18 +1143,20 @@ struct ExplorerView: View {
             return
         }
         let title = pane.location.title
-        working = true
-        transferStatus = "Checking \(title)…"
-        Task {
-            defer { working = false; transferStatus = nil }
-            do {
-                let scanned = try await Task.detached {
-                    try ScanReport.scan(roots)
-                }.value
+        var scannedResult: ScanReport?
+        bgOps.start(title: "Checking \(title)…", work: {
+            let scanned = try await Task.detached {
+                try ScanReport.scan(roots)
+            }.value
+            scannedResult = scanned
+        }, onSuccess: {
+            if let scannedResult {
                 reportOtherPane = other
-                reportSession = ReportSession(title: title, roots: roots, missingTopLevelTitle: missingTopLevel, initial: scanned)
-            } catch { notice = error.localizedDescription }
-        }
+                reportSession = ReportSession(title: title, roots: roots, missingTopLevelTitle: missingTopLevel, initial: scannedResult)
+            }
+        }, onFailure: { msg in
+            notice = msg
+        })
     }
     // The folder that holds a row's file, for actions that write next to it.
     @MainActor private func container(of row: Entry, in location: Location) -> (URL, AnyObject)? {
@@ -1033,68 +1169,67 @@ struct ExplorerView: View {
         }
     }
     private func archive(_ row: Entry, extract: Bool, pane: Pane, password: String = "") {
-        guard !working else { return }
         let location = pane.location
-        working = true
-        transferStatus = (extract ? "Extracting " : "Compressing ") + "\(row.name)…"
-        Task {
-            defer { working = false; transferStatus = nil }
-            guard let spot = container(of: row, in: location) else { return }
-            let (folder, keep) = spot
-            do {
-                try await Task.detached {
-                    try withExtendedLifetime(keep) {
-                        let item = folder.appendingPathComponent(row.name)
-                        if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
-                        if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item) }
-                    }
-                }.value
-                await reloadPanes(showing: [location])
-            } catch { notice = error.localizedDescription }
-        }
+        guard let spot = container(of: row, in: location) else { return }
+        let (folder, keep) = spot
+        bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, work: {
+            try await Task.detached {
+                try Task.checkCancellation()
+                try withExtendedLifetime(keep) {
+                    let item = folder.appendingPathComponent(row.name)
+                    if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
+                    if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item) }
+                }
+            }.value
+        }, onSuccess: {
+            Task { await reloadPanes(showing: [location]) }
+        }, onFailure: { msg in
+            notice = msg
+        })
     }
     private func compress(_ rows: [Entry], named name: String, pane: Pane) {
-        guard !working, let row = rows.first else { return }
+        guard let row = rows.first else { return }
         let location = pane.location
-        working = true
-        transferStatus = "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…"
-        Task {
-            defer { working = false; transferStatus = nil }
-            guard let spot = container(of: row, in: location),
-                  rows.allSatisfy({ $0.placeRole == nil || $0.placeRole == .rootItem }) else {
-                notice = "Only items stored in this folder can be put in a ZIP here."
-                return
-            }
-            let (folder, keep) = spot
-            do {
-                try await Task.detached {
-                    try withExtendedLifetime(keep) {
-                        _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder)
-                    }
-                }.value
-                pane.setSelecting(false)
-                await reloadPanes(showing: [location])
-            } catch { notice = error.localizedDescription }
+        guard let spot = container(of: row, in: location),
+              rows.allSatisfy({ $0.placeRole == nil || $0.placeRole == .rootItem }) else {
+            notice = "Only items stored in this folder can be put in a ZIP here."
+            return
         }
+        let (folder, keep) = spot
+        bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", work: {
+            try await Task.detached {
+                try Task.checkCancellation()
+                try withExtendedLifetime(keep) {
+                    _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder)
+                }
+            }.value
+        }, onSuccess: {
+            pane.setSelecting(false)
+            Task { await reloadPanes(showing: [location]) }
+        }, onFailure: { msg in
+            notice = msg
+        })
     }
     private func exportSCAD(_ row: Entry, format: SCADExportFormat, pane: Pane) {
-        guard !working else { return }
         let location = pane.location
-        working = true
-        transferStatus = "Exporting \(row.name) as .\(format.fileExtension)…"
-        Task {
-            defer { working = false; transferStatus = nil }
-            guard let spot = container(of: row, in: location) else { return }
-            let (folder, keep) = spot
-            do {
-                let saved = try await Task.detached(priority: .userInitiated) {
-                    let item = folder.appendingPathComponent(row.name)
-                    return try SCADDocument.exportBeside(sourceURL: item, keep: keep, format: format)
-                }.value
-                await reloadPanes(showing: [location])
-                notice = "Exported “\(saved.lastPathComponent)”."
-            } catch { notice = error.localizedDescription }
-        }
+        guard let spot = container(of: row, in: location) else { return }
+        let (folder, keep) = spot
+        let cancel = try? CADCancellation()
+        var exportedName: String?
+        bgOps.start(title: "Exporting \(row.name) as .\(format.fileExtension)…", onCancel: {
+            cancel?.cancel()
+        }, work: {
+            let saved = try await Task.detached(priority: .userInitiated) {
+                let item = folder.appendingPathComponent(row.name)
+                return try SCADDocument.exportBeside(sourceURL: item, keep: keep, format: format, cancellation: cancel)
+            }.value
+            exportedName = saved.lastPathComponent
+        }, onSuccess: {
+            Task { await reloadPanes(showing: [location]) }
+            if let exportedName { notice = "Exported “\(exportedName)”." }
+        }, onFailure: { msg in
+            notice = msg
+        })
     }
 }
 
@@ -1104,6 +1239,7 @@ struct PaneView: View {
     @ObservedObject var pane: Pane
     @ObservedObject var places = Places.shared
     @ObservedObject var shares = SavedShares.shared
+    @ObservedObject var sftpServers = SavedSFTPServers.shared
     @ObservedObject var other: Pane
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
@@ -1116,6 +1252,8 @@ struct PaneView: View {
     // true for Cut, false for Copy.
     let copy: (Bool) -> Void
     let paste, scan: () -> Void
+    let comparePanes: () -> Void
+    let batchRename: ([Entry]) -> Void
     let send: ([Entry], Pane) -> Void
     let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
@@ -1126,6 +1264,8 @@ struct PaneView: View {
     @ObservedObject var favorites = FavoriteLocations.shared
     @State private var connecting = false
     @State private var prefill: SavedShare?
+    @State private var connectingSFTP = false
+    @State private var sftpPrefill: SavedSFTPServer?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
     @State private var info: InfoRequest?
@@ -1133,6 +1273,7 @@ struct PaneView: View {
     @State private var shareTemporary: URL?
     @State private var decrypting: Entry?
     @State private var archivePassword = ""
+    @State private var archiveBrowsePassword = ""
     @State private var zipNaming = false
     @State private var zipName = ""
     @State private var newName = ""
@@ -1150,6 +1291,8 @@ struct PaneView: View {
     // The Photos folder list itself, before a folder is opened.
     private var photosTop: Bool { if case .photos(nil) = pane.location { return true }; return false }
     private var archiveLocation: Bool { pane.location.isArchive }
+    private var isShare: Bool { if case .share = pane.location { return true }; return false }
+    private var isSFTP: Bool { if case .sftp = pane.location { return true }; return false }
     private func selectable(_ row: Entry) -> Bool { !(photosTop && row.isFolder) }
     private var currentPlace: Place? { if case let .place(place) = pane.location { return place }; return nil }
     // Under a row's name: its note, then for files and photos the date and time, then a file's size.
@@ -1174,7 +1317,7 @@ struct PaneView: View {
     // The folder a row's file is in, so Send isn't offered into that same folder.
     private func sourceFolder(_ row: Entry) -> URL? {
         switch base(row) {
-        case .photos, .archive, .share: return nil
+        case .photos, .archive, .share, .sftp: return nil
         default: return base(row).fileURL(for: row)?.deletingLastPathComponent()
         }
     }
@@ -1211,7 +1354,7 @@ struct PaneView: View {
         }
     }
     private var canCreateTextFile: Bool {
-        if local { return true }
+        if local || isSFTP { return true }
         if let place = currentPlace { return places.hasRoot(place) }
         return false
     }
@@ -1219,7 +1362,7 @@ struct PaneView: View {
         guard !row.isFolder, !row.inCloud, PlainTextFile.canEdit(row.name),
               (row.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return false }
         switch base(row) {
-        case .folder: return true
+        case .folder, .sftp: return true
         case .place: return row.placeRole == .rootItem
         default: return false
         }
@@ -1240,6 +1383,18 @@ struct PaneView: View {
             }
         }
     }
+    private func connectSavedSFTP(_ item: SavedSFTPServer) {
+        Task {
+            do {
+                if try await pane.connectSFTP(item) == false {
+                    sftpPrefill = item
+                    connectingSFTP = true
+                }
+            } catch {
+                pane.info = "Couldn’t connect to \(item.title). \(error.localizedDescription)"
+            }
+        }
+    }
 
     @ViewBuilder private var locationChoices: some View {
         ForEach(Place.allCases, id: \.self) { place in
@@ -1254,8 +1409,13 @@ struct PaneView: View {
             .accessibilityIdentifier("open-photos-" + label)
         Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
             .accessibilityIdentifier("connect-windows-" + label)
+        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
+            .accessibilityIdentifier("connect-sftp-" + label)
         ForEach(shares.all) { item in
             Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
+        }
+        ForEach(sftpServers.all) { item in
+            Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
         }
     }
 
@@ -1304,6 +1464,8 @@ struct PaneView: View {
                             .accessibilityIdentifier("open-photos-" + label)
                         Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
                             .accessibilityIdentifier("connect-windows-" + label)
+                        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
+                            .accessibilityIdentifier("connect-sftp-" + label)
                     }
                     Section {
                         Button("App files", systemImage: "iphone") { open(.appFiles) }
@@ -1332,10 +1494,13 @@ struct PaneView: View {
                             }
                         }
                     }
-                    if !shares.all.isEmpty {
+                    if !shares.all.isEmpty || !sftpServers.all.isEmpty {
                         Section {
                             ForEach(shares.all) { item in
                                 Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
+                            }
+                            ForEach(sftpServers.all) { item in
+                                Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
                             }
                         }
                     }
@@ -1378,6 +1543,12 @@ struct PaneView: View {
                         Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
                             .disabled(!canTestSpeed || pane.busy)
                     }
+                    Button("Compare with \(other.location.title)…", systemImage: "arrow.left.arrow.right.square") {
+                        comparePanes()
+                    }
+                    .disabled(pane.busy || other.busy || pane.message != nil || other.message != nil
+                              || pane.location.isFileSelection || other.location.isFileSelection || photosTop)
+                    .accessibilityIdentifier("compare-panes-" + label)
                     Toggle("Show hidden files", isOn: $pane.showHidden)
                     if !photosTop {
                         Menu {
@@ -1413,6 +1584,13 @@ struct PaneView: View {
                     }
                     Button("Select visible items") { pane.selecting = true; pane.marked = Set(pane.listed.filter(selectable).map(\.id)) }
                     Button("Clear selection") { pane.marked.removeAll() }
+                    if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
+                        Button("Batch rename selected…", systemImage: "character.cursor.ibeam") {
+                            batchRename(selectedRows)
+                        }
+                        .disabled(selectedRows.isEmpty || pane.found != nil)
+                        .accessibilityIdentifier("batch-rename-" + label)
+                    }
                     if local || currentPlace != nil {
                         Button("Compress selected items…", systemImage: "archivebox") {
                             let rows = selectedRows
@@ -1442,7 +1620,7 @@ struct PaneView: View {
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
             }.padding(10)
             Divider()
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search this location", text: $pane.query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -1456,6 +1634,16 @@ struct PaneView: View {
                     .accessibilityValue(pane.deepSearch ? "On" : "Off")
                     .accessibilityIdentifier("deep-search-" + label)
                 }
+                if DeepSearch.supportsContentSearch(pane.location) {
+                    Button { pane.contentSearch.toggle() } label: {
+                        Image(systemName: pane.contentSearch ? "doc.text.magnifyingglass" : "doc.text")
+                            .foregroundStyle(pane.contentSearch ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Search inside text files")
+                    .accessibilityValue(pane.contentSearch ? "On" : "Off")
+                    .accessibilityIdentifier("content-search-" + label)
+                }
             }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6)
             if pane.busy { Spacer(); ProgressView(); Spacer() }
             else if let message = pane.message {
@@ -1463,6 +1651,12 @@ struct PaneView: View {
                     Text(message).font(.callout)
                     if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
                         settingsButton
+                    }
+                    if case let .archive(ref, _) = pane.location, ref.url.pathExtension.lowercased() == "7z" {
+                        Button("Enter archive password…") {
+                            archiveBrowsePassword = ""
+                            pane.archivePasswordPrompt = (ref.url, ref.parent, message)
+                        }
                     }
                     Button("Try again") { Task { await pane.refresh() } }
                     if let place = currentPlace {
@@ -1481,7 +1675,11 @@ struct PaneView: View {
                         if let info = pane.info { Text(info).font(.footnote) }
                         if let place = currentPlace, pane.found == nil { placeHeader(place) }
                         if pane.searching {
-                            HStack { Text("Searching subfolders…"); Spacer(); ProgressView() }.font(.footnote).foregroundStyle(.secondary)
+                            HStack {
+                                Text(pane.contentSearch ? "Searching files and contents…" : "Searching subfolders…")
+                                Spacer()
+                                ProgressView()
+                            }.font(.footnote).foregroundStyle(.secondary)
                         } else if let found = pane.found, !found.isEmpty {
                             Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
                                                                  : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
@@ -1684,7 +1882,29 @@ struct PaneView: View {
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
             Button("Cancel", role: .cancel) { archivePassword = "" }
         }
+        .alert("Archive password", isPresented: Binding(get: { pane.archivePasswordPrompt != nil }, set: { if !$0 { pane.archivePasswordPrompt = nil } })) {
+            SecureField("Password", text: $archiveBrowsePassword)
+            Button("Open") {
+                if let prompt = pane.archivePasswordPrompt {
+                    let pw = archiveBrowsePassword
+                    archiveBrowsePassword = ""
+                    pane.archivePasswordPrompt = nil
+                    open(.archive(ArchiveRef(url: prompt.url, parent: prompt.parent, password: pw), ""))
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                archiveBrowsePassword = ""
+                pane.archivePasswordPrompt = nil
+            }
+        } message: {
+            Text(pane.archivePasswordPrompt?.message ?? "Enter the password to open this archive.")
+        }
         .sheet(isPresented: $connecting) { ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
+        .sheet(isPresented: $connectingSFTP) {
+            SFTPConnectionSheet(prefill: sftpPrefill) { session in
+                open(.sftp(session, session.homePath))
+            }
+        }
     }
     private func toggle(_ id: String) {
         if !pane.marked.insert(id).inserted { pane.marked.remove(id) }
@@ -1709,14 +1929,14 @@ struct PaneView: View {
             } else { open(pane.location.subdirectory(row.name), fromRowID: row.id) }
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
             openArchive(row, at: url)
-        } else if photoLocation || archiveLocation || isShare || pane.location.fileURL(for: row) != nil {
+        } else if photoLocation || archiveLocation || isShare || isSFTP || pane.location.fileURL(for: row) != nil {
             // The viewer swipes through the files of this list in the order shown.
             let files = pane.shown.filter { !$0.isFolder }
             let outcome = ViewerOutcome()
             viewerOutcome = outcome
             viewing = ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: pane.location, outcome: outcome)
         } else {
-            // Files that can't be previewed here, such as on a Windows share, are selected instead.
+            // Files that can't be previewed here are selected instead.
             pane.selecting = true
             toggle(row.id)
         }
@@ -1735,7 +1955,7 @@ struct PaneView: View {
         }
     }
 
-    // Shares the file itself, or a temporary copy for Photos, archive and Windows share items.
+    // Shares the file itself, or a temporary copy for Photos, archive, SFTP and Windows share items.
     private func share(_ row: Entry) {
         guard downloading == nil else { return }
         let location = pane.location
@@ -1752,8 +1972,6 @@ struct PaneView: View {
             }
         }
     }
-
-    private var isShare: Bool { if case .share = pane.location { return true }; return false }
 
     // An archive opens like a folder; one still in iCloud downloads first.
     private func openArchive(_ row: Entry, at url: URL, from folder: Location? = nil) {

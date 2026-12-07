@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.18.34 (build 34)** · iPhone with iOS 17 or later · SwiftUI
+**Version 0.18.35 (build 35)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -19,9 +19,9 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos** and **Connect to Windows**.
+  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows** and **Connect to SFTP**.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
-  - Then your saved Windows shares.
+  - Then your saved Windows shares and saved SFTP servers.
 
 ### Locations
 
@@ -33,8 +33,8 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Selected files | Single files chosen with **Browse Files locations**, for this session. |
 | Photos | The photo library in folders: All, Pictures, Videos, Screenshots, Others and your albums. |
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
-| SFTP server | A remote SSH/SFTP server opened from **⚙︎ → SFTP connection…**, with trusted host-key verification and upload/download to **App files**. |
-| Archive | A ZIP, RAR, TAR, TGZ or ISO file opened read-only (plus local `.7z` and password-protected `.7z`/`.zip` extraction via **Extract here** / **Extract with password…**). |
+| SFTP server | A remote SSH/SFTP server browsed directly inside either pane (Password or SSH private key auth, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials). |
+| Archive | A ZIP, 7z (including password-protected), RAR, TAR, TGZ or ISO file opened read-only like a folder. |
 
 What you can do in each:
 
@@ -45,7 +45,7 @@ What you can do in each:
 | Selected files | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Photos | ✅ | ✅ ³ | ❌ | ✅ ⁴ | ❌ | ❌ | ✅ |
 | Windows share | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| SFTP server | ✅ ⁶ | ✅ ⁶ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| SFTP server | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Archive | ✅ ⁵ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 
 1. Paste and New folder act on the top level. Inside an added app folder, the pane works like a Files folder.
@@ -53,7 +53,6 @@ What you can do in each:
 3. Images and videos only. Pasting into an album folder also adds them to that album.
 4. iOS asks you to confirm. With iCloud Photos on, they're deleted on your other devices too.
 5. Copy then Paste unpacks only the selected items.
-6. Downloads into **App files** and uploads from **App files** or Files via **⚙︎ → SFTP connection…**.
 
 ### On My iPhone and iCloud Drive
 
@@ -257,7 +256,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifact **Newexplorer-v0.18.34-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
+4. It uploads the artifact **Newexplorer-v0.18.35-unsigned**, with the IPA and `SHA256.txt`. Open the run under **Actions** and download it from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -322,6 +321,27 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 0.18.35 (build 35)
+
+- **Dual-Pane & Archive Power**:
+  - **Compare & Sync two panes** (`⋯ → Compare with other pane…`): highlights files only in left, only in right, newer in either pane (2 s timestamp tolerance), or differing in size, with one-tap sync of missing & newer files or selective row sync in either direction.
+  - **Batch Rename** (`⋯ → Batch rename selected…`): live preview of Find & Replace (with optional extension inclusion), prefix/suffix, letter case, sequential numbering, conflict & Windows-name validation, and two-phase collision-free renaming (supporting swap cycles and shifts safely).
+  - **Browse `.7z` archives like folders**: tap local `.7z` archives (including password-protected `.7z` files, with interactive password prompting) to browse and selectively unpack files without extracting the whole archive.
+  - **Full-text content search (grep)**: toggle the search-inside-files icon in the pane search bar to search inside local text, config, Markdown, G-code and source files (skipping binaries) with matching line numbers and snippets.
+- **Code/Text Editor & Non-Blocking Operations**:
+  - **Upgraded Text & Code Editor**: adds a **Find & Replace** bar (case-sensitive toggle, match counter, Next/Previous, Replace & Replace All), **Line numbers** gutter + **Go to line**, code symbol keyboard accessory bar, syntax highlighting (OpenSCAD, G-code, JSON, CFG/YAML/INI, Markdown, source code) across both viewer and editor, and direct **Edit & save back** for text files on SFTP servers.
+  - **Non-blocking background operations**: Archive Extract, Create ZIP / Compress, Duplicate & Empty Folder Scan, and OpenSCAD Export now run in a cancellable bottom bar with `ScreenWakeLock` so both panes stay browsable.
+- **CAD, 3D Printing & DXF Power**:
+  - **3D Inspector, Camera Presets & Section-Cut Plane**: X/Y/Z dimensions and two-point surface measurement now work on STL, 3MF, OBJ and OpenSCAD models, alongside orthographic **Camera View** presets (`Iso`, `Top`, `Front`, `Right`, `Left`, `Back`, `Bottom`) and an interactive **Section Cut** plane (`X`/`Y`/`Z` axis + slider).
+  - **OpenSCAD Console & Presets**: adds an `echo()` **Console** drawer and standard OpenSCAD Customizer `<model>.json` **Presets** (load, save, delete) inside **Parameters**.
+  - **G-code Print Summary & 2D Layer Preview**: `.gcode`/`.gco`/`.nc`/`.cnc` files now open in a dedicated G-code viewer with slicer metadata summary (slicer, print time, filament, layer height, nozzle/bed temperatures, build dimensions), zoomable 2D layer canvas with layer slider/steppers, **Travel** moves toggle, and **Preview | Code** switch.
+  - **DXF Layers & 2D Distance Ruler**: adds a **Layers** visibility sheet and a tap-to-measure **2D Ruler** (`L · ΔX · ΔY` in drawing units).
+  - **3D Model Thumbnails**: file lists now render isometric shaded thumbnails for `.stl`, `.3mf`, `.obj` and `.scad` files.
+- **Networking & Media**:
+  - **First-class SFTP Pane**: connect via **Connect to SFTP** in the location menu (Password or Ed25519/RSA/ECDSA SSH private key, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials) and browse, copy, move, rename, delete, search, inspect and edit remote text files directly inside either pane with atomic staged uploads.
+  - **Dedicated SMB Transfer Connection**: background SMB transfers open a dedicated session so browsing the same Windows share in either pane stays responsive during large transfers.
+  - **HEIC → JPEG for Windows Shares**: optional **⚙︎** toggle converts iPhone Photos `.heic`/`.heif` images to `.jpg` (preserving EXIF/GPS metadata) when copying to Windows shares.
 
 ### 0.18.34 (build 34)
 

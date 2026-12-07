@@ -1,5 +1,29 @@
+import Combine
+import ImageIO
 import Photos
 import UniformTypeIdentifiers
+
+@MainActor
+final class MediaExportSettings: ObservableObject {
+    static let shared = MediaExportSettings()
+    nonisolated static let convertHEICKey = "convertHEICToJPEGForShares.v1"
+
+    private let defaults: UserDefaults
+    @Published var convertHEICToJPEGForShares: Bool {
+        didSet {
+            defaults.set(convertHEICToJPEGForShares, forKey: Self.convertHEICKey)
+        }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.convertHEICToJPEGForShares = defaults.bool(forKey: Self.convertHEICKey)
+    }
+
+    nonisolated static func shouldConvertHEICToJPEG(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: convertHEICKey)
+    }
+}
 
 // The folders Photos is split into: fixed kinds first, then each album by its name.
 // Pictures holds camera shots; Others holds every other image, such as saved or downloaded ones.
@@ -311,6 +335,42 @@ enum PhotosAccess {
                let change = PHAssetCollectionChangeRequest(for: album) {
                 change.addAssets([placeholder] as NSArray)
             }
+        }
+    }
+
+    static func isHEICName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ext == "heic" || ext == "heif"
+    }
+
+    static func jpegConvertedName(_ name: String) -> String? {
+        guard isHEICName(name) else { return nil }
+        let ext = (name as NSString).pathExtension
+        let stem = (name as NSString).deletingPathExtension
+        let targetExt = (!ext.isEmpty && ext == ext.uppercased()) ? "JPG" : "jpg"
+        return stem + "." + targetExt
+    }
+
+    static func convertHEICToJPEG(_ sourceURL: URL, to destinationURL: URL, quality: CGFloat = 0.92) throws {
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            throw ExplorerError("Couldn’t read “\(sourceURL.lastPathComponent)” for JPEG conversion.")
+        }
+        guard let dest = CGImageDestinationCreateWithURL(destinationURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw ExplorerError("Couldn’t create JPEG destination for “\(destinationURL.lastPathComponent)”.")
+        }
+        var options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            for (k, v) in props where options[k] == nil {
+                options[k] = v
+            }
+        }
+        CGImageDestinationAddImageFromSource(dest, source, 0, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            try? Files.fm.removeItem(at: destinationURL)
+            throw ExplorerError("Couldn’t convert “\(sourceURL.lastPathComponent)” to JPEG.")
         }
     }
 }

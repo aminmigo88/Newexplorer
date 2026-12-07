@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 import CoreText
 
 // Shows a DXF drawing: it fits the screen, zooms with two fingers and double-tap, and pages when not zoomed.
@@ -23,6 +24,8 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     private let canvas = UIView()
     private let sheetButton = UIButton(type: .system)
+    private let layersButton = UIButton(type: .system)
+    private let rulerButton = UIButton(type: .system)
     private let modeSwitch = UISegmentedControl(items: ["2D", "3D"])
     private var threeD: Model3DViewController?
     private let caption = UILabel()
@@ -30,6 +33,13 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
     private var strokes: [Stroke] = []
     private var laidOutSize = CGSize.zero
     private var widthsZoom: CGFloat = 1
+    private var hiddenLayers = Set<String>()
+    private var currentWorld = CGAffineTransform.identity
+    private var measuring = false
+    private var measureStart: DXFVec?
+    private var measureEnd: DXFVec?
+    private var measureLineLayer: CAShapeLayer?
+    private var measureDotsLayer: CAShapeLayer?
 
     init(drawing: DXFDrawing, folder: URL?) {
         self.drawing = drawing
@@ -54,14 +64,23 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
 
+        let measureTap = UITapGestureRecognizer(target: self, action: #selector(handleMeasureTap(_:)))
+        measureTap.require(toFail: doubleTap)
+        scroll.addGestureRecognizer(measureTap)
+
         caption.font = .preferredFont(forTextStyle: .footnote)
         caption.textColor = .secondaryLabel
+        caption.backgroundColor = .secondarySystemBackground.withAlphaComponent(0.88)
+        caption.layer.cornerRadius = 8
+        caption.clipsToBounds = true
+        caption.textAlignment = .center
         caption.translatesAutoresizingMaskIntoConstraints = false
         caption.accessibilityIdentifier = "dxf-size"
         view.addSubview(caption)
 
         var configuration = UIButton.Configuration.gray()
         configuration.cornerStyle = .capsule
+        configuration.buttonSize = .small
         configuration.image = UIImage(systemName: "rectangle.stack")
         configuration.imagePadding = 6
         sheetButton.configuration = configuration
@@ -69,7 +88,31 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         sheetButton.translatesAutoresizingMaskIntoConstraints = false
         sheetButton.accessibilityIdentifier = "dxf-sheet"
         sheetButton.isHidden = drawing.sheets.count < 2
-        view.addSubview(sheetButton)
+
+        var layersCfg = UIButton.Configuration.gray()
+        layersCfg.cornerStyle = .capsule
+        layersCfg.buttonSize = .small
+        layersCfg.image = UIImage(systemName: "square.3.layers.3d")
+        layersButton.configuration = layersCfg
+        layersButton.accessibilityLabel = "Layers"
+        layersButton.accessibilityIdentifier = "dxf-layers"
+        layersButton.addTarget(self, action: #selector(openLayers), for: .touchUpInside)
+
+        var rulerCfg = UIButton.Configuration.gray()
+        rulerCfg.cornerStyle = .capsule
+        rulerCfg.buttonSize = .small
+        rulerCfg.image = UIImage(systemName: "ruler")
+        rulerButton.configuration = rulerCfg
+        rulerButton.accessibilityLabel = "Measure distance"
+        rulerButton.accessibilityIdentifier = "dxf-ruler"
+        rulerButton.addTarget(self, action: #selector(toggleRuler), for: .touchUpInside)
+
+        let leftStack = UIStackView(arrangedSubviews: [sheetButton, layersButton, rulerButton])
+        leftStack.axis = .horizontal
+        leftStack.spacing = 6
+        leftStack.alignment = .center
+        leftStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(leftStack)
 
         modeSwitch.selectedSegmentIndex = 0
         modeSwitch.translatesAutoresizingMaskIntoConstraints = false
@@ -82,8 +125,9 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
             modeSwitch.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             caption.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             caption.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
-            sheetButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            sheetButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)
+            leftStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            leftStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            leftStack.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8)
         ])
         updateSheetMenu()
         // The foreground color follows light and dark mode.
@@ -113,11 +157,152 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
                 self.modeSwitch.selectedSegmentIndex = 0
                 self.hide3D()
                 self.sheet = index
+                self.measureStart = nil
+                self.measureEnd = nil
                 self.updateSheetMenu()
                 self.render()
             }
         }
         sheetButton.menu = UIMenu(children: actions)
+    }
+
+    private func currentLayers() -> [DXFLayerInfo] {
+        guard drawing.sheets.indices.contains(sheet) else { return drawing.model.layerInfos }
+        let current = drawing.sheets[sheet]
+        if current.isModel || current.viewports.isEmpty {
+            return current.scene.layerInfos
+        }
+        var merged: [String: DXFLayerInfo] = [:]
+        for info in drawing.model.layerInfos + current.scene.layerInfos {
+            if let existing = merged[info.name] {
+                merged[info.name] = DXFLayerInfo(name: info.name, ink: existing.ink, entityCount: existing.entityCount + info.entityCount)
+            } else {
+                merged[info.name] = info
+            }
+        }
+        return merged.values.sorted { a, b in
+            if a.name == "0" { return true }
+            if b.name == "0" { return false }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    @objc private func openLayers() {
+        let layers = currentLayers()
+        let sheetView = DXFLayersSheet(
+            layers: layers,
+            hidden: hiddenLayers,
+            onChange: { [weak self] updated in
+                self?.hiddenLayers = updated
+                self?.updateToolButtons()
+                self?.render()
+            }
+        )
+        let host = UIHostingController(rootView: sheetView)
+        if let detents = host.sheetPresentationController {
+            detents.detents = [.medium(), .large()]
+            detents.prefersGrabberVisible = true
+        }
+        present(host, animated: true)
+    }
+
+    @objc private func toggleRuler() {
+        measuring.toggle()
+        if !measuring {
+            measureStart = nil
+            measureEnd = nil
+        }
+        updateToolButtons()
+        redrawMeasurement()
+        updateCaption()
+    }
+
+    private func updateToolButtons() {
+        var rCfg = measuring ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        rCfg.cornerStyle = .capsule
+        rCfg.buttonSize = .small
+        rCfg.image = UIImage(systemName: "ruler")
+        rulerButton.configuration = rCfg
+
+        var lCfg = hiddenLayers.isEmpty ? UIButton.Configuration.gray() : UIButton.Configuration.tinted()
+        lCfg.cornerStyle = .capsule
+        lCfg.buttonSize = .small
+        lCfg.image = UIImage(systemName: "square.3.layers.3d")
+        lCfg.title = hiddenLayers.isEmpty ? nil : "\(hiddenLayers.count) off"
+        lCfg.imagePadding = 4
+        layersButton.configuration = lCfg
+    }
+
+    @objc private func handleMeasureTap(_ gesture: UITapGestureRecognizer) {
+        guard measuring, threeD == nil else { return }
+        let pt = gesture.location(in: canvas)
+        let worldPt = pt.applying(currentWorld.inverted())
+        let vec = DXFVec(Double(worldPt.x), Double(worldPt.y))
+        if measureStart == nil || measureEnd != nil {
+            measureStart = vec
+            measureEnd = nil
+        } else {
+            measureEnd = vec
+        }
+        redrawMeasurement()
+        updateCaption()
+    }
+
+    private func redrawMeasurement() {
+        measureLineLayer?.removeFromSuperlayer()
+        measureDotsLayer?.removeFromSuperlayer()
+        measureLineLayer = nil
+        measureDotsLayer = nil
+        guard measuring, let start = measureStart else { return }
+        let zoom = max(scroll.zoomScale, 0.01)
+        let p1 = CGPoint(x: start.x, y: start.y).applying(currentWorld)
+        let dots = CGMutablePath()
+        dots.move(to: p1); dots.addLine(to: p1)
+        if let end = measureEnd {
+            let p2 = CGPoint(x: end.x, y: end.y).applying(currentWorld)
+            dots.move(to: p2); dots.addLine(to: p2)
+            let line = CGMutablePath()
+            line.move(to: p1)
+            line.addLine(to: p2)
+            let lineLayer = CAShapeLayer()
+            lineLayer.path = line
+            lineLayer.strokeColor = UIColor.systemOrange.cgColor
+            lineLayer.fillColor = nil
+            lineLayer.lineWidth = 2.0 / zoom
+            lineLayer.lineCap = .round
+            canvas.layer.addSublayer(lineLayer)
+            measureLineLayer = lineLayer
+        }
+        let dotLayer = CAShapeLayer()
+        dotLayer.path = dots
+        dotLayer.strokeColor = UIColor.systemOrange.cgColor
+        dotLayer.fillColor = nil
+        dotLayer.lineWidth = 8.0 / zoom
+        dotLayer.lineCap = .round
+        canvas.layer.addSublayer(dotLayer)
+        measureDotsLayer = dotLayer
+    }
+
+    private func updateCaption() {
+        guard drawing.sheets.indices.contains(sheet) else { return }
+        let current = drawing.sheets[sheet]
+        if measuring {
+            if let a = measureStart, let b = measureEnd {
+                let dx = abs(b.x - a.x)
+                let dy = abs(b.y - a.y)
+                let dist = hypot(dx, dy)
+                let unit = drawing.unitName
+                caption.text = "  L \(DXFDrawing.number(dist)) \(unit)  ·  ΔX \(DXFDrawing.number(dx))  ·  ΔY \(DXFDrawing.number(dy))  "
+            } else if measureStart != nil {
+                caption.text = "  Tap second point to measure  "
+            } else {
+                caption.text = "  Tap first point to measure  "
+            }
+            caption.isHidden = false
+            return
+        }
+        caption.text = current.isModel ? drawing.sizeText.map { "  \($0)  " } : nil
+        caption.isHidden = caption.text == nil
     }
 
     // MARK: Drawing
@@ -128,6 +313,8 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         canvas.layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        measureLineLayer = nil
+        measureDotsLayer = nil
         strokes = []
         scroll.zoomScale = 1
         widthsZoom = 1
@@ -149,6 +336,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         // Drawing coordinates run up; the screen's run down.
         let world = CGAffineTransform(a: k, b: 0, c: 0, d: -k,
                                       tx: margin - CGFloat(box.minX) * k, ty: margin + CGFloat(box.maxY) * k)
+        currentWorld = world
         let foreground = UIColor.label.resolvedColor(with: traitCollection)
         for viewport in current.viewports { addViewport(viewport, world: world, k: k, foreground: foreground) }
         if let paper = current.paper {
@@ -159,10 +347,12 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
                                      width: 0, layer: "")]
             draw(outline, into: canvas.layer, transform: world, scale: k, hidden: [], foreground: foreground)
         }
-        draw(current.scene, into: canvas.layer, transform: world, scale: k, hidden: [], foreground: foreground)
-        caption.text = current.isModel ? drawing.sizeText : nil
-        caption.isHidden = caption.text == nil
+        draw(current.scene, into: canvas.layer, transform: world, scale: k, hidden: hiddenLayers, foreground: foreground)
         modeSwitch.isHidden = !current.isModel
+        layersButton.isHidden = currentLayers().isEmpty
+        updateToolButtons()
+        redrawMeasurement()
+        updateCaption()
         center()
         applyWidths()
     }
@@ -184,7 +374,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: CGFloat(c.x), y: CGFloat(c.y)))
         let transform = toPaper.concatenating(world).concatenating(CGAffineTransform(translationX: -frame.minX, y: -frame.minY))
-        draw(drawing.model, into: container, transform: transform, scale: k * scale, hidden: viewport.hidden, foreground: foreground)
+        draw(drawing.model, into: container, transform: transform, scale: k * scale, hidden: viewport.hidden.union(hiddenLayers), foreground: foreground)
         canvas.layer.addSublayer(container)
     }
 
@@ -334,6 +524,9 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
     // The main drawing turned around in 3D, over the 2D view; the switch and the sheet button stay on top.
     private func show3D() {
         guard threeD == nil else { return }
+        layersButton.isHidden = true
+        rulerButton.isHidden = true
+        caption.isHidden = true
         let controller = Model3DViewController(content: .mesh(Model3D(dxf: drawing.model)), folder: folder)
         addChild(controller)
         controller.view.frame = view.bounds
@@ -349,6 +542,9 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         controller.view.removeFromSuperview()
         controller.removeFromParent()
         threeD = nil
+        layersButton.isHidden = currentLayers().isEmpty
+        rulerButton.isHidden = false
+        updateCaption()
         // Swiping between files works again in 2D.
         var node: UIViewController? = parent
         while let current = node {
@@ -381,6 +577,8 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for stroke in strokes { stroke.layer.lineWidth = max(stroke.drawn, stroke.screen / zoom) }
+        measureLineLayer?.lineWidth = 2.0 / zoom
+        measureDotsLayer?.lineWidth = 8.0 / zoom
         CATransaction.commit()
     }
 
@@ -566,6 +764,77 @@ enum DXFThumbnail {
             return foreground.cgColor
         case let .rgb(r, g, b):
             return UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1).cgColor
+        }
+    }
+}
+
+private struct DXFLayersSheet: View {
+    let layers: [DXFLayerInfo]
+    @State private var hidden: Set<String>
+    let onChange: (Set<String>) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    init(layers: [DXFLayerInfo], hidden: Set<String>, onChange: @escaping (Set<String>) -> Void) {
+        self.layers = layers
+        _hidden = State(initialValue: hidden)
+        self.onChange = onChange
+    }
+
+    private func swatchColor(_ ink: DXFInk) -> Color {
+        switch ink {
+        case .foreground: return .primary
+        case let .rgb(r, g, b): return Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(layers) { info in
+                    let visible = !hidden.contains(info.name)
+                    Button {
+                        if visible { hidden.insert(info.name) } else { hidden.remove(info.name) }
+                        onChange(hidden)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(swatchColor(info.ink))
+                                .frame(width: 12, height: 12)
+                                .overlay(Circle().stroke(.secondary.opacity(0.4), lineWidth: 0.5))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(info.name).foregroundStyle(visible ? .primary : .secondary)
+                                Text("\(info.entityCount) \(info.entityCount == 1 ? "entity" : "entities")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: visible ? "eye.fill" : "eye.slash")
+                                .foregroundStyle(visible ? Color.accentColor : Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .navigationTitle("Layers (\(layers.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    HStack {
+                        Button("Show All") {
+                            hidden.removeAll()
+                            onChange(hidden)
+                        }.disabled(hidden.isEmpty)
+                        Spacer()
+                        Button("Hide All") {
+                            hidden = Set(layers.map(\.name))
+                            onChange(hidden)
+                        }.disabled(hidden.count >= layers.count)
+                    }
+                }
+            }
         }
     }
 }

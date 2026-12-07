@@ -73,6 +73,32 @@ enum FileActions {
                 for entry in entries { try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name))) }
             }
             return nil
+        case let .sftp(session, path):
+            switch action {
+            case let .createFolder(name):
+                try await session.createDirectory(atPath: session.child(path, try safeName(name)))
+            case let .createFile(name):
+                let normalized = try PlainTextFile.normalizedNewName(name)
+                let siblings = try await session.entries(path).map(\.name)
+                guard !siblings.contains(normalized) else { throw ExplorerError("That name already exists.") }
+                let tmp = try Files.workspace()
+                defer { try? Files.fm.removeItem(at: tmp) }
+                let empty = tmp.appendingPathComponent(normalized)
+                try Data().write(to: empty, options: .withoutOverwriting)
+                try await session.uploadFile(at: empty, toPath: session.child(path, normalized), replacing: false)
+            case let .rename(entry, name):
+                let cleanNew = try safeName(name)
+                let cleanOld = try safeName(entry.name)
+                if cleanOld == cleanNew { return nil }
+                let siblings = try await session.entries(path).map(\.name)
+                guard !siblings.contains(cleanNew) else { throw ExplorerError("That name already exists.") }
+                try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew))
+            case let .delete(entries):
+                for entry in entries {
+                    try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
+                }
+            }
+            return nil
         case .archive:
             throw ExplorerError("Archives are read-only. Use Extract here to change their contents.")
         case .photos:

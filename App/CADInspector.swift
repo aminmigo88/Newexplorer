@@ -18,6 +18,10 @@ import simd
     private let marks = SCNNode()
     private var highlighted: [(SCNGeometry, SCNMaterial)] = []
 
+    var activeSectionAxis: SectionCutAxis = .off
+    var onSelectCamera: ((Model3DCameraPreset) -> Void)?
+    var onSelectSectionCut: ((SectionCutAxis) -> Void)?
+
     init(parts: [Model3D.Part], root: SCNNode, scene: SCNView, host: UIViewController) {
         self.parts = parts
         self.nodes = parts.map { _ in SCNNode() }
@@ -42,16 +46,22 @@ import simd
         style.title = "Inspect"
         style.image = UIImage(systemName: "cube.transparent")
         style.imagePadding = 6
+        style.buttonSize = .small
+        style.cornerStyle = .capsule
         tools.configuration = style
         tools.showsMenuAsPrimaryAction = true
+        tools.accessibilityIdentifier = "cad-inspect"
         status.numberOfLines = 3
         status.textAlignment = .center
-        status.backgroundColor = .secondarySystemBackground
+        status.backgroundColor = .secondarySystemBackground.withAlphaComponent(0.9)
+        status.layer.cornerRadius = 8
+        status.clipsToBounds = true
         status.font = .preferredFont(forTextStyle: .footnote)
         status.isAccessibilityElement = true
         status.accessibilityIdentifier = "cad-status"
         let stack = UIStackView(arrangedSubviews: [tools, status])
         stack.axis = .vertical
+        stack.spacing = 4
         stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -64,25 +74,59 @@ import simd
         refresh()
     }
 
-    private func action(_ title: String, _ handler: @escaping (CADInspector) -> Void) -> UIAction {
-        UIAction(title: title) { [weak self] _ in if let self { handler(self) } }
+    private func action(_ title: String, image: String? = nil, _ handler: @escaping (CADInspector) -> Void) -> UIAction {
+        UIAction(title: title, image: image.flatMap { UIImage(systemName: $0) }) { [weak self] _ in
+            if let self { handler(self) }
+        }
     }
 
-    private func refresh() {
-        var actions = [action("Assembly tree") { $0.tree() },
-                       action(measuring ? "Finish measuring" : "Measure two surface points") { $0.toggleMeasurement() }]
-        if selected != nil {
-            actions.append(action("Hide selected") { $0.hideSelected() })
-            actions.append(action("Isolate selected") { $0.isolateSelected() })
+    func refresh() {
+        var actions: [UIMenuElement] = []
+        if !parts.isEmpty {
+            actions.append(action("Assembly tree", image: "list.bullet.indent") { $0.tree() })
         }
-        actions.append(action("Show all") { $0.showAll() })
+        actions.append(action(measuring ? "Finish measuring" : "Measure two surface points", image: "ruler") { $0.toggleMeasurement() })
+
+        if onSelectCamera != nil {
+            let cameraActions = Model3DCameraPreset.allCases.map { preset in
+                UIAction(title: preset.rawValue) { [weak self] _ in
+                    self?.onSelectCamera?(preset)
+                }
+            }
+            actions.append(UIMenu(title: "Camera View", image: UIImage(systemName: "camera.viewfinder"), children: cameraActions))
+        }
+
+        if onSelectSectionCut != nil {
+            let cutActions = SectionCutAxis.allCases.map { axis in
+                UIAction(title: axis.title, state: axis == activeSectionAxis ? .on : .off) { [weak self] _ in
+                    self?.onSelectSectionCut?(axis)
+                }
+            }
+            actions.append(UIMenu(title: "Section Cut", image: UIImage(systemName: "scissors"), children: cutActions))
+        }
+
+        if !parts.isEmpty {
+            if selected != nil {
+                actions.append(action("Hide selected", image: "eye.slash") { $0.hideSelected() })
+                actions.append(action("Isolate selected", image: "scope") { $0.isolateSelected() })
+            }
+            actions.append(action("Show all", image: "eye") { $0.showAll() })
+        }
         tools.menu = UIMenu(children: actions)
-        if measuring { status.text = firstPoint == nil ? "Tap the first surface point" : "Tap the second surface point" }
-        else {
-            let node = node(for: selected) ?? root
-            let box = node.boundingBox
-            let extent = SCNVector3(box.max.x-box.min.x, box.max.y-box.min.y, box.max.z-box.min.z)
-            status.text = (selected.map { parts[$0].name } ?? "Model") + String(format: "\nX %.2f · Y %.2f · Z %.2f mm", extent.x, extent.y, extent.z)
+        if measuring {
+            status.text = firstPoint == nil ? "Tap the first surface point" : "Tap the second surface point"
+        } else {
+            let target = node(for: selected) ?? root
+            let box = target.boundingBox
+            let dx = max(0, box.max.x - box.min.x)
+            let dy = max(0, box.max.y - box.min.y)
+            let dz = max(0, box.max.z - box.min.z)
+            let title = selected.map { parts[$0].name } ?? "Model"
+            if dx.isFinite && dy.isFinite && dz.isFinite {
+                status.text = title + String(format: "\nX %.2f · Y %.2f · Z %.2f mm", dx, dy, dz)
+            } else {
+                status.text = title
+            }
         }
     }
 

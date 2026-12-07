@@ -22,9 +22,9 @@ final class ScreenWakeLock: ObservableObject {
     var activeCount: Int { tokens.count }
 
     init(defaults: UserDefaults = .standard,
-         applyIdleTimer: @escaping (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 }) {
+         applyIdleTimer: ((Bool) -> Void)? = nil) {
         self.defaults = defaults
-        self.applyIdleTimer = applyIdleTimer
+        self.applyIdleTimer = applyIdleTimer ?? { UIApplication.shared.isIdleTimerDisabled = $0 }
         if defaults.object(forKey: Self.enabledKey) == nil {
             self.enabled = true
         } else {

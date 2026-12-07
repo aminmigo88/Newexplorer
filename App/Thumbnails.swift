@@ -134,9 +134,9 @@ enum FileIcon {
         return FileTypeStyle(symbol: "doc.fill", badgeSymbol: "doc.fill", tag: shortTag(nil), color: .secondary)
     }
 
-    // Photos, videos, PDFs and DXF drawings get a thumbnail; other files keep their type icon.
+    // Photos, videos, PDFs, DXF drawings and 3D models get a thumbnail; other files keep their type icon.
     static func hasThumbnail(_ name: String) -> Bool {
-        if DXFDrawing.handles(name) { return true }
+        if DXFDrawing.handles(name) || Model3DThumbnail.handles(name) { return true }
         guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return false }
         return type.conforms(to: .image) || type.conforms(to: .pdf)
             || (type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio))
@@ -244,8 +244,10 @@ struct FileThumbnail: View {
     private var key: String? {
         guard let url, !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
         let version = url.path + "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
-        // Drawings are drawn in the colors of light or dark mode.
-        return DXFDrawing.handles(row.name) ? version + (scheme == .dark ? "|dark" : "|light") : version
+        // Drawings and 3D models are rendered in light or dark mode colors.
+        return (DXFDrawing.handles(row.name) || Model3DThumbnail.handles(row.name))
+            ? version + (scheme == .dark ? "|dark" : "|light")
+            : version
     }
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -281,6 +283,20 @@ struct FileThumbnail: View {
             }).value else { return }
             ThumbnailCache.shared.store(made, key)
             if !Task.isCancelled { picture = made }
+            return
+        }
+        if Model3DThumbnail.handles(row.name) {
+            guard (row.bytes ?? 0) <= 30_000_000 else { return }
+            let side = max(72, 36 * scale)
+            let dark = scheme == .dark
+            let made = await Model3DThumbnailGate.shared.run {
+                await Task.detached(priority: .utility) {
+                    Model3DThumbnail.image(url, side: side, dark: dark)
+                }.value
+            }
+            guard let made, !Task.isCancelled else { return }
+            ThumbnailCache.shared.store(made, key)
+            picture = made
             return
         }
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 36, height: 36), scale: scale,
