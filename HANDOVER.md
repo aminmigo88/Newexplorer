@@ -9,30 +9,30 @@
 | 0.14.0 | 7z and encrypted archives, transfer queue, favorite locations, additional tabs, SFTP support. |
 | 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
 | 0.16.0 | OpenSCAD (`.scad`) 3D B-Rep viewer, **3D \| Code** switch, Customizer parameter controls, and export to `.step`, `.stp`, and `.stl`. |
-| 0.17.0 | Live transfer speed and ETA; bidirectional SMB throughput test; app-folder alias detection and rename UI; Milestone 1 (Option A): `SMBBackend` protocol, credit-aware pipelined `libsmb2`/`AMSMB2` + batched Apple CommonCrypto AES-CMAC/CCM signing, and selectable `Pipelined (Fast)` / `Legacy (8 MiB)` SMB engine. |
+| 0.17.0 | Consolidated to `main` at `0.17.33` (build 33): live transfer speed and ETA; bidirectional SMB throughput test & read-size comparison; app-folder alias detection and rename UI; Milestone 1 (Option A) credit-aware pipelined `libsmb2`/`AMSMB2` + batched Apple CommonCrypto AES-CMAC/CCM signing and selectable `Pipelined (Fast)` / `Legacy (8 MiB)` SMB engine; Build 32 27-bug codebase audit sweep; Build 33 offline GFM Markdown viewer with horizontally scrollable tables and **Preview \| Raw** toggle. |
 | 0.18.0 (planned) | Milestone 2 (Option B): pure-Rust `vdavid/smb2` engine plugged into `SMBBackend` as a selectable engine option. |
 | 0.19.0 (planned) | Milestone 3 (Option C Hybrid): standard WebDAV client in NewExplorer with optional capability-detected fast extensions for a tiny portable Rust Windows `.exe` companion. |
 
 ## Current work
 
-### Build 33 (0.17.33) · Formatted Markdown preview with GFM tables and Preview | Raw toggle (`dev/build33`)
+### Build 33 (0.17.33) · Consolidated `0.17.x` release merged to `main` & repository cleanup
 
-Stacked on Build 32 (`dev/build32` / Draft PR #30). Amine tested Build 32 on iPhone 17 Pro Max and reported that `.md` files (e.g., `MIGRATION_PLAN_v0...md` containing wide 7-column GFM pipe tables, bold text, inline code paths, and emoji) rendered as unformatted plain text.
+Owner approved merging `0.17.33` (build `33`, encompassing Builds 28–33) into `main` via [PR #31](https://github.com/aminmigo88/Newexplorer/pull/31) and cleaning up all superseded stacked Draft PRs (`#26`–`#30`) and stale/merged/experimental remote branches so `main` is the single clean branch on GitHub.
 
-- **Formatted Markdown viewer (`App/MarkdownView.swift`, `App/Viewer.swift`)**:
+- **Formatted Markdown viewer (`App/MarkdownView.swift`, `App/Viewer.swift`, `App/TextFile.swift`)**:
   - Added offline, XSS-safe pure-Swift GitHub-Flavored Markdown (GFM) → HTML renderer (`MarkdownDocument`) handling `.md`, `.markdown`, `.mdown`, `.mkd`, and `.mkdn` files while keeping `PlainTextFile.canEdit` intact so the top-right **Edit** button and atomic `CodeTextEditor` continue to work and immediately refresh the rendered preview on save.
   - Supports horizontally scrollable rounded GFM pipe tables (`.table-wrap` with column alignments, escaped `\|`, pipes inside inline backticks, `<br>` breaks, and compact wrapped columns so 7+ column tables scroll smoothly inside the viewer without conflicting with file paging), ATX & Setext headings with anchor slugs, fenced/indented code blocks with language labels, nested ordered/unordered lists, GFM task lists (`[x]` / `[ ]`), blockquotes and GitHub callout alerts (`[!NOTE]`..`[!CAUTION]`), YAML frontmatter cards, inline bold/italic/strikethrough with intraword-underscore preservation (`MIGRATION_PLAN_v0`, `Agrikoda-Amine_laptop`), reference & autolinks, and safe local sibling image embedding (blocking parent traversal and symlinks).
   - Hardened `MarkdownPreviewController` (`WKWebView`): JavaScript disabled (`allowsContentJavaScript = false`), strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:`), no remote network requests, external `http`/`https`/`mailto` links opened via `UIApplication.shared.open`, native Light/Dark mode CSS (`prefers-color-scheme`), Find-in-page enabled, and a compact **Preview | Raw** segmented toggle in the status bar alongside the line/encoding/line-ending footer.
 - **Regression coverage (`Tests/MarkdownTests.swift`)**: Added 5 unit tests covering `.md` detection/editability, 7-column GFM tables with inline formatting and code pipes, headings/frontmatter/lists/task lists/callouts/code blocks, intraword underscores/links/XSS/local-image traversal protection, and `MarkdownPreviewController` Preview | Raw toggling.
 - **Simulator results (source `c9a61f4`, zero simulator warnings)**:
   - [Branch run 47709840484](https://github.com/aminmigo88/Newexplorer/actions/runs/47709840484): **PASS** across all **126** unit + UI tests (`122` unit including all `5` new `MarkdownTests` + `4` UI, `0` skipped, `0` unexpected failures, `0` simulator failure warnings, `0` compiler warnings in `MarkdownView.swift` / `MarkdownTests.swift`).
-  - [PR #31 run 47709845516](https://github.com/aminmigo88/Newexplorer/actions/runs/47709845516) ([Draft PR #31](https://github.com/aminmigo88/Newexplorer/pull/31), stacked on `dev/build32` / PR #30): **PASS** across all **126** tests (`0` skipped, `0` simulator failure warnings).
+  - [PR #31 run 47709845516](https://github.com/aminmigo88/Newexplorer/actions/runs/47709845516): **PASS** across all **126** tests (`0` skipped, `0` simulator failure warnings).
 - **Package validation**:
   - Artifact [`Newexplorer-v0.17.33-unsigned`](https://github.com/aminmigo88/Newexplorer/actions/runs/47709840484/artifacts/16013664539): `Newexplorer-v0.17.33-unsigned.ipa`, **`16,128,599` bytes**, SHA-256 `1beea232e28301129c196edf862971837592e6b80f565bcc32c9dc72ca78239b`.
   - Downloaded and independently verified: ZIP integrity OK (`37` entries, no `_CodeSignature`), `SHA256.txt` match OK, `CFBundleShortVersionString = 0.17.33`, `CFBundleVersion = 33`, custom `BUNDLE_ID` secret embedded, `UIFileSharingEnabled = true`, `LSSupportsOpeningDocumentsInPlace = true`, `Assets.car` and `ThirdPartyNotices.txt` present, `AMSMB2.framework/AMSMB2` (`1,088,240` bytes arm64) + pipelined symbols verified, and embedded `MarkdownPreviewController`/`MarkdownDocument`/`table-wrap` symbols confirmed in `Newexplorer`.
-- **Physical device check (next step — pending)**:
-  - Install `Newexplorer-v0.17.33-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
-  - Open `MIGRATION_PLAN_v0...md` (and other `.md` files) in both Light and Dark Mode to verify GFM table layout, horizontal table scrolling vs swipe-between-files paging, **Preview | Raw** toggle, **Edit** round-trip refresh, and external link taps, alongside the pending Build 32 SMB/LAN checks. Keep PR #31 in draft until approved.
+- **Physical device status & next check**:
+  - Owner approved merging `0.17.33` to `main` after testing on iPhone 17 Pro Max (iOS 27.2.1, KravaSigner).
+  - Remaining optional hardware measurements to record before starting Milestone 2 (`0.18.0` Rust `vdavid/smb2`): `MSI/shared → ⋯ → SMB speed test` (32 & 128 MiB) on **Pipelined (Fast)** vs **Legacy (8 MiB)** and **Compare SMB read sizes** alongside **Raw LAN comparison** (`py -3 Scripts/lan_peer.py`).
 
 ### Build 32 (0.17.32) · Full codebase bug-fix sweep across SMB, transfers, files, UI, OpenSCAD, CAD, 3D & DXF (`dev/build32`)
 
