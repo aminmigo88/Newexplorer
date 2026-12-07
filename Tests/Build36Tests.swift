@@ -211,9 +211,11 @@ final class Build36Tests: XCTestCase {
         let switcher = SwitchableSMBBackend(amsmb2: amsmb2, rust: rust) { mode.value }
 
         // listShares routes to the active engine without establishing a share connection.
-        XCTAssertEqual(try await switcher.listShares(), ["amsmb2-Share"])
+        let initialShares = try await switcher.listShares()
+        XCTAssertEqual(initialShares, ["amsmb2-Share"])
         mode.value = .rust
-        XCTAssertEqual(try await switcher.listShares(), ["rust-Share"])
+        let rustShares = try await switcher.listShares()
+        XCTAssertEqual(rustShares, ["rust-Share"])
         mode.value = .pipelined
 
         // Initial connect only connects the active engine (AMSMB2).
@@ -232,7 +234,8 @@ final class Build36Tests: XCTestCase {
         XCTAssertEqual(switcher.activeEngine, .rust)
         try await switcher.createDirectory(atPath: "/RustDocs")
         try await switcher.uploadItem(at: srcFile, toPath: "/RustDocs/b.bin", trace: nil) { _ in true }
-        XCTAssertEqual(try await switcher.fileSize(atPath: "/RustDocs/b.bin"), 9)
+        let rustSize = try await switcher.fileSize(atPath: "/RustDocs/b.bin")
+        XCTAssertEqual(rustSize, 9)
         try await switcher.moveItem(atPath: "/RustDocs/b.bin", toPath: "/RustDocs/c.bin")
         try await switcher.downloadItem(atPath: "/RustDocs/c.bin", to: dstFile, maximumReadSize: 512 * 1024, trace: nil) { _, _ in true }
         XCTAssertEqual(try Data(contentsOf: dstFile), Data("hello-smb".utf8))
@@ -248,7 +251,8 @@ final class Build36Tests: XCTestCase {
         // Switching back to .legacy routes to AMSMB2 without reconnecting it.
         mode.value = .legacy
         XCTAssertEqual(switcher.activeEngine, .legacy)
-        XCTAssertEqual(try await switcher.fileSize(atPath: "/Docs/a.bin"), 9)
+        let legacySize = try await switcher.fileSize(atPath: "/Docs/a.bin")
+        XCTAssertEqual(legacySize, 9)
         XCTAssertEqual(amsmb2.connectedShares, ["shared"])
 
         // Disconnecting closes both backends that were connected during the session.

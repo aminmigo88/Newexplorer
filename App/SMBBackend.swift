@@ -191,17 +191,17 @@ final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
 
     func connect(share: String) async throws {
         try await manager.connectShare(name: share)
-        stateLock.lock()
-        connectedShare = share
-        needsReconnect = false
-        stateLock.unlock()
+        stateLock.withLock {
+            connectedShare = share
+            needsReconnect = false
+        }
     }
 
     func disconnect() async throws {
-        stateLock.lock()
-        connectedShare = nil
-        needsReconnect = false
-        stateLock.unlock()
+        stateLock.withLock {
+            connectedShare = nil
+            needsReconnect = false
+        }
         try await manager.disconnectShare()
     }
 
