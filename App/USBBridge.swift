@@ -1,0 +1,2030 @@
+import Darwin
+import Foundation
+import Photos
+import Security
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - USB Sharing Settings
+
+struct USBSharePolicy: Sendable {
+    var sharePhotos: Bool
+    var shareAppFiles: Bool
+    var shareOnMyIPhone: Bool
+    var shareICloudDrive: Bool
+}
+
+@MainActor
+final class USBSettings: ObservableObject {
+    static let shared = USBSettings()
+    nonisolated static let photosKey = "usbSharePhotos.v1"
+    nonisolated static let appFilesKey = "usbShareAppFiles.v1"
+    nonisolated static let onMyIPhoneKey = "usbShareOnMyIPhone.v1"
+    nonisolated static let iCloudKey = "usbShareICloudDrive.v1"
+
+    private let defaults: UserDefaults
+
+    @Published var sharePhotos: Bool { didSet { defaults.set(sharePhotos, forKey: Self.photosKey) } }
+    @Published var shareAppFiles: Bool { didSet { defaults.set(shareAppFiles, forKey: Self.appFilesKey) } }
+    @Published var shareOnMyIPhone: Bool { didSet { defaults.set(shareOnMyIPhone, forKey: Self.onMyIPhoneKey) } }
+    @Published var shareICloudDrive: Bool { didSet { defaults.set(shareICloudDrive, forKey: Self.iCloudKey) } }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        sharePhotos = defaults.object(forKey: Self.photosKey) as? Bool ?? true
+        shareAppFiles = defaults.object(forKey: Self.appFilesKey) as? Bool ?? true
+        shareOnMyIPhone = defaults.object(forKey: Self.onMyIPhoneKey) as? Bool ?? true
+        shareICloudDrive = defaults.object(forKey: Self.iCloudKey) as? Bool ?? true
+    }
+
+    nonisolated static func currentPolicy(defaults: UserDefaults = .standard) -> USBSharePolicy {
+        USBSharePolicy(
+            sharePhotos: defaults.object(forKey: photosKey) as? Bool ?? true,
+            shareAppFiles: defaults.object(forKey: appFilesKey) as? Bool ?? true,
+            shareOnMyIPhone: defaults.object(forKey: onMyIPhoneKey) as? Bool ?? true,
+            shareICloudDrive: defaults.object(forKey: iCloudKey) as? Bool ?? true
+        )
+    }
+}
+
+// MARK: - POSIX Loopback Socket Primitives (127.0.0.1 only, never exposed to Wi-Fi)
+
+private enum LoopbackSocket {
+    static func bindAndListen(port: UInt16) throws -> (fd: Int32, actualPort: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EADDRINUSE)
+        }
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+
+        var actual = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let got = withUnsafeMutablePointer(to: &actual) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &len)
+            }
+        }
+        guard got == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        return (fd, UInt16(bigEndian: actual.sin_port))
+    }
+
+    static func configureAccepted(_ fd: Int32, timeoutSeconds: Int = 120) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) -> Bool {
+        var sent = 0
+        while sent < count {
+            let n = Darwin.send(fd, bytes.advanced(by: sent), count - sent, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
+
+    static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            return writeAll(fd: fd, bytes: base, count: raw.count)
+        }
+    }
+
+    static func isAlive(_ fd: Int32) -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLERR | POLLHUP), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 0)
+        if rc < 0 { return false }
+        if rc == 0 { return true }
+        if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return false }
+        if (pfd.revents & Int16(POLLIN)) != 0 {
+            var byte: UInt8 = 0
+            let peek = Darwin.recv(fd, &byte, 1, MSG_PEEK)
+            return peek > 0
+        }
+        return true
+    }
+
+    static func spliceBidirectional(_ a: Int32, _ b: Int32) {
+        let group = DispatchGroup()
+        let copyOneWay: @Sendable (Int32, Int32) -> Void = { src, dst in
+            let bufSize = 131_072
+            let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
+            defer { buf.deallocate() }
+            while true {
+                let n = Darwin.recv(src, buf, bufSize, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                if !writeAll(fd: dst, bytes: buf, count: n) { break }
+            }
+            Darwin.shutdown(dst, SHUT_WR)
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            copyOneWay(a, b)
+            group.leave()
+        }
+        copyOneWay(b, a)
+        group.wait()
+        Darwin.close(a)
+        Darwin.close(b)
+    }
+}
+
+// MARK: - Direction 2: Pooled Reverse USB Tunnel (iPhone -> Windows PC over usbmuxd)
+
+struct USBPeerInfo: Sendable, Equatable {
+    let pcName: String
+    let token: String
+}
+
+private final class USBReverseTunnel: @unchecked Sendable {
+    private let lock = NSLock()
+    private let poolAvailable = NSCondition()
+    private var running = false
+    private var reverseListenFD: Int32 = -1
+    private var proxyListenFD: Int32 = -1
+    private var idlePool: [Int32] = []
+    private var peerInfo: USBPeerInfo?
+    private let onPeerChange: @Sendable (USBPeerInfo?, Int) -> Void
+
+    private(set) var reversePort: UInt16 = 0
+    private(set) var localProxyPort: UInt16 = 0
+
+    init(onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
+        self.onPeerChange = onPeerChange
+    }
+
+    func start(reversePort requestedPort: UInt16) throws {
+        let (revFD, revPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
+        do {
+            let (prxFD, prxPort) = try LoopbackSocket.bindAndListen(port: 0)
+            lock.withLock {
+                running = true
+                reverseListenFD = revFD
+                proxyListenFD = prxFD
+                reversePort = revPort
+                localProxyPort = prxPort
+            }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.acceptReverseLoop(listenFD: revFD)
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLocalProxyLoop(listenFD: prxFD)
+            }
+        } catch {
+            Darwin.close(revFD)
+            throw error
+        }
+    }
+
+    func stop() {
+        let (revFD, prxFD, pooled) = lock.withLock { () -> (Int32, Int32, [Int32]) in
+            running = false
+            let r = reverseListenFD
+            let p = proxyListenFD
+            reverseListenFD = -1
+            proxyListenFD = -1
+            let old = idlePool
+            idlePool.removeAll()
+            peerInfo = nil
+            return (r, p, old)
+        }
+        poolAvailable.lock()
+        poolAvailable.broadcast()
+        poolAvailable.unlock()
+        if revFD >= 0 { Darwin.close(revFD) }
+        if prxFD >= 0 { Darwin.close(prxFD) }
+        for fd in pooled { Darwin.close(fd) }
+        onPeerChange(nil, 0)
+    }
+
+    private func isRunning() -> Bool {
+        lock.withLock { running }
+    }
+
+    private func acceptReverseLoop(listenFD: Int32) {
+        while isRunning() {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &len)
+                }
+            }
+            if client < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.handleIncomingReverse(client)
+            }
+        }
+    }
+
+    private func handleIncomingReverse(_ fd: Int32) {
+        LoopbackSocket.configureAccepted(fd, timeoutSeconds: 10)
+        // Read 1-line greeting: "NX-REV 1 <pc_name_b64> <token>\r\n"
+        var line = Data()
+        var byte: UInt8 = 0
+        while line.count < 1024 {
+            let n = Darwin.recv(fd, &byte, 1, 0)
+            if n <= 0 {
+                Darwin.close(fd)
+                return
+            }
+            if byte == 0x0A { break }
+            if byte != 0x0D { line.append(byte) }
+        }
+        guard let text = String(data: line, encoding: .utf8) else {
+            Darwin.close(fd)
+            return
+        }
+        let parts = text.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 4, parts[0] == "NX-REV", parts[1] == "1" else {
+            Darwin.close(fd)
+            return
+        }
+        let pcName: String
+        if let decoded = Data(base64Encoded: String(parts[2])),
+           let nameStr = String(data: decoded, encoding: .utf8),
+           !nameStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pcName = nameStr
+        } else {
+            pcName = "Windows PC"
+        }
+        let token = String(parts[3])
+        // Remove short handshake timeout for pooled standby wait.
+        LoopbackSocket.configureAccepted(fd, timeoutSeconds: 120)
+
+        let info = USBPeerInfo(pcName: pcName, token: token)
+        var dropped: [Int32] = []
+        let count: Int = lock.withLock {
+            guard running else {
+                dropped.append(fd)
+                return 0
+            }
+            // Drop dead sockets before pushing.
+            idlePool.removeAll { existing in
+                if LoopbackSocket.isAlive(existing) { return false }
+                dropped.append(existing)
+                return true
+            }
+            while idlePool.count >= 12 {
+                dropped.append(idlePool.removeFirst())
+            }
+            idlePool.append(fd)
+            peerInfo = info
+            return idlePool.count
+        }
+        for d in dropped { Darwin.close(d) }
+        if count > 0 {
+            poolAvailable.lock()
+            poolAvailable.signal()
+            poolAvailable.unlock()
+            onPeerChange(info, count)
+        }
+    }
+
+    private func popReverseConnection(waitSeconds: TimeInterval = 3.0) -> Int32? {
+        let deadline = Date().addingTimeInterval(waitSeconds)
+        while isRunning() {
+            var candidate: Int32?
+            var remaining = 0
+            var currentPeer: USBPeerInfo?
+            lock.withLock {
+                while !idlePool.isEmpty {
+                    let fd = idlePool.removeFirst()
+                    if LoopbackSocket.isAlive(fd) {
+                        candidate = fd
+                        break
+                    } else {
+                        Darwin.close(fd)
+                    }
+                }
+                remaining = idlePool.count
+                currentPeer = peerInfo
+            }
+            if let fd = candidate {
+                onPeerChange(currentPeer, remaining)
+                var goByte: UInt8 = 0x01
+                if LoopbackSocket.writeAll(fd: fd, bytes: &goByte, count: 1) {
+                    return fd
+                }
+                Darwin.close(fd)
+                continue
+            }
+            if Date() >= deadline { return nil }
+            poolAvailable.lock()
+            poolAvailable.wait(until: min(deadline, Date().addingTimeInterval(0.15)))
+            poolAvailable.unlock()
+        }
+        return nil
+    }
+
+    private func acceptLocalProxyLoop(listenFD: Int32) {
+        while isRunning() {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let localClient = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &len)
+                }
+            }
+            if localClient < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    Darwin.close(localClient)
+                    return
+                }
+                LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 120)
+                guard let usbFD = self.popReverseConnection(waitSeconds: 4.0) else {
+                    Darwin.close(localClient)
+                    return
+                }
+                LoopbackSocket.spliceBidirectional(localClient, usbFD)
+            }
+        }
+    }
+}
+
+// MARK: - Direction 1: Loopback iPhone USB HTTP / Photos / Files / WebDAV Server (127.0.0.1:27889)
+
+struct USBPaneFolderSnapshot: @unchecked Sendable {
+    let id: String
+    let title: String
+    let url: URL
+    let grant: FolderGrant
+}
+
+private struct ParsedHTTPRequest {
+    let method: String
+    let path: String
+    let query: [String: String]
+    let headers: [String: String]
+    let leftoverBody: Data
+
+    func header(_ key: String) -> String? {
+        headers[key.lowercased()]
+    }
+
+    var contentLength: Int64? {
+        header("content-length").flatMap(Int64.init)
+    }
+
+    var isChunked: Bool {
+        header("transfer-encoding")?.lowercased().contains("chunked") == true
+    }
+}
+
+private final class USBHTTPServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var listenFD: Int32 = -1
+    private var pin: String
+    private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
+    private let onActivity: @Sendable () -> Void
+
+    private(set) var port: UInt16 = 0
+
+    init(pin: String,
+         paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
+         onActivity: @escaping @Sendable () -> Void) {
+        self.pin = pin
+        self.paneProvider = paneProvider
+        self.onActivity = onActivity
+    }
+
+    func updatePin(_ newPin: String) {
+        lock.withLock { pin = newPin }
+    }
+
+    func start(port requestedPort: UInt16) throws {
+        let (fd, actualPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
+        lock.withLock {
+            running = true
+            listenFD = fd
+            port = actualPort
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
+    }
+
+    func stop() {
+        let fd = lock.withLock { () -> Int32 in
+            running = false
+            let old = listenFD
+            listenFD = -1
+            return old
+        }
+        if fd >= 0 { Darwin.close(fd) }
+    }
+
+    private func isRunning() -> Bool {
+        lock.withLock { running }
+    }
+
+    private func currentPin() -> String {
+        lock.withLock { pin }
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while isRunning() {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &len)
+                }
+            }
+            if client < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    Darwin.close(client)
+                    return
+                }
+                LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
+                let sem = DispatchSemaphore(value: 0)
+                Task {
+                    await self.handleClient(client)
+                    Darwin.close(client)
+                    sem.signal()
+                }
+                sem.wait()
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) async {
+        guard let req = readRequestHeader(fd: fd) else { return }
+
+        // 1. Unauthenticated minimal health probe (reveals zero user data).
+        if req.method == "GET" && req.path == "/_nx_usb/ping" {
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.38"
+            let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
+            sendJSON(fd: fd, status: 200, object: payload)
+            return
+        }
+
+        // 2. Constant-time PIN authentication required for every other route.
+        let expected = currentPin()
+        let supplied = extractSuppliedPin(from: req)
+        guard let supplied, Self.constantTimeEqual(supplied, expected) else {
+            sendText(fd: fd, status: 401, reason: "Unauthorized", body: "Invalid or missing pairing PIN.")
+            return
+        }
+
+        onActivity()
+
+        // 3. WebDAV over USB (`/dav` or `/dav/...`).
+        if req.path == "/dav" || req.path.hasPrefix("/dav/") {
+            await handleWebDAV(fd: fd, req: req)
+            return
+        }
+
+        // 4. Structured USB REST API (`/_nx_usb/...`).
+        switch (req.method, req.path) {
+        case ("GET", "/_nx_usb/roots"):
+            await handleRoots(fd: fd)
+        case ("GET", "/_nx_usb/photos/albums"):
+            await handlePhotoAlbums(fd: fd)
+        case ("GET", "/_nx_usb/photos/items"):
+            await handlePhotoItems(fd: fd, req: req)
+        case ("GET", "/_nx_usb/photos/thumb"):
+            await handlePhotoThumb(fd: fd, req: req)
+        case ("GET", "/_nx_usb/photos/download"), ("HEAD", "/_nx_usb/photos/download"):
+            await handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+        case ("GET", "/_nx_usb/files/list"):
+            await handleFilesList(fd: fd, req: req)
+        case ("GET", "/_nx_usb/files/search"):
+            await handleFilesSearch(fd: fd, req: req)
+        case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):
+            await handleFilesDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+        case ("PUT", "/_nx_usb/files/upload"):
+            await handleFilesUpload(fd: fd, req: req)
+        case ("POST", "/_nx_usb/files/mkdir"):
+            await handleFilesMkdir(fd: fd, req: req)
+        case ("POST", "/_nx_usb/files/rename"):
+            await handleFilesRename(fd: fd, req: req)
+        case ("DELETE", "/_nx_usb/files/item"):
+            await handleFilesDelete(fd: fd, req: req)
+        default:
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+        }
+    }
+
+    // MARK: Roots & Path Resolution
+
+    private enum ResolvedRoot {
+        case folder(url: URL, grant: FolderGrant?, title: String)
+        case place(Place, title: String)
+    }
+
+    private func availableRoots() async -> [(id: String, title: String, isPhotos: Bool)] {
+        let policy = USBSettings.currentPolicy()
+        var out: [(String, String, Bool)] = []
+        if policy.sharePhotos {
+            let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if auth == .authorized || auth == .limited {
+                out.append(("photos", "Photos", true))
+            }
+        }
+        if policy.shareAppFiles {
+            out.append(("app_files", "App files", false))
+        }
+        if policy.shareOnMyIPhone {
+            out.append(("on_my_iphone", "On My iPhone", false))
+        }
+        if policy.shareICloudDrive {
+            out.append(("icloud_drive", "iCloud Drive", false))
+        }
+        let panes = await MainActor.run { paneProvider() }
+        for pane in panes {
+            out.append((pane.id, pane.title, false))
+        }
+        return out
+    }
+
+    private func resolveRoot(_ rootID: String) async -> ResolvedRoot? {
+        let policy = USBSettings.currentPolicy()
+        switch rootID {
+        case "app_files":
+            guard policy.shareAppFiles else { return nil }
+            let docs = Location.documents
+            try? Files.fm.createDirectory(at: docs, withIntermediateDirectories: true)
+            return .folder(url: docs, grant: nil, title: "App files")
+        case "on_my_iphone":
+            guard policy.shareOnMyIPhone else { return nil }
+            return .place(.onMyIPhone, title: "On My iPhone")
+        case "icloud_drive":
+            guard policy.shareICloudDrive else { return nil }
+            return .place(.iCloudDrive, title: "iCloud Drive")
+        default:
+            let panes = await MainActor.run { paneProvider() }
+            if let matched = panes.first(where: { $0.id == rootID }) {
+                return .folder(url: matched.url, grant: matched.grant, title: matched.title)
+            }
+            return nil
+        }
+    }
+
+    /// Resolves a jailed path inside a physical folder root (blocking traversal & escaping symlinks).
+    private func resolveJailedLocal(rootURL: URL, logicalPath: String) throws -> (norm: String, url: URL) {
+        let norm = try Self.normalizeLogicalPath(logicalPath)
+        let canonRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        if norm == "/" { return ("/", canonRoot) }
+        let parts = norm.split(separator: "/").map(String.init)
+        var current = canonRoot
+        for (idx, seg) in parts.enumerated() {
+            let safe = try safeName(seg)
+            let candidate = current.appendingPathComponent(safe)
+            var isDir: ObjCBool = false
+            if Files.fm.fileExists(atPath: candidate.path, isDirectory: &isDir) {
+                if let vals = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
+                    throw ExplorerError("Symbolic links cannot be accessed over USB.")
+                }
+                let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
+                let rootPrefix = canonRoot.path.hasSuffix("/") ? canonRoot.path : canonRoot.path + "/"
+                guard resolved.path == canonRoot.path || resolved.path.hasPrefix(rootPrefix) else {
+                    throw ExplorerError("Path escapes shared folder.")
+                }
+                current = resolved
+            } else {
+                for rest in parts[idx...] {
+                    let s = try safeName(rest)
+                    current = current.appendingPathComponent(s)
+                }
+                break
+            }
+        }
+        return (norm, current)
+    }
+
+    /// Resolves a root + logical path into a physical URL + lifetime-holding FolderGrant (or Place root).
+    private enum ResolvedTarget {
+        case placeVirtualRoot(Place)
+        case local(url: URL, keep: FolderGrant?, norm: String)
+    }
+
+    private func resolveTarget(rootID: String, logicalPath: String) async throws -> ResolvedTarget {
+        guard let root = await resolveRoot(rootID) else {
+            throw ExplorerError("Requested iPhone location is unavailable or disabled.")
+        }
+        let norm = try Self.normalizeLogicalPath(logicalPath)
+        switch root {
+        case let .folder(url, grant, _):
+            let resolved = try resolveJailedLocal(rootURL: url, logicalPath: norm)
+            return .local(url: resolved.url, keep: grant, norm: resolved.norm)
+        case let .place(place, _):
+            if norm == "/" {
+                return .placeVirtualRoot(place)
+            }
+            let parts = norm.split(separator: "/").map(String.init)
+            let topName = parts[0]
+            let subRel = parts.count > 1 ? "/" + parts.dropFirst().joined(separator: "/") : "/"
+            let entries = try await Places.shared.entries(for: place)
+            if let matched = entries.first(where: { $0.name == topName }) {
+                if let loc = await MainActor.run(body: { Places.shared.location(for: matched, in: place) }),
+                   case let .folder(grant, folderURL) = loc {
+                    let resolved = try resolveJailedLocal(rootURL: folderURL, logicalPath: subRel)
+                    return .local(url: resolved.url, keep: grant, norm: norm)
+                }
+            }
+            // Fallback to top-level place root (e.g. creating a new file or folder at top of On My iPhone).
+            if let topGrant = await MainActor.run(body: { Places.shared.root(place) }) {
+                let resolved = try resolveJailedLocal(rootURL: topGrant.url, logicalPath: norm)
+                return .local(url: resolved.url, keep: topGrant, norm: resolved.norm)
+            }
+            throw ExplorerError("Top-level folder of \(place.title) has not been granted in NewExplorer.")
+        }
+    }
+
+    // MARK: REST API Handlers
+
+    private func handleRoots(fd: Int32) async {
+        let list = await availableRoots()
+        let jsonList: [[String: Any]] = list.map { ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos] }
+        sendJSON(fd: fd, status: 200, object: ["roots": jsonList])
+    }
+
+    private func handlePhotoAlbums(fd: Int32) async {
+        let policy = USBSettings.currentPolicy()
+        guard policy.sharePhotos else {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is turned off in NewExplorer.")
+            return
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Allow Photos access in NewExplorer first.")
+            return
+        }
+        do {
+            let entries = try await PhotosAccess.folders()
+            let albums: [[String: Any]] = entries.map { e in
+                let shortID: String
+                let builtin: Bool
+                if e.id.hasPrefix("photos:album:") {
+                    shortID = "album:" + String(e.id.dropFirst("photos:album:".count))
+                    builtin = false
+                } else {
+                    shortID = String(e.id.dropFirst("photos:".count))
+                    builtin = true
+                }
+                var dict: [String: Any] = ["id": shortID, "title": e.name, "builtin": builtin]
+                if let note = e.note, let firstWord = note.split(separator: " ").first, let n = Int(firstWord) {
+                    dict["count"] = n
+                }
+                return dict
+            }
+            sendJSON(fd: fd, status: 200, object: ["albums": albums])
+        } catch {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+        }
+    }
+
+    private func handlePhotoItems(fd: Int32, req: ParsedHTTPRequest) async {
+        let policy = USBSettings.currentPolicy()
+        guard policy.sharePhotos else {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is disabled.")
+            return
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos access not authorized.")
+            return
+        }
+        let albumParam = req.query["album"] ?? "all"
+        let folder: PhotoFolder
+        switch albumParam {
+        case "all": folder = .all
+        case "pictures": folder = .pictures
+        case "videos": folder = .videos
+        case "screenshots": folder = .screenshots
+        case "others": folder = .others
+        default:
+            if albumParam.hasPrefix("album:") {
+                folder = .album(id: String(albumParam.dropFirst("album:".count)), name: "Album")
+            } else {
+                folder = .all
+            }
+        }
+        let offset = max(0, Int(req.query["offset"] ?? "0") ?? 0)
+        let limit = max(1, min(Int(req.query["limit"] ?? "120") ?? 120, 400))
+        let search = (req.query["q"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = (req.query["kind"] ?? "all").lowercased()
+
+        do {
+            let allEntries = try await PhotosAccess.list(folder, limit: nil, oldestFirst: false)
+            let filtered = allEntries.filter { e in
+                if kind == "photo" && e.isVideo { return false }
+                if kind == "video" && !e.isVideo { return false }
+                if !search.isEmpty && !e.name.localizedCaseInsensitiveContains(search) { return false }
+                return true
+            }
+            let total = filtered.count
+            let start = min(offset, total)
+            let end = min(start + limit, total)
+            let slice = Array(filtered[start..<end])
+
+            // Fetch metadata (dimensions & video duration) for just this page in one batch.
+            let ids = slice.map(\.id)
+            var assetMap: [String: PHAsset] = [:]
+            PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
+                assetMap[asset.localIdentifier] = asset
+            }
+
+            let items: [[String: Any]] = slice.map { e in
+                var dict: [String: Any] = [
+                    "id": e.id,
+                    "name": e.name,
+                    "is_video": e.isVideo,
+                ]
+                if let d = e.date { dict["date"] = d.timeIntervalSince1970 }
+                if let asset = assetMap[e.id] {
+                    dict["width"] = asset.pixelWidth
+                    dict["height"] = asset.pixelHeight
+                    if asset.mediaType == .video {
+                        dict["duration"] = asset.duration
+                    }
+                }
+                return dict
+            }
+            sendJSON(fd: fd, status: 200, object: [
+                "total": total,
+                "has_more": end < total,
+                "items": items,
+            ])
+        } catch {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+        }
+    }
+
+    private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) async {
+        guard let assetID = req.query["id"], !assetID.isEmpty else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
+            return
+        }
+        let size = max(64, min(Int(req.query["size"] ?? "320") ?? 320, 800))
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+        guard let asset = result.firstObject else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Photo not found.")
+            return
+        }
+
+        let jpegData: Data? = await withCheckedContinuation { continuation in
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .highQualityFormat
+            opts.resizeMode = .fast
+            opts.isNetworkAccessAllowed = true
+            opts.isSynchronous = false
+            let resumed = USBOnceFlag()
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: size, height: size),
+                contentMode: .aspectFill,
+                options: opts
+            ) { image, info in
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+                if degraded { return }
+                guard resumed.claim() else { return }
+                let data = image?.jpegData(compressionQuality: 0.78)
+                continuation.resume(returning: data)
+            }
+        }
+        guard let jpegData else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Thumbnail unavailable.")
+            return
+        }
+        sendBytes(fd: fd, status: 200, reason: "OK", contentType: "image/jpeg", data: jpegData, extraHeaders: [
+            "Cache-Control": "private, max-age=300",
+        ])
+    }
+
+    private func handlePhotoDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) async {
+        guard let assetID = req.query["id"], !assetID.isEmpty else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
+            return
+        }
+        let format = (req.query["format"] ?? "original").lowercased()
+        let asAttachment = req.query["download"] == "1"
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+        guard let asset = fetched.firstObject else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Photo not found.")
+            return
+        }
+
+        do {
+            let ws = try Files.workspace()
+            Files.protectWorkspace(ws)
+            defer {
+                Files.releaseWorkspace(ws)
+                try? Files.fm.removeItem(at: ws)
+            }
+            let entry = Entry(
+                id: asset.localIdentifier,
+                name: asset.localIdentifier,
+                isFolder: false,
+                bytes: nil,
+                date: asset.creationDate,
+                isPhoto: true,
+                isVideo: asset.mediaType == .video
+            )
+            var fileURL = try await PhotosAccess.export(entry, into: ws)
+            if format == "jpeg",
+               asset.mediaType == .image,
+               let jpgName = PhotosAccess.jpegConvertedName(fileURL.lastPathComponent) {
+                let jpgURL = ws.appendingPathComponent(jpgName)
+                if (try? PhotosAccess.convertHEICToJPEG(fileURL, to: jpgURL)) != nil {
+                    fileURL = jpgURL
+                }
+            }
+            streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment)
+        } catch {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? "/"
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            let rows: [[String: Any]]
+            switch target {
+            case let .placeVirtualRoot(place):
+                let entries = try await Places.shared.entries(for: place)
+                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.map { e in
+                    var d: [String: Any] = [
+                        "name": e.name,
+                        "path": "/" + e.name,
+                        "is_dir": e.isFolder,
+                        "size": e.bytes ?? 0,
+                        "in_cloud": e.inCloud,
+                    ]
+                    if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
+                    if let note = e.note { d["note"] = note }
+                    return d
+                }
+            case let .local(url, keep, norm):
+                _ = keep
+                let items = try Files.read(url) { try Directory.localEntries($0) }
+                rows = items.filter { !$0.name.hasPrefix(".NX-") }.map { e in
+                    let itemPath = norm == "/" ? "/" + e.name : norm + "/" + e.name
+                    var d: [String: Any] = [
+                        "name": e.name,
+                        "path": itemPath,
+                        "is_dir": e.isFolder,
+                        "size": e.bytes ?? 0,
+                        "in_cloud": e.inCloud,
+                    ]
+                    if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
+                    return d
+                }
+            }
+            sendJSON(fd: fd, status: 200, object: ["entries": rows])
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesSearch(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? "/"
+        let query = (req.query["q"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            sendJSON(fd: fd, status: 200, object: ["results": []])
+            return
+        }
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            var results: [[String: Any]] = []
+            var queue: [(url: URL, rel: String, keep: FolderGrant?)] = []
+            switch target {
+            case let .placeVirtualRoot(place):
+                let entries = try await Places.shared.entries(for: place)
+                for e in entries where !e.name.hasPrefix(".NX-") {
+                    if e.name.localizedCaseInsensitiveContains(query) {
+                        var d: [String: Any] = [
+                            "name": e.name,
+                            "path": "/" + e.name,
+                            "is_dir": e.isFolder,
+                            "size": e.bytes ?? 0,
+                            "note": place.title,
+                        ]
+                        if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
+                        results.append(d)
+                    }
+                    if e.isFolder, let loc = await MainActor.run(body: { Places.shared.location(for: e, in: place) }),
+                       case let .folder(grant, url) = loc {
+                        queue.append((url, "/" + e.name, grant))
+                    }
+                }
+            case let .local(url, keep, norm):
+                queue.append((url, norm, keep))
+            }
+
+            var visited = 0
+            while !queue.isEmpty && visited < 1500 && results.count < 500 {
+                let current = queue.removeFirst()
+                visited += 1
+                guard let items = try? Files.read(current.url, { try Directory.localEntries($0) }) else { continue }
+                for item in items where !item.name.hasPrefix(".NX-") {
+                    let childPath = current.rel == "/" ? "/" + item.name : current.rel + "/" + item.name
+                    if item.name.localizedCaseInsensitiveContains(query) {
+                        var d: [String: Any] = [
+                            "name": item.name,
+                            "path": childPath,
+                            "is_dir": item.isFolder,
+                            "size": item.bytes ?? 0,
+                            "note": current.rel,
+                        ]
+                        if let dt = item.date { d["mtime"] = dt.timeIntervalSince1970 }
+                        results.append(d)
+                        if results.count >= 500 { break }
+                    }
+                    if item.isFolder {
+                        let childURL = current.url.appendingPathComponent(item.name)
+                        if (try? childURL.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true {
+                            queue.append((childURL, childPath, current.keep))
+                        }
+                    }
+                }
+            }
+            sendJSON(fd: fd, status: 200, object: ["results": results])
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesDownload(fd: Int32, req: ParsedHTTPRequest, headOnly: Bool) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? "/"
+        let asAttachment = req.query["download"] == "1"
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            guard case let .local(url, keep, _) = target else {
+                sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
+                return
+            }
+            withExtendedLifetime(keep) {
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment)
+            }
+        } catch {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesUpload(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? "/"
+        let overwrite: Bool
+        if let q = req.query["overwrite"] {
+            overwrite = q == "1" || q.lowercased() == "true"
+        } else {
+            overwrite = req.header("overwrite")?.uppercased() != "F"
+        }
+        await performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: path, overwrite: overwrite)
+    }
+
+    private func performStagedUpload(fd: Int32, req: ParsedHTTPRequest, rootID: String, logicalPath: String, overwrite: Bool) async {
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: logicalPath)
+            guard case let .local(destURL, keep, norm) = target, norm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
+                return
+            }
+            _ = keep
+            let parentDir = destURL.deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            guard Files.fm.fileExists(atPath: parentDir.path, isDirectory: &isDir), isDir.boolValue else {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "Parent folder does not exist.")
+                return
+            }
+            let existed = Files.fm.fileExists(atPath: destURL.path)
+            if existed && !overwrite {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                return
+            }
+
+            let stageURL = parentDir.appendingPathComponent(".NX-usb-\(UUID().uuidString)")
+            let outFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            guard outFD >= 0 else {
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
+                return
+            }
+            let writeOk = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD)
+            Darwin.fsync(outFD)
+            Darwin.close(outFD)
+            guard writeOk else {
+                try? Files.fm.removeItem(at: stageURL)
+                sendText(fd: fd, status: 400, reason: "Bad Request", body: "Incomplete upload stream.")
+                return
+            }
+
+            // Atomic replace with backup & rollback so existing files are preserved on failure.
+            if Files.fm.fileExists(atPath: destURL.path) {
+                if !overwrite {
+                    try? Files.fm.removeItem(at: stageURL)
+                    sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                    return
+                }
+                let backupURL = parentDir.appendingPathComponent(".NX-bak-\(UUID().uuidString)")
+                do {
+                    try Files.fm.moveItem(at: destURL, to: backupURL)
+                    do {
+                        try Files.fm.moveItem(at: stageURL, to: destURL)
+                        try? Files.fm.removeItem(at: backupURL)
+                    } catch {
+                        try? Files.fm.moveItem(at: backupURL, to: destURL)
+                        try? Files.fm.removeItem(at: stageURL)
+                        throw error
+                    }
+                } catch {
+                    try? Files.fm.removeItem(at: stageURL)
+                    throw error
+                }
+            } else {
+                try Files.fm.moveItem(at: stageURL, to: destURL)
+            }
+
+            sendJSON(fd: fd, status: existed ? 200 : 201, object: ["ok": true, "path": norm])
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesMkdir(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? "/"
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            guard case let .local(url, keep, norm) = target, norm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Invalid folder path.")
+                return
+            }
+            _ = keep
+            if Files.fm.fileExists(atPath: url.path) {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "Folder already exists.")
+                return
+            }
+            try Files.fm.createDirectory(at: url, withIntermediateDirectories: false)
+            sendJSON(fd: fd, status: 201, object: ["ok": true])
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesRename(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let fromPath = req.query["from"] ?? ""
+        let toPath = req.query["to"] ?? ""
+        await performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false)
+    }
+
+    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool) async {
+        do {
+            let srcTarget = try await resolveTarget(rootID: rootID, logicalPath: fromPath)
+            let dstTarget = try await resolveTarget(rootID: rootID, logicalPath: toPath)
+            guard case let .local(srcURL, keep1, srcNorm) = srcTarget,
+                  case let .local(dstURL, keep2, dstNorm) = dstTarget,
+                  srcNorm != "/", dstNorm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot rename root location.")
+                return
+            }
+            _ = (keep1, keep2)
+            guard Files.fm.fileExists(atPath: srcURL.path) else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "Source item not found.")
+                return
+            }
+            if srcNorm == dstNorm {
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+                return
+            }
+            // Case-only rename on APFS: two-phase rename via temp name preserving requested leaf casing.
+            if srcNorm.caseInsensitiveCompare(dstNorm) == .orderedSame {
+                let desiredLeaf = (dstNorm as NSString).lastPathComponent
+                let exactDst = dstURL.deletingLastPathComponent().appendingPathComponent(desiredLeaf)
+                let tmpURL = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-case-\(UUID().uuidString)")
+                try Files.fm.moveItem(at: srcURL, to: tmpURL)
+                do {
+                    try Files.fm.moveItem(at: tmpURL, to: exactDst)
+                } catch {
+                    try? Files.fm.moveItem(at: tmpURL, to: srcURL)
+                    throw error
+                }
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+                return
+            }
+            let existed = Files.fm.fileExists(atPath: dstURL.path)
+            if existed && !overwrite {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "Destination already exists.")
+                return
+            }
+            if existed {
+                let backup = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-bak-\(UUID().uuidString)")
+                try Files.fm.moveItem(at: dstURL, to: backup)
+                do {
+                    try Files.fm.moveItem(at: srcURL, to: dstURL)
+                    try? Files.fm.removeItem(at: backup)
+                } catch {
+                    try? Files.fm.moveItem(at: backup, to: dstURL)
+                    throw error
+                }
+            } else {
+                try Files.fm.moveItem(at: srcURL, to: dstURL)
+            }
+            sendJSON(fd: fd, status: existed ? 204 : 201, object: ["ok": true])
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    private func handleFilesDelete(fd: Int32, req: ParsedHTTPRequest) async {
+        let rootID = req.query["root"] ?? "app_files"
+        let path = req.query["path"] ?? ""
+        do {
+            let target = try await resolveTarget(rootID: rootID, logicalPath: path)
+            guard case let .local(url, keep, norm) = target, norm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot delete root location.")
+                return
+            }
+            _ = keep
+            guard Files.fm.fileExists(atPath: url.path) else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "Item not found.")
+                return
+            }
+            try Files.fm.removeItem(at: url)
+            sendText(fd: fd, status: 204, reason: "No Content", body: "")
+        } catch {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    // MARK: RFC 4918 WebDAV Endpoint over USB (`/dav/<root>/<path>`)
+
+    private func handleWebDAV(fd: Int32, req: ParsedHTTPRequest) async {
+        if req.method == "OPTIONS" {
+            let hdr = """
+            HTTP/1.1 200 OK\r
+            DAV: 1, 2\r
+            Allow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE\r
+            Content-Length: 0\r
+            Connection: close\r
+            \r\n
+            """
+            _ = LoopbackSocket.writeAll(fd: fd, data: Data(hdr.utf8))
+            return
+        }
+
+        let trimmed = req.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let parts = trimmed.split(separator: "/").map(String.init)
+        // parts[0] == "dav"
+        if parts.count <= 1 {
+            guard req.method == "PROPFIND" else {
+                sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Read-only DAV root.")
+                return
+            }
+            let roots = await availableRoots().filter { !$0.isPhotos }
+            var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
+            xml += Self.davResponseXML(href: "/dav/", displayName: "iPhone", isDir: true, size: 0, date: Date())
+            if (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces) != "0" {
+                for r in roots {
+                    xml += Self.davResponseXML(href: "/dav/\(r.id)/", displayName: r.title, isDir: true, size: 0, date: Date())
+                }
+            }
+            xml += "</D:multistatus>\n"
+            sendBytes(fd: fd, status: 207, reason: "Multi-Status", contentType: "application/xml; charset=utf-8", data: Data(xml.utf8))
+            return
+        }
+
+        let rootID = parts[1]
+        let innerPath = parts.count > 2 ? "/" + parts.dropFirst(2).joined(separator: "/") : "/"
+
+        switch req.method {
+        case "PROPFIND":
+            do {
+                let target = try await resolveTarget(rootID: rootID, logicalPath: innerPath)
+                let depth = (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces)
+                var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
+                let baseHref = "/dav/" + rootID + (innerPath == "/" ? "/" : Self.percentEncodePath(innerPath))
+                switch target {
+                case let .placeVirtualRoot(place):
+                    xml += Self.davResponseXML(href: "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
+                    if depth != "0" {
+                        let entries = try await Places.shared.entries(for: place)
+                        for e in entries where !e.name.hasPrefix(".NX-") {
+                            let h = "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
+                            xml += Self.davResponseXML(href: h, displayName: e.name, isDir: e.isFolder, size: e.bytes ?? 0, date: e.date ?? Date())
+                        }
+                    }
+                case let .local(url, keep, norm):
+                    _ = keep
+                    var isDir: ObjCBool = false
+                    guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                        sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+                        return
+                    }
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    let selfHref = isDir.boolValue && !baseHref.hasSuffix("/") ? baseHref + "/" : baseHref
+                    xml += Self.davResponseXML(
+                        href: selfHref,
+                        displayName: norm == "/" ? rootID : url.lastPathComponent,
+                        isDir: isDir.boolValue,
+                        size: Int64(vals?.fileSize ?? 0),
+                        date: vals?.contentModificationDate ?? Date()
+                    )
+                    if depth != "0" && isDir.boolValue {
+                        let children = try Files.read(url) { try Directory.localEntries($0) }
+                        for c in children where !c.name.hasPrefix(".NX-") {
+                            let childLogical = norm == "/" ? "/" + c.name : norm + "/" + c.name
+                            let h = "/dav/\(rootID)" + Self.percentEncodePath(childLogical) + (c.isFolder ? "/" : "")
+                            xml += Self.davResponseXML(href: h, displayName: c.name, isDir: c.isFolder, size: c.bytes ?? 0, date: c.date ?? Date())
+                        }
+                    }
+                }
+                xml += "</D:multistatus>\n"
+                sendBytes(fd: fd, status: 207, reason: "Multi-Status", contentType: "application/xml; charset=utf-8", data: Data(xml.utf8))
+            } catch {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+            }
+        case "GET", "HEAD":
+            do {
+                let target = try await resolveTarget(rootID: rootID, logicalPath: innerPath)
+                guard case let .local(url, keep, _) = target else {
+                    sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Directory cannot be downloaded.")
+                    return
+                }
+                _ = keep
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false)
+            } catch {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+            }
+        case "PUT":
+            let overwrite = req.header("overwrite")?.uppercased() != "F"
+            await performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: innerPath, overwrite: overwrite)
+        case "MKCOL":
+            let syntheticReq = ParsedHTTPRequest(
+                method: "POST",
+                path: "/_nx_usb/files/mkdir",
+                query: ["root": rootID, "path": innerPath],
+                headers: req.headers,
+                leftoverBody: Data()
+            )
+            await handleFilesMkdir(fd: fd, req: syntheticReq)
+        case "DELETE":
+            let syntheticReq = ParsedHTTPRequest(
+                method: "DELETE",
+                path: "/_nx_usb/files/item",
+                query: ["root": rootID, "path": innerPath],
+                headers: req.headers,
+                leftoverBody: Data()
+            )
+            await handleFilesDelete(fd: fd, req: syntheticReq)
+        case "MOVE":
+            guard let destHeader = req.header("destination"),
+                  let destPath = Self.extractDAVDestinationPath(destHeader, rootID: rootID) else {
+                sendText(fd: fd, status: 400, reason: "Bad Request", body: "Invalid Destination header.")
+                return
+            }
+            let overwrite = req.header("overwrite")?.uppercased() != "F"
+            await performMove(fd: fd, rootID: rootID, fromPath: innerPath, toPath: destPath, overwrite: overwrite)
+        default:
+            sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Unsupported method.")
+        }
+    }
+
+    // MARK: HTTP Parsing & Streaming I/O Helpers
+
+    private func readRequestHeader(fd: Int32) -> ParsedHTTPRequest? {
+        var buffer = Data()
+        let chunk = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        defer { chunk.deallocate() }
+        let marker = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var sepRange: Range<Data.Index>?
+        while buffer.count < 65_536 {
+            if let r = buffer.range(of: marker) {
+                sepRange = r
+                break
+            }
+            let n = Darwin.recv(fd, chunk, 8192, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { return nil }
+            buffer.append(chunk, count: n)
+        }
+        guard let sep = sepRange,
+              let headStr = String(data: buffer[..<sep.lowerBound], encoding: .utf8) else {
+            return nil
+        }
+        let leftover = Data(buffer[sep.upperBound...])
+        let lines = headStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+
+        let (rawPath, rawQuery): (String, String) = {
+            if let qIdx = rawTarget.firstIndex(of: "?") {
+                return (String(rawTarget[..<qIdx]), String(rawTarget[rawTarget.index(after: qIdx)...]))
+            }
+            return (rawTarget, "")
+        }()
+        let decodedPath = rawPath.removingPercentEncoding ?? rawPath
+        var query: [String: String] = [:]
+        if !rawQuery.isEmpty {
+            for pair in rawQuery.split(separator: "&") {
+                if let eq = pair.firstIndex(of: "=") {
+                    let k = String(pair[..<eq]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(pair[..<eq])
+                    let v = String(pair[pair.index(after: eq)...]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? ""
+                    query[k] = v
+                } else {
+                    let k = String(pair).removingPercentEncoding ?? String(pair)
+                    query[k] = ""
+                }
+            }
+        }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+        return ParsedHTTPRequest(method: method, path: decodedPath, query: query, headers: headers, leftoverBody: leftover)
+    }
+
+    private func streamRequestBodyToFD(clientFD: Int32, req: ParsedHTTPRequest, outFD: Int32) -> Bool {
+        func writeAllDisk(_ bytes: UnsafeRawPointer, _ count: Int) -> Bool {
+            var written = 0
+            while written < count {
+                let n = Darwin.write(outFD, bytes.advanced(by: written), count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                written += n
+            }
+            return true
+        }
+
+        if req.isChunked {
+            var pending = req.leftoverBody
+            let tmp = UnsafeMutablePointer<UInt8>.allocate(capacity: 65_536)
+            defer { tmp.deallocate() }
+            let crlf = Data([0x0D, 0x0A])
+
+            func ensureBytes(_ minCount: Int) -> Bool {
+                while pending.count < minCount {
+                    let n = Darwin.recv(clientFD, tmp, 65_536, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    pending.append(tmp, count: n)
+                }
+                return true
+            }
+
+            while true {
+                while pending.range(of: crlf) == nil {
+                    let n = Darwin.recv(clientFD, tmp, 65_536, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    pending.append(tmp, count: n)
+                }
+                guard let lineEnd = pending.range(of: crlf),
+                      let sizeStr = String(data: pending[..<lineEnd.lowerBound], encoding: .ascii)?
+                        .split(separator: ";").first?.trimmingCharacters(in: .whitespaces),
+                      let chunkSize = Int(sizeStr, radix: 16) else {
+                    return false
+                }
+                pending.removeSubrange(..<lineEnd.upperBound)
+                if chunkSize == 0 { return true }
+                guard ensureBytes(chunkSize + 2) else { return false }
+                let ok = pending.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return false }
+                    return writeAllDisk(base, chunkSize)
+                }
+                guard ok else { return false }
+                pending.removeSubrange(..<(chunkSize + 2))
+            }
+        }
+
+        let expected = req.contentLength ?? 0
+        if expected <= 0 { return true }
+        var remaining = expected
+        if !req.leftoverBody.isEmpty {
+            let take = Int(min(Int64(req.leftoverBody.count), remaining))
+            let ok = req.leftoverBody.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                return writeAllDisk(base, take)
+            }
+            guard ok else { return false }
+            remaining -= Int64(take)
+        }
+        let bufSize = 131_072
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
+        defer { buf.deallocate() }
+        while remaining > 0 {
+            let toRead = Int(min(Int64(bufSize), remaining))
+            let n = Darwin.recv(clientFD, buf, toRead, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            guard writeAllDisk(buf, n) else { return false }
+            remaining -= Int64(n)
+        }
+        return true
+    }
+
+    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool) {
+        var isDir: ObjCBool = false
+        guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "File not found.")
+            return
+        }
+        let fileFD = Darwin.open(url.path, O_RDONLY)
+        guard fileFD >= 0 else {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Could not open file.")
+            return
+        }
+        defer { Darwin.close(fileFD) }
+        var st = stat()
+        guard fstat(fileFD, &st) == 0 else {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not stat file.")
+            return
+        }
+        let totalSize = Int64(st.st_size)
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+
+        var start: Int64 = 0
+        var end: Int64 = max(totalSize - 1, 0)
+        var status = 200
+        var reason = "OK"
+        var extra: [String: String] = ["Accept-Ranges": "bytes"]
+
+        if asAttachment {
+            let safeDisp = url.lastPathComponent.replacingOccurrences(of: "\"", with: "_")
+            extra["Content-Disposition"] = "attachment; filename=\"\(safeDisp)\""
+        }
+
+        if let rangeHdr = req.header("range"), totalSize > 0 {
+            if let (rStart, rEnd) = Self.parseRangeHeader(rangeHdr, total: totalSize) {
+                start = rStart
+                end = rEnd
+                status = 206
+                reason = "Partial Content"
+                extra["Content-Range"] = "bytes \(start)-\(end)/\(totalSize)"
+            } else {
+                var hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                _ = LoopbackSocket.writeAll(fd: fd, data: Data(hdr.utf8))
+                hdr.removeAll()
+                return
+            }
+        }
+
+        let sendLen = totalSize == 0 ? 0 : (end - start + 1)
+        var hdr = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(mime)\r\nContent-Length: \(sendLen)\r\nConnection: close\r\n"
+        for (k, v) in extra {
+            hdr += "\(k): \(v)\r\n"
+        }
+        hdr += "\r\n"
+        guard LoopbackSocket.writeAll(fd: fd, data: Data(hdr.utf8)) else { return }
+        if headOnly || sendLen == 0 { return }
+
+        if start > 0 {
+            _ = Darwin.lseek(fileFD, off_t(start), SEEK_SET)
+        }
+        let bufSize = 131_072
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
+        defer { buf.deallocate() }
+        var remaining = sendLen
+        while remaining > 0 {
+            let toRead = Int(min(Int64(bufSize), remaining))
+            let n = Darwin.read(fileFD, buf, toRead)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            if !LoopbackSocket.writeAll(fd: fd, bytes: buf, count: n) { break }
+            remaining -= Int64(n)
+        }
+    }
+
+    private func sendJSON(fd: Int32, status: Int, object: Any) {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
+        let reason = status == 201 ? "Created" : (status == 204 ? "No Content" : "OK")
+        sendBytes(fd: fd, status: status, reason: reason, contentType: "application/json; charset=utf-8", data: data)
+    }
+
+    private func sendText(fd: Int32, status: Int, reason: String, body: String) {
+        sendBytes(fd: fd, status: status, reason: reason, contentType: "text/plain; charset=utf-8", data: Data(body.utf8))
+    }
+
+    private func sendBytes(fd: Int32, status: Int, reason: String, contentType: String, data: Data, extraHeaders: [String: String] = [:]) {
+        var hdr = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n"
+        for (k, v) in extraHeaders {
+            hdr += "\(k): \(v)\r\n"
+        }
+        hdr += "\r\n"
+        guard LoopbackSocket.writeAll(fd: fd, data: Data(hdr.utf8)) else { return }
+        if !data.isEmpty {
+            _ = LoopbackSocket.writeAll(fd: fd, data: data)
+        }
+    }
+
+    private func extractSuppliedPin(from req: ParsedHTTPRequest) -> String? {
+        if let p = req.header("x-nx-pin"), !p.isEmpty { return p.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let auth = req.header("authorization"), auth.lowercased().hasPrefix("bearer ") {
+            return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let q = req.query["pin"], !q.isEmpty { return q.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return nil
+    }
+
+    static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ba = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ba.count == bb.count, !ba.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ba.count { diff |= ba[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    static func normalizeLogicalPath(_ raw: String) throws -> String {
+        if raw.contains("\0") || raw.contains("\\") {
+            throw ExplorerError("Invalid path characters.")
+        }
+        var segs: [String] = []
+        for s in raw.split(separator: "/") {
+            let str = String(s)
+            if str.isEmpty || str == "." { continue }
+            if str == ".." { throw ExplorerError("Path traversal is not allowed.") }
+            segs.append(str)
+        }
+        return "/" + segs.joined(separator: "/")
+    }
+
+    static func parseRangeHeader(_ raw: String, total: Int64) -> (Int64, Int64)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
+        let spec = String(trimmed.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+        let pieces = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard pieces.count == 2 else { return nil }
+        if pieces[0].isEmpty {
+            guard let suffix = Int64(pieces[1]), suffix > 0 else { return nil }
+            let start = max(0, total - suffix)
+            return (start, total - 1)
+        }
+        guard let start = Int64(pieces[0]), start >= 0, start < total else { return nil }
+        let end: Int64
+        if pieces[1].isEmpty {
+            end = total - 1
+        } else {
+            guard let parsedEnd = Int64(pieces[1]), parsedEnd >= start else { return nil }
+            end = min(parsedEnd, total - 1)
+        }
+        return (start, end)
+    }
+
+    private static func percentEncodePath(_ path: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed
+        return path.split(separator: "/", omittingEmptySubsequences: false)
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0) }
+            .joined(separator: "/")
+    }
+
+    private static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func rfc1123(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return fmt.string(from: date)
+    }
+
+    private static func davResponseXML(href: String, displayName: String, isDir: Bool, size: Int64, date: Date) -> String {
+        var xml = "  <D:response>\n    <D:href>\(xmlEscape(href))</D:href>\n    <D:propstat>\n      <D:prop>\n"
+        xml += "        <D:displayname>\(xmlEscape(displayName))</D:displayname>\n"
+        xml += "        <D:getlastmodified>\(xmlEscape(rfc1123(date)))</D:getlastmodified>\n"
+        if isDir {
+            xml += "        <D:resourcetype><D:collection/></D:resourcetype>\n"
+        } else {
+            xml += "        <D:resourcetype/>\n        <D:getcontentlength>\(size)</D:getcontentlength>\n"
+        }
+        xml += "      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n"
+        return xml
+    }
+
+    private static func extractDAVDestinationPath(_ raw: String, rootID: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pathPart: String
+        if let url = URL(string: trimmed), !url.path.isEmpty {
+            pathPart = url.path
+        } else {
+            pathPart = trimmed.removingPercentEncoding ?? trimmed
+        }
+        let prefix = "/dav/\(rootID)"
+        guard pathPart.hasPrefix(prefix) else { return nil }
+        let rest = String(pathPart.dropFirst(prefix.count))
+        return rest.isEmpty ? "/" : rest
+    }
+}
+
+private final class USBOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.withLock {
+            guard !done else { return false }
+            done = true
+            return true
+        }
+    }
+}
+
+// MARK: - USB Bridge Service Singleton (Coordinates Both Directions + ScreenWakeLock)
+
+@MainActor
+final class USBBridgeService: ObservableObject {
+    static let shared = USBBridgeService()
+    static let defaultIPhonePort: UInt16 = 27889
+    static let defaultReversePort: UInt16 = 27890
+
+    @Published private(set) var isRunning = false
+    @Published private(set) var pairingPin = ""
+    @Published private(set) var iphonePort: UInt16 = 0
+    @Published private(set) var reversePort: UInt16 = 0
+    @Published private(set) var localProxyPort: UInt16 = 0
+    @Published private(set) var connectedPeer: USBPeerInfo?
+    @Published private(set) var standbyStreams = 0
+    @Published private(set) var lastError: String?
+    @Published private(set) var lastActivity: Date?
+
+    private var httpServer: USBHTTPServer?
+    private var reverseTunnel: USBReverseTunnel?
+    private var wakeToken: UUID?
+    private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
+
+    var formattedPin: String {
+        guard pairingPin.count == 6 else { return pairingPin }
+        let mid = pairingPin.index(pairingPin.startIndex, offsetBy: 3)
+        return "\(pairingPin[..<mid]) \(pairingPin[mid...])"
+    }
+
+    func registerPaneProvider(_ provider: @escaping @MainActor () -> [USBPaneFolderSnapshot]) {
+        paneProvider = provider
+    }
+
+    func start(iphonePort reqIPhone: UInt16 = USBBridgeService.defaultIPhonePort,
+               reversePort reqReverse: UInt16 = USBBridgeService.defaultReversePort) throws {
+        guard !isRunning else { return }
+        lastError = nil
+        let pin = Self.generateSixDigitPin()
+
+        let http = USBHTTPServer(pin: pin, paneProvider: { [weak self] in
+            self?.paneProvider() ?? []
+        }, onActivity: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.lastActivity = Date()
+            }
+        })
+
+        let rev = USBReverseTunnel { [weak self] peer, count in
+            Task { @MainActor [weak self] in
+                self?.connectedPeer = peer
+                self?.standbyStreams = count
+            }
+        }
+
+        do {
+            try http.start(port: reqIPhone)
+            do {
+                try rev.start(reversePort: reqReverse)
+            } catch {
+                http.stop()
+                throw error
+            }
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+
+        httpServer = http
+        reverseTunnel = rev
+        pairingPin = pin
+        iphonePort = http.port
+        reversePort = rev.reversePort
+        localProxyPort = rev.localProxyPort
+        isRunning = true
+        wakeToken = ScreenWakeLock.shared.acquire()
+    }
+
+    func stop() {
+        httpServer?.stop()
+        httpServer = nil
+        reverseTunnel?.stop()
+        reverseTunnel = nil
+        if let token = wakeToken {
+            ScreenWakeLock.shared.release(token)
+            wakeToken = nil
+        }
+        isRunning = false
+        iphonePort = 0
+        reversePort = 0
+        localProxyPort = 0
+        connectedPeer = nil
+        standbyStreams = 0
+        lastError = nil
+    }
+
+    func regeneratePin() {
+        let pin = Self.generateSixDigitPin()
+        pairingPin = pin
+        httpServer?.updatePin(pin)
+    }
+
+    /// Opens a full Fast Companion WebDAVSession routed directly over the Reverse USB Tunnel!
+    func makeUSBWebDAVSession() async throws -> WebDAVSession {
+        guard isRunning, localProxyPort > 0 else {
+            throw ExplorerError("Start USB Cable Mode first.")
+        }
+        guard let peer = connectedPeer else {
+            throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
+        }
+        return try await WebDAVSession.connect(
+            url: "http://127.0.0.1:\(localProxyPort)",
+            auth: .token(peer.token),
+            displayName: "\(peer.pcName) (USB)"
+        )
+    }
+
+    static func generateSixDigitPin() -> String {
+        var bytes = [UInt8](repeating: 0, count: 4)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let raw = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+        return String(format: "%06u", raw % 1_000_000)
+    }
+}
+
+// MARK: - USB Cable Mode Sheet UI
+
+struct USBModeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var settings = USBSettings.shared
+    let openInPane: (String, WebDAVSession) -> Void
+
+    @State private var connectingPane: String?
+    @State private var errorMessage: String?
+    @State private var copiedPin = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Wired USB-C Status") {
+                    HStack(spacing: 12) {
+                        Image(systemName: bridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
+                            .font(.title2)
+                            .foregroundStyle(bridge.connectedPeer != nil ? .green : (bridge.isRunning ? .teal : .secondary))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(statusHeadline)
+                                .font(.headline)
+                            Text(statusSubtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    if bridge.isRunning {
+                        Button("Stop USB Cable Mode", role: .destructive) {
+                            bridge.stop()
+                        }
+                        .accessibilityIdentifier("usb-stop-button")
+                    } else {
+                        Button {
+                            startBridge()
+                        } label: {
+                            Label("Start USB Cable Mode", systemImage: "cable.connector")
+                                .fontWeight(.semibold)
+                        }
+                        .accessibilityIdentifier("usb-start-button")
+                    }
+                }
+
+                if bridge.isRunning {
+                    Section("1. Browse iPhone from Windows PC") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Pairing PIN")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(bridge.formattedPin)
+                                    .font(.system(size: 30, weight: .bold, design: .monospaced))
+                                    .accessibilityIdentifier("usb-pairing-pin")
+                            }
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = bridge.pairingPin
+                                copiedPin = true
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                    copiedPin = false
+                                }
+                            } label: {
+                                Label(copiedPin ? "Copied" : "Copy", systemImage: copiedPin ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            Button {
+                                bridge.regeneratePin()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("Generate new PIN")
+                        }
+                        .padding(.vertical, 4)
+                        Text("Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Section("2. Browse Windows PC on iPhone") {
+                        if let peer = bridge.connectedPeer {
+                            HStack {
+                                Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
+                                    .foregroundStyle(.green)
+                                Spacer()
+                                Text("\(bridge.standbyStreams) streams")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                openUSBComputer(in: "A")
+                            } label: {
+                                HStack {
+                                    Label("Open \(peer.pcName) in Pane A", systemImage: "bolt.horizontal.circle")
+                                    if connectingPane == "A" { Spacer(); ProgressView() }
+                                }
+                            }
+                            .disabled(connectingPane != nil)
+                            .accessibilityIdentifier("usb-open-pane-a")
+
+                            Button {
+                                openUSBComputer(in: "B")
+                            } label: {
+                                HStack {
+                                    Label("Open \(peer.pcName) in Pane B", systemImage: "bolt.horizontal.circle")
+                                    if connectingPane == "B" { Spacer(); ProgressView() }
+                                }
+                            }
+                            .disabled(connectingPane != nil)
+                            .accessibilityIdentifier("usb-open-pane-b")
+                        } else {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("Waiting for NewExplorer Companion on your Windows PC…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("iPhone Locations Shared over USB") {
+                    Toggle("Photos & Albums", isOn: $settings.sharePhotos)
+                    Toggle("App files", isOn: $settings.shareAppFiles)
+                    Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
+                    Toggle("iCloud Drive (granted folders)", isOn: $settings.shareICloudDrive)
+                    Text("Only reachable through your physical USB cable (127.0.0.1 loopback — never exposed on Wi-Fi). Keep NewExplorer open during transfers.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let errorMessage = errorMessage ?? bridge.lastError {
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red).font(.callout)
+                    }
+                }
+            }
+            .navigationTitle("USB Cable Mode")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if !bridge.isRunning {
+                    startBridge()
+                }
+            }
+        }
+    }
+
+    private var statusHeadline: String {
+        if let peer = bridge.connectedPeer {
+            return "Connected to \(peer.pcName)"
+        }
+        return bridge.isRunning ? "USB Cable Mode Active" : "USB Cable Mode Off"
+    }
+
+    private var statusSubtitle: String {
+        if bridge.connectedPeer != nil {
+            return "Wired USB-C active · Wi-Fi not required · Screen stays awake"
+        }
+        if bridge.isRunning {
+            return "Listening on USB (loopback only) · Screen stays awake while active"
+        }
+        return "Connect your iPhone and Windows PC with a USB-C cable."
+    }
+
+    private func startBridge() {
+        errorMessage = nil
+        do {
+            try bridge.start()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func openUSBComputer(in paneLabel: String) {
+        errorMessage = nil
+        connectingPane = paneLabel
+        Task {
+            defer { connectingPane = nil }
+            do {
+                let session = try await bridge.makeUSBWebDAVSession()
+                openInPane(paneLabel, session)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}

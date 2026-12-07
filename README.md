@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: Newexplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 0.20.37 (build 37)** · iPhone with iOS 17 or later · SwiftUI
+**Version 1.0.38 (build 38)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -19,7 +19,7 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows**, **Connect to SFTP / SSH** and **Connect to WebDAV / Companion**.
+  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows**, **Connect to SFTP / SSH**, **Connect to WebDAV / Companion** and **Connect via USB Cable**.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
   - Then your saved Windows shares, saved SFTP servers and saved WebDAV / Companion servers.
 
@@ -35,6 +35,7 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
 | SFTP server | A remote SSH/SFTP server browsed directly inside either pane (Password or SSH private key auth, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials). |
 | WebDAV / Companion | Any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) or the portable zero-dependency Rust Windows `newexplorer-companion.exe` with auto-detected 4-stream parallel transfers, instant server-side search, folder measurement and server-side SHA-256. |
+| Wired USB-C (`USB Cable Mode`) | Bidirectional USB-C transfer with Windows via Apple `usbmuxd` — browse/search/save iPhone Photos (by real albums) & Files from a zero-CLI Windows browser dashboard, AND browse your Windows shared folder inside NewExplorer on iPhone over USB with Wi-Fi off. |
 | Archive | A ZIP, 7z (including password-protected), RAR, TAR, TGZ or ISO file opened read-only like a folder. |
 
 What you can do in each:
@@ -175,6 +176,13 @@ What you can do in each:
   (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token. When Newexplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
 - Switch between **Auto (Companion Fast)** and **Standard WebDAV** in **⚙︎ → WebDAV mode** or inside **⋯ → WebDAV speed test…** to benchmark both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`).
 
+### Wired USB-C Mode (Both Directions, Zero-CLI on Windows)
+
+- **No CMD/PowerShell needed:** Double-click `newexplorer-companion.exe` on Windows. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle) and automatically opens `http://127.0.0.1:8089` in your browser. Requires only Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
+- **Direction 1 — Browse iPhone Photos & Files from Windows over USB:** Plug in a USB-C cable, tap the USB Cable icon in Newexplorer (or **Location menu → Connect via USB Cable**), and enter the 6-digit pairing PIN in your Windows browser. Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others** and custom albums) with thumbnails, search, video playback, optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP** — plus browse, search, upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders (or mount via WebDAV at `http://127.0.0.1:8089/iphone/dav/`).
+- **Direction 2 — Browse Windows PC from Newexplorer on iPhone over USB (Wi-Fi off):** Choose your shared Windows folder inside the browser dashboard's visual folder picker (persisted across reboots). In Newexplorer's **USB Cable Mode** sheet, tap **Open `<PC>` in Pane A / B** to browse and transfer files at full USB-C speed using the 4-stream parallel Fast Companion engine with Wi-Fi turned off.
+- **Security:** Newexplorer's USB server binds strictly to `127.0.0.1` (unreachable from Wi-Fi), requires explicit **USB Cable Mode** + the 6-digit pairing PIN, and keeps the screen awake automatically while active.
+
 ### Archives
 
 - Tap a ZIP, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
@@ -270,7 +278,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **Newexplorer-v0.20.37-unsigned** (the IPA and `SHA256.txt`) and **newexplorer-companion-v0.20.37-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **Newexplorer-v1.0.38-unsigned** (the IPA and `SHA256.txt`) and **newexplorer-companion-v1.0.38-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -317,6 +325,7 @@ Notes:
   - saved shares, NetBIOS names and the Wi-Fi scan
   - share paths, case-only renames, SMB engine settings, mock SMB transfer/benchmark/recovery flows and two connections to the same share
   - WebDAV URL normalization, RFC 4918 multistatus XML parsing, saved WebDAV servers, settings/reports, and live loopback Fast Companion + Standard WebDAV parallel/streaming transfers, conflict/cancel preservation, case-only rename, search, measure, server-side SHA-256 and bidirectional benchmarks
+  - Wired USB-C bridge: PIN authentication, streaming uploads/Range downloads, overwrite conflict preservation, path jailing, WebDAV-over-USB, Apple `usbmuxd` framing & plist parsing, direct Save-to-PC, streaming Store-ZIP, and live 4-stream parallel Reverse USB Tunnel transfers
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
@@ -338,6 +347,13 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.38 (build 38)
+
+- **Bidirectional Wired USB-C Mode & Zero-CLI Windows Companion**:
+  - **Zero-CLI Windows Companion (`newexplorer-companion.exe` `1.0.38`, zero external dependencies)**: double-clicking launches quietly in the Windows System Tray (no CMD/PowerShell window, single-instance safe), opens an offline local browser dashboard (`http://127.0.0.1:8089`), persists settings in `%APPDATA%\NewExplorer\config.json`, includes a visual Windows drive/folder picker, and offers a one-click **Start automatically with Windows** toggle (`HKCU\...\Run`, no admin needed).
+  - **Direction 1 — Browse iPhone Photos & Files from Windows over USB-C**: native pure-Rust `usbmuxd` client connects over a regular USB-C cable to Newexplorer's loopback-only server (`127.0.0.1:27889`, protected by a 6-digit pairing PIN). Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others**, and custom albums) with thumbnails, search, video scrubbing (`Range`), optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP**; browse, search, drag-and-drop upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders, plus standard WebDAV at `http://127.0.0.1:8089/iphone/dav/`.
+  - **Direction 2 — Browse Windows PC inside Newexplorer on iPhone over USB-C**: 6-stream pooled Reverse USB Tunnel (`127.0.0.1:27890`) delivers your PC's shared folder directly into Pane A or Pane B in one tap from **USB Cable Mode**, running the full 4-stream parallel Fast Companion engine over USB-C with Wi-Fi off.
 
 ### 0.20.37 (build 37)
 

@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -32,12 +32,34 @@ pub enum AuthMode {
 
 #[derive(Clone)]
 pub struct ServerConfig {
-    pub root: PathBuf,
-    pub root_name: String,
+    pub root: Arc<RwLock<PathBuf>>,
     pub hostname: String,
     pub auth: AuthMode,
     pub fast_extensions: bool,
     pub max_streams: usize,
+}
+
+impl ServerConfig {
+    pub fn current_root(&self) -> PathBuf {
+        self.root.read().unwrap().clone()
+    }
+
+    pub fn current_root_name(&self) -> String {
+        let p = self.current_root();
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                let raw = p.to_string_lossy();
+                let cleaned = raw.trim_start_matches(r"\\?\").trim_end_matches(['\\', '/']);
+                if cleaned.is_empty() {
+                    "Shared".to_string()
+                } else {
+                    cleaned.to_string()
+                }
+            })
+    }
 }
 
 pub struct CompanionServer {
@@ -50,19 +72,19 @@ pub struct CompanionServer {
 
 impl CompanionServer {
     pub fn bind(bind_addr: &str, config: ServerConfig) -> io::Result<Self> {
-        let canonical_root = fs::canonicalize(&config.root)?;
+        let current = config.current_root();
+        let canonical_root = fs::canonicalize(&current)?;
         if !canonical_root.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Root path must be a directory",
             ));
         }
-        let mut cfg = config;
-        cfg.root = canonical_root;
+        *config.root.write().unwrap() = canonical_root;
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
         Ok(Self {
-            config: Arc::new(cfg),
+            config: Arc::new(config),
             uploads: Arc::new(UploadManager::new()),
             listener,
             addr,
@@ -74,7 +96,6 @@ impl CompanionServer {
         self.addr
     }
 
-    #[cfg(test)]
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
         self.shutdown.clone()
     }
@@ -302,7 +323,7 @@ fn dispatch_request(
         "PUT" => handle_webdav_put(head, reader, writer, config, keep_alive),
         "MKCOL" => {
             let _ = read_small_body(reader, head);
-            match create_dir(&config.root, &head.path) {
+            match create_dir(&config.current_root(), &head.path) {
                 Ok(()) => write_simple_response(
                     writer,
                     201,
@@ -318,7 +339,7 @@ fn dispatch_request(
         }
         "DELETE" => {
             let _ = read_small_body(reader, head);
-            match remove_item(&config.root, &head.path) {
+            match remove_item(&config.current_root(), &head.path) {
                 Ok(()) => write_simple_response(
                     writer,
                     204,
@@ -352,9 +373,9 @@ fn dispatch_request(
                 .map(|v| !v.trim().eq_ignore_ascii_case("F"))
                 .unwrap_or(true);
             let res = if head.method == "MOVE" {
-                move_item(&config.root, &head.path, &dest_path, overwrite)
+                move_item(&config.current_root(), &head.path, &dest_path, overwrite)
             } else {
-                copy_item(&config.root, &head.path, &dest_path, overwrite)
+                copy_item(&config.current_root(), &head.path, &dest_path, overwrite)
             };
             match res {
                 Ok(existed) => {
@@ -400,7 +421,7 @@ fn handle_fast_api(
             "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[\"fast-list\",\"sha256\",\"range-download\",\"chunked-upload\",\"search\",\"measure\"]}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
-            json_escape(&config.root_name),
+            json_escape(&config.current_root_name()),
             config.max_streams,
             DEFAULT_UPLOAD_CHUNK_SIZE
         );
@@ -419,7 +440,7 @@ fn handle_fast_api(
     if head.method == "GET" && sub == "list" {
         let _ = read_small_body(reader, head);
         let target = head.query.get("path").map(|s| s.as_str()).unwrap_or("/");
-        match list_directory(&config.root, target) {
+        match list_directory(&config.current_root(), target) {
             Ok(entries) => {
                 use std::fmt::Write as _;
                 let mut json = String::from("{\"entries\":[");
@@ -463,10 +484,10 @@ fn handle_fast_api(
             .get("sha256")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        match stat_entry(&config.root, target) {
+        match stat_entry(&config.current_root(), target) {
             Ok(entry) => {
                 let sha_field = if want_sha && !entry.is_dir {
-                    let (_, full_path) = resolve_jailed_path(&config.root, target).unwrap();
+                    let (_, full_path) = resolve_jailed_path(&config.current_root(), target).unwrap();
                     match sha256_file(&full_path) {
                         Ok((hex, _)) => json_escape(&hex),
                         Err(_) => "null".to_string(),
@@ -504,7 +525,7 @@ fn handle_fast_api(
     if head.method == "GET" && sub == "measure" {
         let _ = read_small_body(reader, head);
         let target = head.query.get("path").map(|s| s.as_str()).unwrap_or("/");
-        match measure_directory(&config.root, target) {
+        match measure_directory(&config.current_root(), target) {
             Ok(m) => {
                 let json = format!(
                     "{{\"bytes\":{},\"files\":{},\"folders\":{}}}",
@@ -539,7 +560,7 @@ fn handle_fast_api(
             .get("limit")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(500);
-        match search_files(&config.root, target, q, hidden, limit) {
+        match search_files(&config.current_root(), target, q, hidden, limit) {
             Ok(hits) => {
                 use std::fmt::Write as _;
                 let mut json = String::from("{\"results\":[");
@@ -619,7 +640,7 @@ fn handle_fast_api(
             }
         };
         let overwrite = matches!(obj.get("overwrite"), Some(JsonVal::Bool(true)));
-        match uploads.init_upload(&config.root, path, size, overwrite) {
+        match uploads.init_upload(&config.current_root(), path, size, overwrite) {
             Ok(id) => {
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
@@ -762,14 +783,14 @@ fn handle_propfind(
     keep_alive: bool,
 ) -> io::Result<()> {
     let depth = head.header("depth").unwrap_or("1").trim();
-    let target = match stat_entry(&config.root, &head.path) {
+    let target = match stat_entry(&config.current_root(), &head.path) {
         Ok(e) => e,
         Err(e) => return write_fs_error(writer, e, keep_alive),
     };
 
     let mut rows = vec![target.clone()];
     if depth != "0" && target.is_dir {
-        match list_directory(&config.root, &target.rel_path) {
+        match list_directory(&config.current_root(), &target.rel_path) {
             Ok(children) => rows.extend(children),
             Err(e) => return write_fs_error(writer, e, keep_alive),
         }
@@ -779,15 +800,16 @@ fn handle_propfind(
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
     );
+    let root_name = config.current_root_name();
     for row in rows {
         let mut href = percent_encode_path(&row.rel_path);
         if row.is_dir && !href.ends_with('/') {
             href.push('/');
         }
         let disp = if row.name.is_empty() {
-            &config.root_name
+            root_name.as_str()
         } else {
-            &row.name
+            row.name.as_str()
         };
         let modified = format_http_date(row.modified.unwrap_or(SystemTime::UNIX_EPOCH));
         let _ = write!(
@@ -827,7 +849,7 @@ fn handle_get_or_head(
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<bool> {
-    let (_, path) = match resolve_jailed_path(&config.root, &head.path) {
+    let (_, path) = match resolve_jailed_path(&config.current_root(), &head.path) {
         Ok(pair) => pair,
         Err(e) => {
             write_fs_error(writer, e, keep_alive)?;
@@ -940,7 +962,7 @@ fn handle_webdav_put(
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<bool> {
-    let (norm, target_path) = match resolve_jailed_path(&config.root, &head.path) {
+    let (norm, target_path) = match resolve_jailed_path(&config.current_root(), &head.path) {
         Ok(pair) => pair,
         Err(e) => {
             write_fs_error(writer, e, false)?;
@@ -1157,8 +1179,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
-            root: dir.clone(),
-            root_name: "TestRoot".to_string(),
+            root: Arc::new(RwLock::new(dir.clone())),
             hostname: "test-pc".to_string(),
             auth,
             fast_extensions,

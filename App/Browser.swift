@@ -659,10 +659,12 @@ struct ExplorerView: View {
     @StateObject private var tabs = ExtraTabs()
     @ObservedObject private var smbSettings = SMBSettings.shared
     @ObservedObject private var webdavSettings = WebDAVSettings.shared
+    @ObservedObject private var usbBridge = USBBridgeService.shared
     @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
+    @State private var showingUSB = false
     @StateObject private var transfers = TransferCenter()
     @StateObject private var bgOps = BackgroundOpCenter()
     @State private var picker: FilesPickerRequest?
@@ -697,6 +699,12 @@ struct ExplorerView: View {
                     Text("Newexplorer").font(.title2.bold())
                     Spacer()
                     if working { ProgressView() }
+                    Button { showingUSB = true } label: {
+                        Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
+                            .foregroundStyle(usbBridge.connectedPeer != nil ? .green : (usbBridge.isRunning ? .teal : .accentColor))
+                    }
+                    .accessibilityLabel("USB Cable Mode")
+                    .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                     }
@@ -889,6 +897,24 @@ struct ExplorerView: View {
             }
         }
         .sheet(item: $folderAliasSession, onDismiss: { presentFolderAliases() }) { FolderAliasSheet(session: $0) }
+        .sheet(isPresented: $showingUSB) {
+            USBModeSheet { paneLabel, session in
+                let targetPane = paneLabel == "B" ? second : first
+                if tabMode { activeTab = paneLabel == "B" ? 1 : 0 }
+                Task { await targetPane.open(.webdav(session, "/")) }
+            }
+        }
+        .onAppear {
+            usbBridge.registerPaneProvider { [first, second] in
+                var out: [USBPaneFolderSnapshot] = []
+                for (id, label, pane) in [("pane_a", "Pane A", first), ("pane_b", "Pane B", second)] {
+                    if case let .folder(grant, url) = pane.location, !pane.location.isAppFiles {
+                        out.append(USBPaneFolderSnapshot(id: id, title: "\(label) · \(pane.location.title)", url: url, grant: grant))
+                    }
+                }
+                return out
+            }
+        }
     }
 
     private func presentFolderAliases() {
@@ -927,6 +953,7 @@ struct ExplorerView: View {
                             guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
                             webdavSpeed = WebDAVSpeedRequest(session: session, path: path)
                         },
+                        openUSB: { showingUSB = true },
                         renameAlias: { request in
                             pendingFolderAliases.append(request)
                             presentFolderAliases()
@@ -1344,6 +1371,7 @@ struct PaneView: View {
     let canTestSpeed: Bool
     let testSpeed: (Share, String) -> Void
     let testWebDAVSpeed: (WebDAVSession, String) -> Void
+    let openUSB: () -> Void
     let renameAlias: (FolderAliasRequest) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
@@ -1525,6 +1553,8 @@ struct PaneView: View {
             .accessibilityIdentifier("connect-sftp-" + label)
         Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
             .accessibilityIdentifier("connect-webdav-" + label)
+        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
+            .accessibilityIdentifier("connect-usb-" + label)
         ForEach(shares.all) { item in
             Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
         }
@@ -1585,6 +1615,8 @@ struct PaneView: View {
                             .accessibilityIdentifier("connect-sftp-" + label)
                         Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
                             .accessibilityIdentifier("connect-webdav-" + label)
+                        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
+                            .accessibilityIdentifier("connect-usb-" + label)
                     }
                     Section {
                         Button("App files", systemImage: "iphone") { open(.appFiles) }
