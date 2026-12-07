@@ -188,8 +188,12 @@ extension TransferTests {
 
     @MainActor func testEachPaneRemembersItsSortAndPhotosKeepTheirOwn() {
         let keys = ["savedFolder.SortTest.sort", "savedFolder.SortTest.photoSort"]
-        defer { keys.forEach { UserDefaults.standard.removeObject(forKey: $0) } }
+        defer {
+            keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+            SortStore.shared.resetAll()
+        }
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        SortStore.shared.resetAll()
         let pane = Pane(label: "SortTest")
         XCTAssertEqual(pane.sortOrder, ListOrder(key: .name))
         XCTAssertEqual(pane.photoSort, ListOrder(key: .date))

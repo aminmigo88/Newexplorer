@@ -289,7 +289,11 @@ final class BatchOneTests: XCTestCase {
     @MainActor func testPaneSortsOnceAndFiltersTheSortedRows() {
         let keys = ["savedFolder.CacheTest.sort", "savedFolder.CacheTest.photoSort"]
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        defer { keys.forEach { UserDefaults.standard.removeObject(forKey: $0) } }
+        SortStore.shared.resetAll()
+        defer {
+            keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+            SortStore.shared.resetAll()
+        }
         let pane = Pane(label: "CacheTest")
         pane.rows = [file("b.txt"), folder("Zed"), file(".hidden"), file("a.txt")]
         XCTAssertEqual(pane.shown.map(\.name), ["Zed", "a.txt", "b.txt"])

@@ -1,7 +1,25 @@
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 import QuickLook
 import Photos
+
+struct ScrollRestore: Equatable {
+    let token = UUID()
+    let rowID: String
+    let highlight: Bool
+}
+
+struct FolderNavigationState {
+    var anchorID: String?
+    var photoLimit: Int
+}
+
+struct SendTarget: Identifiable {
+    let id: String
+    let label: String
+    let pane: Pane
+}
 
 @MainActor
 final class Pane: ObservableObject {
@@ -52,22 +70,54 @@ final class Pane: ObservableObject {
         return newFolderAliases
     }
     @Published var selecting = false
-    // Photos keep their own order, newest first unless changed.
-    @Published private(set) var fileSort: ListOrder
-    @Published private(set) var photoSort: ListOrder
+
+    // Per-folder scroll/limit preservation and Back/Forward history.
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
+    @Published private(set) var pendingScrollTarget: ScrollRestore?
+    private var backStack: [Location] = []
+    private var forwardStack: [Location] = []
+    private var folderStates: [String: FolderNavigationState] = [:]
+    private var visibleRowIDs = Set<String>()
+
+    // Persistent sorting: per-folder overrides backed by SortStore, falling back to global default or legacy per-pane preference.
+    private let sortStore: SortStore
+    private let storedFileFallback: ListOrder
+    private let storedPhotoFallback: ListOrder
+    private var appliedSortOrder: ListOrder?
+    private var sortCancellable: AnyCancellable?
     private var placeKey: String { savedFolderKey + ".place" }
-    init(label: String) {
+
+    init(label: String, sortStore: SortStore = .shared) {
+        self.sortStore = sortStore
         location = .appFiles
         savedFolderKey = "savedFolder." + label
         let defaults = UserDefaults.standard
         savedFolderName = defaults.string(forKey: savedFolderKey + ".name")
-        fileSort = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".sort"), fallback: ListOrder(key: .name))
-        photoSort = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".photoSort"), fallback: ListOrder(key: .date))
+        storedFileFallback = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".sort"), fallback: ListOrder(key: .name))
+        storedPhotoFallback = ListOrder(stored: defaults.string(forKey: savedFolderKey + ".photoSort"), fallback: ListOrder(key: .date))
+        sortCancellable = sortStore.$revision.dropFirst().sink { [weak self] _ in
+            self?.handleSortStoreChange()
+        }
     }
+
     var isPhotos: Bool { if case .photos = location { return true }; return false }
     var isPhotosTop: Bool { if case .photos(nil) = location { return true }; return false }
+    var fileSort: ListOrder {
+        let fallback = sortStore.hasDefault(isPhotos: false) ? sortStore.defaultFileSort : storedFileFallback
+        return sortStore.order(for: isPhotos ? .appFiles : location, fallback: fallback)
+    }
+    var photoSort: ListOrder {
+        let fallback = sortStore.hasDefault(isPhotos: true) ? sortStore.defaultPhotoSort : storedPhotoFallback
+        return sortStore.order(for: isPhotos ? location : .photos(nil), fallback: fallback)
+    }
+    var sortOrder: ListOrder { isPhotos ? photoSort : fileSort }
+    var hasFolderSortOverride: Bool { sortStore.hasFolderOverride(for: location) }
+
     private func resort() {
-        sorted = isPhotosTop ? rows : sortOrder.sorted(rows)
+        let order = sortOrder
+        appliedSortOrder = order
+        sorted = isPhotosTop ? rows : order.sorted(rows)
         refilter()
     }
     private func refilter() {
@@ -75,7 +125,14 @@ final class Pane: ObservableObject {
             (showHidden || !$0.name.hasPrefix(".")) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
         }
     }
-    var sortOrder: ListOrder { isPhotos ? photoSort : fileSort }
+    private func handleSortStoreChange() {
+        objectWillChange.send()
+        let order = sortOrder
+        guard order != appliedSortOrder else { return }
+        resort()
+        if let found { self.found = order.sorted(found) }
+        if case .photos(.some) = location { Task { await refresh() } }
+    }
     private func searchDeeply() {
         searchTask?.cancel()
         guard deepSearch, !query.isEmpty, DeepSearch.supports(location) else {
@@ -118,34 +175,70 @@ final class Pane: ObservableObject {
     }
     // iOS gives no sizes for photos, so the Photos list offers the other keys.
     var sortKeys: [SortKey] { isPhotos ? [.name, .date, .kind] : SortKey.allCases }
-    // Choosing the current key again reverses the order.
+    // Choosing the current key again reverses the order. Persists for the current folder.
     func sort(by key: SortKey) {
         let current = sortOrder
-        let next = ListOrder(key: key, reversed: key == current.key ? !current.reversed : false)
-        if isPhotos {
-            photoSort = next
-            UserDefaults.standard.set(next.stored, forKey: savedFolderKey + ".photoSort")
-            // Photos are listed in pages, so a new order is fetched from Photos itself.
-            if case .photos(.some) = location { Task { await refresh() } }
-        } else {
-            fileSort = next
-            UserDefaults.standard.set(next.stored, forKey: savedFolderKey + ".sort")
-        }
-        resort()
-        if let found { self.found = sortOrder.sorted(found) }
+        let next = ListOrder(key: key, reversed: key == current.key ? !current.reversed : false, foldersFirst: current.foldersFirst)
+        sortStore.setOrder(next, for: location)
+    }
+    func setFoldersFirst(_ on: Bool) {
+        let current = sortOrder
+        guard current.foldersFirst != on else { return }
+        let next = ListOrder(key: current.key, reversed: current.reversed, foldersFirst: on)
+        sortStore.setOrder(next, for: location)
+    }
+    func applySortAsDefault(clearOverrides: Bool = true) {
+        sortStore.applyAsDefault(sortOrder, isPhotos: isPhotos, clearOverrides: clearOverrides)
+    }
+    func resetFolderSort() {
+        sortStore.resetFolder(location)
     }
     func setSelecting(_ on: Bool) {
         selecting = on
         if !on { marked.removeAll() }
     }
+
+    // Navigation state tracking for scroll position restoration and Back/Forward.
+    func rowAppeared(_ id: String) { visibleRowIDs.insert(id) }
+    func rowDisappeared(_ id: String) { visibleRowIDs.remove(id) }
+    func visibleTopRowID() -> String? {
+        guard !visibleRowIDs.isEmpty else { return nil }
+        return listed.first(where: { visibleRowIDs.contains($0.id) })?.id
+    }
+    func consumePendingScrollTarget(_ token: UUID) {
+        if pendingScrollTarget?.token == token { pendingScrollTarget = nil }
+    }
+    private func syncHistoryFlags() {
+        canGoBack = !backStack.isEmpty
+        canGoForward = !forwardStack.isEmpty
+    }
+    func goBack() async {
+        guard let previous = backStack.popLast() else { return }
+        forwardStack.append(location)
+        if forwardStack.count > 50 { forwardStack.removeFirst(forwardStack.count - 50) }
+        syncHistoryFlags()
+        await open(previous, recordHistory: false)
+    }
+    func goForward() async {
+        guard let next = forwardStack.popLast() else { return }
+        backStack.append(location)
+        if backStack.count > 50 { backStack.removeFirst(backStack.count - 50) }
+        syncHistoryFlags()
+        await open(next, recordHistory: false)
+    }
+    func goToParent() async {
+        guard let parent = location.parent else { return }
+        await open(parent)
+    }
+
     func start() async {
         let defaults = UserDefaults.standard
         var note: String?
         if let data = defaults.data(forKey: spotKey), let spot = try? JSONDecoder().decode(PaneSpot.self, from: data) {
-            if await restore(spot, note: &note) { return }
+            if await restore(spot, note: &note, recordHistory: false) { return }
         }
-        if let raw = defaults.string(forKey: placeKey), let place = Place(rawValue: raw) { await open(.place(place)) }
-        else if defaults.bool(forKey: restoreKey) { await reopenFolder() }
+        if let raw = defaults.string(forKey: placeKey), let place = Place(rawValue: raw) { await open(.place(place), recordHistory: false) }
+        else if defaults.bool(forKey: restoreKey) { await reopenFolder(recordHistory: false) }
         else { await refresh() }
         if let note { info = note }
     }
@@ -175,7 +268,7 @@ final class Pane: ObservableObject {
                 await open(.folder(grant, url))
             } else {
                 var note: String?
-                if !(await restore(favorite.spot, note: &note)) { info = note ?? "This favorite is unavailable." }
+                if !(await restore(favorite.spot, note: &note, recordHistory: true)) { info = note ?? "This favorite is unavailable." }
             }
         } catch { info = error.localizedDescription }
     }
@@ -208,41 +301,41 @@ final class Pane: ObservableObject {
         }
     }
     // Reopens a saved spot. False when it is gone, so the earlier rules decide.
-    private func restore(_ spot: PaneSpot, note: inout String?) async -> Bool {
+    private func restore(_ spot: PaneSpot, note: inout String?, recordHistory: Bool = false) async -> Bool {
         let place = spot.place.flatMap(Place.init(rawValue:))
         switch spot.kind {
         case .appFiles:
             let documents = Location.documents
-            await open(.folder(FolderGrant(documents), PaneSpot.descend(documents, spot.path)))
+            await open(.folder(FolderGrant(documents), PaneSpot.descend(documents, spot.path)), recordHistory: recordHistory)
         case .folder:
             guard UserDefaults.standard.data(forKey: savedFolderKey) != nil else { return false }
-            await reopenFolder()
+            await reopenFolder(recordHistory: recordHistory)
             guard !spot.path.isEmpty, message == nil, case let .folder(grant, _) = location else { return true }
-            await open(.folder(grant, PaneSpot.descend(grant.url, spot.path)))
+            await open(.folder(grant, PaneSpot.descend(grant.url, spot.path)), recordHistory: false)
         case .place:
             guard let place else { return false }
-            await open(.place(place))
+            await open(.place(place), recordHistory: recordHistory)
         case .placeRoot:
             guard let place, let root = Places.shared.root(place) else { return false }
-            if spot.path.isEmpty { await open(.place(place)) }
-            else { await open(.folder(root, PaneSpot.descend(root.url, spot.path))) }
+            if spot.path.isEmpty { await open(.place(place), recordHistory: recordHistory) }
+            else { await open(.folder(root, PaneSpot.descend(root.url, spot.path)), recordHistory: recordHistory) }
         case .placeFolder:
             guard let place, let id = spot.id, let grant = Places.shared.folderGrant(id: id, in: place) else { return false }
-            await open(.folder(grant, PaneSpot.descend(grant.url, spot.path)))
+            await open(.folder(grant, PaneSpot.descend(grant.url, spot.path)), recordHistory: recordHistory)
         case .placeApp:
             guard let place else { return false }
             let documents = Location.documents
-            await open(.folder(FolderGrant(documents, place: place, isPlaceRoot: false), PaneSpot.descend(documents, spot.path)))
+            await open(.folder(FolderGrant(documents, place: place, isPlaceRoot: false), PaneSpot.descend(documents, spot.path)), recordHistory: recordHistory)
         case .photos:
             // Photos reopens only when access was already given, so a launch never starts with a permission question.
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             guard status == .authorized || status == .limited else { return false }
             let folder = spot.id.flatMap { PhotoFolder(entry: Entry(id: $0, name: spot.name ?? "", isFolder: true, bytes: nil, date: nil)) }
-            await open(.photos(folder))
+            await open(.photos(folder), recordHistory: recordHistory)
         case .share:
             guard let id = spot.id, let saved = SavedShares.shared.all.first(where: { $0.id == id }) else { return false }
             do {
-                if try await connect(saved, path: spot.path) { return true }
+                if try await connect(saved, path: spot.path, recordHistory: recordHistory) { return true }
             } catch {}
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
@@ -251,7 +344,7 @@ final class Pane: ObservableObject {
     }
     // Connects to a remembered Windows share. False when its password isn't in the Keychain.
     @discardableResult
-    func connect(_ saved: SavedShare, path: [String] = []) async throws -> Bool {
+    func connect(_ saved: SavedShare, path: [String] = [], recordHistory: Bool = true) async throws -> Bool {
         guard let password = SavedShares.shared.password(for: saved) else { return false }
         let ticket = generation
         busy = true
@@ -275,15 +368,15 @@ final class Pane: ObservableObject {
         }
         server.displayName = known.name ?? saved.host
         busy = false
-        await open(.share(server, path.isEmpty ? "/" : "/" + path.joined(separator: "/")))
+        await open(.share(server, path.isEmpty ? "/" : "/" + path.joined(separator: "/")), recordHistory: recordHistory)
         return true
     }
-    func reopenFolder() async {
+    func reopenFolder(recordHistory: Bool = true) async {
         let defaults = UserDefaults.standard
         do {
             guard let data = defaults.data(forKey: savedFolderKey) else { throw ExplorerError("Select the folder in Files again.") }
             let (grant, stale) = try FolderGrant.restore(data)
-            await useFolder(grant, saveBookmark: stale)
+            await useFolder(grant, saveBookmark: stale, recordHistory: recordHistory)
         } catch {
             defaults.set(false, forKey: restoreKey)
             message = "Choose the saved folder again in Files. \(error.localizedDescription)"
@@ -306,17 +399,17 @@ final class Pane: ObservableObject {
         }
     }
 
-    func useFolder(_ grant: FolderGrant, saveBookmark: Bool) async {
+    func useFolder(_ grant: FolderGrant, saveBookmark: Bool, recordHistory: Bool = true) async {
         // The top of On My iPhone or iCloud Drive opens as the combined list.
         if Place.root(of: grant.url) != nil {
             do {
-                if let place = try Places.shared.setRoot(grant.url) { await open(.place(place)) }
+                if let place = try Places.shared.setRoot(grant.url) { await open(.place(place), recordHistory: recordHistory) }
             } catch {
                 message = "Couldn’t keep access to \(grant.url.lastPathComponent). \(error.localizedDescription)"
             }
             return
         }
-        await open(.folder(grant, grant.url))
+        await open(.folder(grant, grant.url), recordHistory: recordHistory)
         guard case let .folder(current, _) = location, current === grant, message == nil else { return }
         let defaults = UserDefaults.standard
         if saveBookmark {
@@ -343,9 +436,37 @@ final class Pane: ObservableObject {
         if result.failed > 0 { parts.append("\(result.failed) couldn’t be saved. Add again.") }
         info = parts.isEmpty ? nil : parts.joined(separator: " ")
     }
-    func open(_ next: Location) async {
+    func open(_ next: Location, fromRowID: String? = nil, recordHistory: Bool = true) async {
+        let previous = location
+        let previousKey = previous.navigationKey
+        let nextKey = next.navigationKey
+
+        // Remember the current folder's anchor row and loaded photo page before leaving.
+        let outgoingAnchor = fromRowID ?? visibleTopRowID()
+        if outgoingAnchor != nil || photoLimit != 150 {
+            folderStates[previousKey] = FolderNavigationState(anchorID: outgoingAnchor, photoLimit: photoLimit)
+        }
+        if recordHistory && previousKey != nextKey {
+            backStack.append(previous)
+            if backStack.count > 50 { backStack.removeFirst(backStack.count - 50) }
+            forwardStack.removeAll()
+            syncHistoryFlags()
+        }
+
+        let savedState = folderStates[nextKey]
+        let inferredChild = previous.childRowID(inside: next)
+        let restoreTarget: ScrollRestore? = {
+            if let childID = inferredChild {
+                return ScrollRestore(rowID: childID, highlight: true)
+            }
+            if let anchorID = savedState?.anchorID {
+                return ScrollRestore(rowID: anchorID, highlight: false)
+            }
+            return nil
+        }()
+
         let defaults = UserDefaults.standard
-        if case let .folder(old, _) = location.base, case let .folder(new, _) = next.base, old === new {
+        if case let .folder(old, _) = previous.base, case let .folder(new, _) = next.base, old === new {
             // Navigating inside a connected folder, or into an archive there, keeps its saved root.
         } else {
             defaults.set(false, forKey: restoreKey)
@@ -361,9 +482,9 @@ final class Pane: ObservableObject {
         query = ""
         location = next
         saveSpot()
-        photoLimit = 150
+        photoLimit = savedState?.photoLimit ?? 150
         photosComplete = true
-        await refresh()
+        await refresh(restoreScrollTo: restoreTarget)
     }
     // Adds the next photos below the ones shown, so the list keeps its place.
     func loadMorePhotos() async { await loadPhotos(limit: photoLimit == .max ? nil : photoLimit + 150) }
@@ -374,8 +495,9 @@ final class Pane: ObservableObject {
         loadingMore = true
         defer { loadingMore = false }
         let ticket = generation
+        let order = sortOrder
         do {
-            let result = try await PhotosAccess.list(folder, limit: limit, oldestFirst: photoSort.key == .date && photoSort.reversed)
+            let result = try await PhotosAccess.list(folder, limit: limit, oldestFirst: order.key == .date && order.reversed)
             guard generation == ticket else { return }
             // Int.max marks a folder loaded in full, so a reload keeps all of it.
             photoLimit = limit ?? .max
@@ -389,7 +511,7 @@ final class Pane: ObservableObject {
     private func fetch() async throws -> [Entry] {
         guard case let .photos(folder) = location else { return try await Directory.list(location) }
         guard let folder else { return try await PhotosAccess.folders() }
-        let order = photoSort
+        let order = sortOrder
         let limit = order.key != .date || photoLimit == .max ? nil : photoLimit
         let result = try await PhotosAccess.list(folder, limit: limit, oldestFirst: order.key == .date && order.reversed)
         photosComplete = limit == nil || result.count < photoLimit
@@ -423,17 +545,24 @@ final class Pane: ObservableObject {
             }
         }
     }
-    func refresh() async {
+    func refresh(restoreScrollTo: ScrollRestore? = nil) async {
         let ticket = UUID()
         generation = ticket
         busy = true
         rows = []
+        visibleRowIDs.removeAll()
+        pendingScrollTarget = nil
         marked.removeAll()
         message = nil
         defer { if generation == ticket { busy = false } }
         do {
             let result = try await fetch()
-            if generation == ticket { rows = result }
+            if generation == ticket {
+                rows = result
+                if let restoreScrollTo, listed.contains(where: { $0.id == restoreScrollTo.rowID }) {
+                    pendingScrollTarget = restoreScrollTo
+                }
+            }
             if case .photos(nil) = location, generation == ticket { countPhotoFolders(ticket) }
         } catch {
             if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
@@ -451,6 +580,8 @@ struct ExplorerView: View {
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
     @ObservedObject private var smbSettings = SMBSettings.shared
+    @ObservedObject private var wakeLock = ScreenWakeLock.shared
+    @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
     @StateObject private var transfers = TransferCenter()
     @State private var picker: FilesPickerRequest?
@@ -502,6 +633,8 @@ struct ExplorerView: View {
                             }
                         }
                         .accessibilityIdentifier("smb-engine-menu")
+                        Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
+                            .accessibilityIdentifier("keep-screen-awake-toggle")
                         Button("SFTP connection…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
@@ -572,6 +705,14 @@ struct ExplorerView: View {
             }.padding(.vertical, 6)
         }
         .tint(.teal)
+        .onChange(of: working) { _, isWorking in
+            if isWorking {
+                if workingWakeToken == nil { workingWakeToken = wakeLock.acquire() }
+            } else if let token = workingWakeToken {
+                wakeLock.release(token)
+                workingWakeToken = nil
+            }
+        }
         .task { async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b) }
         .task {
             if activeTab >= 2 && !tabs.entries.contains(where: { $0.index == activeTab }) { activeTab = 0 }
@@ -643,9 +784,19 @@ struct ExplorerView: View {
         return first
     }
 
+    private var allTabTargets: [SendTarget] {
+        [SendTarget(id: "A", label: "Tab 1", pane: first),
+         SendTarget(id: "B", label: "Tab 2", pane: second)]
+        + tabs.entries.map { SendTarget(id: String($0.index + 1), label: "Tab \($0.index + 1)", pane: $0.pane) }
+    }
+
     private func pane(_ model: Pane, label: String) -> some View {
         let other = model === first ? second : first
-        return PaneView(pane: model, other: other, transfers: transfers, label: label, canPaste: shelf != nil,
+        let otherLabel = model === first ? "B" : "A"
+        let targets: [SendTarget] = tabMode
+            ? allTabTargets.filter { $0.pane !== model }
+            : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
+        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, canPaste: shelf != nil,
                         canTestSpeed: !transfers.running && !working && shareSpeed == nil,
                         testSpeed: { server, path in
                             guard !transfers.running, !working, shareSpeed == nil else { return }
@@ -663,7 +814,7 @@ struct ExplorerView: View {
                         },
                         paste: { transfer(into: model) },
                         scan: { scan(model, other: other) },
-                        send: { items in send(items, from: model, to: other) },
+                        send: { items, target in send(items, from: model, to: target) },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
                         createFile: { createAndEditTextFile($0, pane: model) },
@@ -954,6 +1105,7 @@ struct PaneView: View {
     @ObservedObject var places = Places.shared
     @ObservedObject var shares = SavedShares.shared
     @ObservedObject var other: Pane
+    let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
     let label: String
     let canPaste: Bool
@@ -964,7 +1116,7 @@ struct PaneView: View {
     // true for Cut, false for Copy.
     let copy: (Bool) -> Void
     let paste, scan: () -> Void
-    let send: ([Entry]) -> Void
+    let send: ([Entry], Pane) -> Void
     let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
     let createFile: (String) -> Void
@@ -990,6 +1142,8 @@ struct PaneView: View {
     @State private var newFileName = ""
     @State private var deleteTargets: [Entry] = []
     @State private var downloading: String?
+    @State private var highlightedRowID: String?
+    @State private var highlightTask: Task<Void, Never>?
 
     private var local: Bool { if case .folder = pane.location { return true }; return false }
     private var photoLocation: Bool { if case .photos = pane.location { return true }; return false }
@@ -1010,8 +1164,8 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
-    private func open(_ location: Location) {
-        Task { await pane.open(location) }
+    private func open(_ location: Location, fromRowID: String? = nil) {
+        Task { await pane.open(location, fromRowID: fromRowID) }
     }
     private func choose(_ mode: FilesPickerMode) {
         pane.query = ""
@@ -1024,9 +1178,37 @@ struct PaneView: View {
         default: return base(row).fileURL(for: row)?.deletingLastPathComponent()
         }
     }
-    private func canSend(_ row: Entry) -> Bool {
-        guard selectable(row), row.placeRole != .unavailable, other.message == nil, !other.busy else { return false }
-        return SendRule.allows(other.location, sourceFolder: sourceFolder(row), origin: base(row))
+    private func sendTargets(for row: Entry) -> [SendTarget] {
+        guard selectable(row), row.placeRole != .unavailable else { return [] }
+        let folder = sourceFolder(row)
+        let origin = base(row)
+        return targets.filter { target in
+            target.pane.message == nil && !target.pane.busy
+                && SendRule.allows(target.pane.location, sourceFolder: folder, origin: origin)
+        }
+    }
+    private func restoreScroll(using proxy: ScrollViewProxy) {
+        guard let target = pane.pendingScrollTarget, !pane.busy else { return }
+        guard pane.listed.contains(where: { $0.id == target.rowID }) else { return }
+        pane.consumePendingScrollTarget(target.token)
+        let anchor: UnitPoint = target.highlight ? .center : .top
+        proxy.scrollTo(target.rowID, anchor: anchor)
+        DispatchQueue.main.async {
+            proxy.scrollTo(target.rowID, anchor: anchor)
+            if target.highlight {
+                withAnimation(.easeIn(duration: 0.15)) {
+                    highlightedRowID = target.rowID
+                }
+                highlightTask?.cancel()
+                highlightTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.45)) {
+                        if highlightedRowID == target.rowID { highlightedRowID = nil }
+                    }
+                }
+            }
+        }
     }
     private var canCreateTextFile: Bool {
         if local { return true }
@@ -1110,7 +1292,7 @@ struct PaneView: View {
     }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Menu {
                     // The main places first, above a divider.
                     Section {
@@ -1176,10 +1358,21 @@ struct PaneView: View {
                     Image(systemName: pane.selecting ? "checkmark.circle.fill" : "checkmark.circle")
                 }.accessibilityLabel(pane.selecting ? "Stop selecting in pane \(label)" : "Select items in pane \(label)")
                 .accessibilityIdentifier("select-mode-" + label)
-                Button {
-                    if let parent = pane.location.parent { open(parent) }
-                } label: { Image(systemName: "arrow.up") }.disabled(pane.location.parent == nil).accessibilityLabel("Parent folder")
+                Button { Task { await pane.goBack() } } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(!pane.canGoBack)
+                .accessibilityLabel("Back")
+                .accessibilityIdentifier("nav-back-" + label)
+                Button { Task { await pane.goToParent() } } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .disabled(pane.location.parent == nil)
+                .accessibilityLabel("Parent folder")
                 Menu {
+                    if pane.canGoForward {
+                        Button("Forward", systemImage: "chevron.right") { Task { await pane.goForward() } }
+                    }
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
                     if case let .share(server, path) = pane.location {
                         Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
@@ -1194,6 +1387,27 @@ struct PaneView: View {
                                     if key == order.key { Label(key.title + " · " + key.direction(reversed: order.reversed), systemImage: "checkmark") }
                                     else { Text(key.title) }
                                 }.accessibilityIdentifier("sort-\(key.rawValue)-" + label)
+                            }
+                            if !photoLocation {
+                                Divider()
+                                Toggle("Folders on top", isOn: Binding(
+                                    get: { pane.sortOrder.foldersFirst },
+                                    set: { pane.setFoldersFirst($0) }
+                                ))
+                                .accessibilityIdentifier("sort-folders-first-" + label)
+                            }
+                            Divider()
+                            Button(photoLocation ? "Use as default for Photos" : "Use as default for all folders",
+                                   systemImage: "checkmark.circle") {
+                                pane.applySortAsDefault(clearOverrides: true)
+                            }
+                            .accessibilityIdentifier("sort-set-default-" + label)
+                            if pane.hasFolderSortOverride {
+                                Button(photoLocation ? "Reset album to default" : "Reset folder to default",
+                                       systemImage: "arrow.uturn.backward") {
+                                    pane.resetFolderSort()
+                                }
+                                .accessibilityIdentifier("sort-reset-folder-" + label)
                             }
                         } label: { Label("Sort by", systemImage: "arrow.up.arrow.down") }
                     }
@@ -1261,113 +1475,132 @@ struct PaneView: View {
                     }
                 }.listStyle(.plain)
             } else {
-                List {
-                    if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
-                    if let info = pane.info { Text(info).font(.footnote) }
-                    if let place = currentPlace, pane.found == nil { placeHeader(place) }
-                    if pane.searching {
-                        HStack { Text("Searching subfolders…"); Spacer(); ProgressView() }.font(.footnote).foregroundStyle(.secondary)
-                    } else if let found = pane.found, !found.isEmpty {
-                        Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
-                                                             : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if pane.listed.isEmpty && !pane.searching { emptyRows }
-                    ForEach(pane.listed) { row in
-                        HStack {
-                            if pane.selecting && selectable(row) {
-                                Button { toggle(row.id) } label: {
-                                    Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
-                                }.accessibilityLabel("Select \(row.name)").buttonStyle(.borderless)
-                            }
-                            Button {
-                                if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
-                            } label: {
-                                HStack {
-                                    if row.isPhoto { PhotoThumbnail(id: row.id) }
-                                    else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row)) }
-                                    VStack(alignment: .leading) {
-                                        Text(row.name).foregroundStyle(.primary).lineLimit(2)
-                                        if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
-                                    }
-                                    Spacer()
-                                    if downloading == row.id { ProgressView() }
-                                    else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
-                                    if row.isFolder { Image(systemName: "chevron.right").font(.caption) }
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
-                        }.contextMenu {
-                            if canSend(row) {
-                                Button("Send to " + other.location.addressText, systemImage: "paperplane") { send([row]) }
-                            }
-                            if !row.isFolder && selectable(row) && row.placeRole != .unavailable {
-                                Button("Share", systemImage: "square.and.arrow.up") { share(row) }
-                            }
-                            if row.placeRole != .unavailable {
-                                Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
-                            }
-                            if canEditText(row) {
-                                Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
-                            }
-                            if let folder = home(row) {
-                                Button("Show in folder", systemImage: "folder") { open(folder) }
-                            } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
-                                if role == .savedFolder || role == .unavailable {
-                                    Button("Rename in list", systemImage: "pencil") {
-                                        if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
-                                    }
-                                    Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
-                                        places.remove(row, from: place)
-                                    }
+                ScrollViewReader { proxy in
+                    List {
+                        if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
+                        if let info = pane.info { Text(info).font(.footnote) }
+                        if let place = currentPlace, pane.found == nil { placeHeader(place) }
+                        if pane.searching {
+                            HStack { Text("Searching subfolders…"); Spacer(); ProgressView() }.font(.footnote).foregroundStyle(.secondary)
+                        } else if let found = pane.found, !found.isEmpty {
+                            Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
+                                                                 : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if pane.listed.isEmpty && !pane.searching { emptyRows }
+                        ForEach(pane.listed) { row in
+                            HStack {
+                                if pane.selecting && selectable(row) {
+                                    Button { toggle(row.id) } label: {
+                                        Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                                    }.accessibilityLabel("Select \(row.name)").buttonStyle(.borderless)
                                 }
-                            } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
-                                Button("Rename", systemImage: "pencil") {
-                                    renaming = row
-                                }
+                                Button {
+                                    if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
+                                } label: {
+                                    HStack {
+                                        if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name) }
+                                        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row)) }
+                                        VStack(alignment: .leading) {
+                                            Text(row.name).foregroundStyle(.primary).lineLimit(2)
+                                            if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
+                                        }
+                                        Spacer()
+                                        if downloading == row.id { ProgressView() }
+                                        else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
+                                        if row.isFolder { Image(systemName: "chevron.right").font(.caption) }
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
                             }
-                            if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-                                Button("Delete…", systemImage: "trash", role: .destructive) {
-                                    deleteTargets = pane.deleteTargets(forContextRow: row)
-                                }
-                            }
-                            if writesNext(to: row) {
-                                if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
-                                    Menu("Export 3D model", systemImage: "cube.transparent") {
-                                        ForEach(SCADExportFormat.allCases) { format in
-                                            Button(format.menuTitle) { exportSCAD(row, format) }
+                            .id(row.id)
+                            .listRowBackground(Color.teal.opacity(highlightedRowID == row.id ? 0.16 : 0))
+                            .onAppear { pane.rowAppeared(row.id) }
+                            .onDisappear { pane.rowDisappeared(row.id) }
+                            .contextMenu {
+                                let destinations = sendTargets(for: row)
+                                if destinations.count == 1, let only = destinations.first {
+                                    Button("Send to " + only.pane.location.addressText, systemImage: "paperplane") { send([row], only.pane) }
+                                } else if destinations.count > 1 {
+                                    Menu("Send to", systemImage: "paperplane") {
+                                        ForEach(destinations) { target in
+                                            Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
+                                                send([row], target.pane)
+                                            }
                                         }
                                     }
                                 }
-                                if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
-                                    Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
+                                if !row.isFolder && selectable(row) && row.placeRole != .unavailable {
+                                    Button("Share", systemImage: "square.and.arrow.up") { share(row) }
                                 }
-                                if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
-                                    Button("Extract with password…") { archivePassword = ""; decrypting = row }
+                                if row.placeRole != .unavailable {
+                                    Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
                                 }
-                                Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
+                                if canEditText(row) {
+                                    Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
+                                }
+                                if let folder = home(row) {
+                                    Button("Show in folder", systemImage: "folder") { open(folder) }
+                                } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
+                                    if role == .savedFolder || role == .unavailable {
+                                        Button("Rename in list", systemImage: "pencil") {
+                                            if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
+                                        }
+                                        Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
+                                            places.remove(row, from: place)
+                                        }
+                                    }
+                                } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
+                                    Button("Rename", systemImage: "pencil") {
+                                        renaming = row
+                                    }
+                                }
+                                if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
+                                    Button("Delete…", systemImage: "trash", role: .destructive) {
+                                        deleteTargets = pane.deleteTargets(forContextRow: row)
+                                    }
+                                }
+                                if writesNext(to: row) {
+                                    if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
+                                        Menu("Export 3D model", systemImage: "cube.transparent") {
+                                            ForEach(SCADExportFormat.allCases) { format in
+                                                Button(format.menuTitle) { exportSCAD(row, format) }
+                                            }
+                                        }
+                                    }
+                                    if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
+                                        Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
+                                    }
+                                    if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
+                                        Button("Extract with password…") { archivePassword = ""; decrypting = row }
+                                    }
+                                    Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
+                                }
+                            }
+                        }
+                        if case .photos(.some) = pane.location, !pane.photosComplete {
+                            if pane.query.isEmpty {
+                                Button { Task { await pane.loadMorePhotos() } } label: {
+                                    HStack {
+                                        Text("Show more photos")
+                                        if pane.loadingMore { Spacer(); ProgressView() }
+                                    }
+                                }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
+                            } else {
+                                // A search covers the whole folder, so the rest of it is loaded first.
+                                Button { Task { await pane.loadAllPhotos() } } label: {
+                                    HStack {
+                                        Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
+                                        if pane.loadingMore { Spacer(); ProgressView() }
+                                    }
+                                }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
                             }
                         }
                     }
-                    if case .photos(.some) = pane.location, !pane.photosComplete {
-                        if pane.query.isEmpty {
-                            Button { Task { await pane.loadMorePhotos() } } label: {
-                                HStack {
-                                    Text("Show more photos")
-                                    if pane.loadingMore { Spacer(); ProgressView() }
-                                }
-                            }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
-                        } else {
-                            // A search covers the whole folder, so the rest of it is loaded first.
-                            Button { Task { await pane.loadAllPhotos() } } label: {
-                                HStack {
-                                    Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
-                                    if pane.loadingMore { Spacer(); ProgressView() }
-                                }
-                            }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
-                        }
-                    }
+                    .listStyle(.plain)
+                    .onAppear { restoreScroll(using: proxy) }
+                    .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
+                    .onDisappear { highlightTask?.cancel() }
                 }
-                .listStyle(.plain)
             }
             Divider()
             HStack(spacing: 16) {
@@ -1470,10 +1703,10 @@ struct PaneView: View {
         }
         if row.isFolder {
             if let place = currentPlace {
-                if let next = places.location(for: row, in: place) { open(next) }
+                if let next = places.location(for: row, in: place) { open(next, fromRowID: row.id) }
             } else if photosTop {
-                if let folder = PhotoFolder(entry: row) { open(.photos(folder)) }
-            } else { open(pane.location.subdirectory(row.name)) }
+                if let folder = PhotoFolder(entry: row) { open(.photos(folder), fromRowID: row.id) }
+            } else { open(pane.location.subdirectory(row.name), fromRowID: row.id) }
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
             openArchive(row, at: url)
         } else if photoLocation || archiveLocation || isShare || pane.location.fileURL(for: row) != nil {
@@ -1525,7 +1758,8 @@ struct PaneView: View {
     // An archive opens like a folder; one still in iCloud downloads first.
     private func openArchive(_ row: Entry, at url: URL, from folder: Location? = nil) {
         let parent = folder ?? pane.location
-        guard row.inCloud else { open(.archive(ArchiveRef(url: url, parent: parent), "")); return }
+        let sourceRowID = folder == nil ? row.id : nil
+        guard row.inCloud else { open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID); return }
         downloading = row.id
         Task {
             defer { downloading = nil }
@@ -1534,7 +1768,7 @@ struct PaneView: View {
                     try? Files.fm.startDownloadingUbiquitousItem(at: url)
                     try Files.read(url) { _ in }
                 }.value
-                open(.archive(ArchiveRef(url: url, parent: parent), ""))
+                open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID)
             } catch {
                 pane.info = "Couldn’t download \(row.name). \(error.localizedDescription)"
             }

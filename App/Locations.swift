@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Photos
 
@@ -248,6 +249,69 @@ enum Location {
             return false
         }
     }
+    // Canonical, persistent key identifying this exact container across tabs and relaunches.
+    var navigationKey: String {
+        switch self {
+        case let .folder(_, url):
+            return "folder:" + url.standardizedFileURL.resolvingSymlinksInPath().path
+        case let .place(place):
+            return "place:" + place.rawValue
+        case let .share(server, path):
+            return "share:\(server.host.lowercased())/\(server.name.lowercased())\(Share.pathKey(path))"
+        case let .photos(folder):
+            return "photos:" + (folder?.id ?? "root")
+        case let .archive(ref, inner):
+            return "archive:\(ref.url.standardizedFileURL.resolvingSymlinksInPath().path)#\(inner)"
+        case let .selectedFiles(grants):
+            return "selected:" + (grants.first?.url.standardizedFileURL.resolvingSymlinksInPath().path ?? "")
+        }
+    }
+    // Infers the row ID inside `parent` that leads toward `self`, so tapping Parent or a breadcrumb
+    // can scroll straight back to the folder you just left even after an app relaunch.
+    @MainActor func childRowID(inside parent: Location) -> String? {
+        switch (self, parent) {
+        case let (.folder(_, childURL), .folder(_, parentURL)):
+            return PaneSpot.path(from: parentURL, to: childURL)?.first
+        case let (.folder(grant, childURL), .place(place)):
+            if Files.samePath(grant.url, Location.documents) { return Location.documents.path }
+            if let saved = Places.shared.savedID(for: grant, in: place) { return "saved:" + saved }
+            if let root = Places.shared.root(place),
+               let first = PaneSpot.path(from: root.url, to: childURL)?.first {
+                return root.url.appendingPathComponent(first).path
+            }
+            return nil
+        case let (.share(childServer, childPath), .share(parentServer, parentPath)):
+            guard childServer === parentServer
+                    || (childServer.host.caseInsensitiveCompare(parentServer.host) == .orderedSame
+                        && childServer.name.caseInsensitiveCompare(parentServer.name) == .orderedSame) else {
+                return nil
+            }
+            let childParts = childPath.split(separator: "/").map(String.init)
+            let parentParts = parentPath.split(separator: "/").map(String.init)
+            guard childParts.count > parentParts.count else { return nil }
+            for i in 0..<parentParts.count where childParts[i].caseInsensitiveCompare(parentParts[i]) != .orderedSame {
+                return nil
+            }
+            return childParts[parentParts.count]
+        case let (.archive(childRef, childInner), .archive(parentRef, parentInner)):
+            guard Files.samePath(childRef.url, parentRef.url) else { return nil }
+            let prefix = parentInner.isEmpty ? "" : parentInner + "/"
+            guard childInner.hasPrefix(prefix), childInner.count > prefix.count else { return nil }
+            guard let next = childInner.dropFirst(prefix.count).split(separator: "/").first else { return nil }
+            return prefix + next
+        case let (.archive(ref, _), _):
+            if ref.parent.sameContainer(as: parent) {
+                if case .place = parent { return ref.url.path }
+                if case .selectedFiles = parent { return ref.url.absoluteString }
+                return ref.name
+            }
+            return ref.parent.childRowID(inside: parent)
+        case let (.photos(folder?), .photos(nil)):
+            return folder.id
+        default:
+            return nil
+        }
+    }
 }
 
 struct Entry: Identifiable {
@@ -333,26 +397,32 @@ enum SortKey: String, CaseIterable {
 struct ListOrder: Equatable {
     var key: SortKey
     var reversed = false
+    var foldersFirst = true
 
-    init(key: SortKey, reversed: Bool = false) {
+    init(key: SortKey, reversed: Bool = false, foldersFirst: Bool = true) {
         self.key = key
         self.reversed = reversed
+        self.foldersFirst = foldersFirst
     }
     init(stored: String?, fallback: ListOrder) {
         let parts = (stored ?? "").split(separator: ".").map(String.init)
         if let first = parts.first, let key = SortKey(rawValue: first) {
+            let flags = Set(parts.dropFirst())
             self.key = key
-            self.reversed = parts.dropFirst().first == "reversed"
+            self.reversed = flags.contains("reversed")
+            self.foldersFirst = !flags.contains("mixed")
         } else {
             self = fallback
         }
     }
-    var stored: String { key.rawValue + (reversed ? ".reversed" : "") }
+    var stored: String {
+        key.rawValue + (reversed ? ".reversed" : "") + (foldersFirst ? "" : ".mixed")
+    }
 
-    // Folders stay on top. Missing dates or sizes go last; ties fall back to the name.
+    // Keeps folders on top unless foldersFirst is turned off. Missing dates or sizes go last; ties fall back to the name.
     func sorted(_ rows: [Entry]) -> [Entry] {
         rows.sorted { a, b in
-            if a.isFolder != b.isFolder { return a.isFolder }
+            if foldersFirst && a.isFolder != b.isFolder { return a.isFolder }
             if let first = precedes(a, b) { return first }
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
@@ -376,6 +446,113 @@ struct ListOrder: Equatable {
         case (.some, .none): return true
         case (.none, .some): return false
         case (.none, .none): return nil
+        }
+    }
+}
+
+// Persists both the shared default sort (inherited by all panes and newly opened tabs)
+// and per-folder sort overrides across launches.
+@MainActor
+final class SortStore: ObservableObject {
+    static let shared = SortStore()
+    nonisolated static let defaultFileKey = "sortStore.defaultFile.v1"
+    nonisolated static let defaultPhotoKey = "sortStore.defaultPhoto.v1"
+    nonisolated static let foldersKey = "sortStore.folders.v1"
+    private static let maxStoredFolders = 500
+
+    private struct FolderRecord: Codable {
+        let key: String
+        let order: String
+    }
+
+    private let defaults: UserDefaults
+    @Published private(set) var defaultFileSort: ListOrder
+    @Published private(set) var defaultPhotoSort: ListOrder
+    @Published private(set) var revision = UUID()
+    private var records: [FolderRecord] = []
+    private var byKey: [String: ListOrder] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        defaultFileSort = ListOrder(stored: defaults.string(forKey: Self.defaultFileKey), fallback: ListOrder(key: .name))
+        defaultPhotoSort = ListOrder(stored: defaults.string(forKey: Self.defaultPhotoKey), fallback: ListOrder(key: .date))
+        if let data = defaults.data(forKey: Self.foldersKey),
+           let decoded = try? JSONDecoder().decode([FolderRecord].self, from: data) {
+            records = decoded
+            for item in decoded {
+                let fallback = item.key.hasPrefix("photos:") ? defaultPhotoSort : defaultFileSort
+                byKey[item.key] = ListOrder(stored: item.order, fallback: fallback)
+            }
+        }
+    }
+
+    func hasDefault(isPhotos: Bool) -> Bool {
+        defaults.string(forKey: isPhotos ? Self.defaultPhotoKey : Self.defaultFileKey) != nil
+    }
+
+    func order(for location: Location, fallback: ListOrder? = nil) -> ListOrder {
+        if let saved = byKey[location.navigationKey] { return saved }
+        if let fallback { return fallback }
+        if case .photos = location { return defaultPhotoSort }
+        return defaultFileSort
+    }
+
+    func hasFolderOverride(for location: Location) -> Bool {
+        byKey[location.navigationKey] != nil
+    }
+
+    func setOrder(_ order: ListOrder, for location: Location) {
+        let key = location.navigationKey
+        byKey[key] = order
+        records.removeAll { $0.key == key }
+        records.append(FolderRecord(key: key, order: order.stored))
+        if records.count > Self.maxStoredFolders {
+            let overflow = records.count - Self.maxStoredFolders
+            for dropped in records.prefix(overflow) { byKey.removeValue(forKey: dropped.key) }
+            records.removeFirst(overflow)
+        }
+        persistFolders()
+        revision = UUID()
+    }
+
+    func applyAsDefault(_ order: ListOrder, isPhotos: Bool, clearOverrides: Bool) {
+        if isPhotos {
+            defaultPhotoSort = order
+            defaults.set(order.stored, forKey: Self.defaultPhotoKey)
+        } else {
+            defaultFileSort = order
+            defaults.set(order.stored, forKey: Self.defaultFileKey)
+        }
+        if clearOverrides {
+            records.removeAll { isPhotos ? $0.key.hasPrefix("photos:") : !$0.key.hasPrefix("photos:") }
+            byKey = byKey.filter { isPhotos ? !$0.key.hasPrefix("photos:") : $0.key.hasPrefix("photos:") }
+            persistFolders()
+        }
+        revision = UUID()
+    }
+
+    func resetFolder(_ location: Location) {
+        let key = location.navigationKey
+        guard byKey.removeValue(forKey: key) != nil else { return }
+        records.removeAll { $0.key == key }
+        persistFolders()
+        revision = UUID()
+    }
+
+    func resetAll() {
+        defaults.removeObject(forKey: Self.defaultFileKey)
+        defaults.removeObject(forKey: Self.defaultPhotoKey)
+        defaults.removeObject(forKey: Self.foldersKey)
+        defaultFileSort = ListOrder(key: .name)
+        defaultPhotoSort = ListOrder(key: .date)
+        records.removeAll()
+        byKey.removeAll()
+        revision = UUID()
+    }
+
+    private func persistFolders() {
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: Self.foldersKey)
         }
     }
 }

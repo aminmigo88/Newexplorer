@@ -10,10 +10,39 @@
 | 0.15.0 | Incoming file preview & archive browsing, interactive storage review with largest files, SHA-256/MD5 checksums in Info, plain-text/config/G-code editor, and file-manager bug sweep. |
 | 0.16.0 | OpenSCAD (`.scad`) 3D B-Rep viewer, **3D \| Code** switch, Customizer parameter controls, and export to `.step`, `.stp`, and `.stl`. |
 | 0.17.0 | Consolidated to `main` at `0.17.33` (build 33): live transfer speed and ETA; bidirectional SMB throughput test & read-size comparison; app-folder alias detection and rename UI; Milestone 1 (Option A) credit-aware pipelined `libsmb2`/`AMSMB2` + batched Apple CommonCrypto AES-CMAC/CCM signing and selectable `Pipelined (Fast)` / `Legacy (8 MiB)` SMB engine; Build 32 27-bug codebase audit sweep; Build 33 offline GFM Markdown viewer with horizontally scrollable tables and **Preview \| Raw** toggle. |
-| 0.18.0 (planned) | Milestone 2 (Option B): pure-Rust `vdavid/smb2` engine plugged into `SMBBackend` as a selectable engine option. |
-| 0.19.0 (planned) | Milestone 3 (Option C Hybrid): standard WebDAV client in NewExplorer with optional capability-detected fast extensions for a tiny portable Rust Windows `.exe` companion. |
+| 0.18.0 | Preserved folder navigation & scroll position (Back/Forward/Parent/breadcrumbs), color-coded file-type icon cards & bottom-right thumbnail type badges, persistent per-folder & global default sorting (`Folders on top` toggle, apply as default, reset folder), plus quick wins (keep screen awake during transfers/speed tests/ops, one-tap Copy speed report, Paste-to-Verify checksums in Info, and multi-tab **Send to** target menu). |
+| 0.19.0 (planned) | Milestone 2 (Option B): pure-Rust `vdavid/smb2` engine plugged into `SMBBackend` as a selectable engine option. |
+| 0.20.0 (planned) | Milestone 3 (Option C Hybrid): standard WebDAV client in NewExplorer with optional capability-detected fast extensions for a tiny portable Rust Windows `.exe` companion. |
 
 ## Current work
+
+### Build 34 (0.18.34) · Navigation state preservation, file-type icons & preview badges, persistent sorting, and quick wins (`dev/build34`)
+
+Branched from `main` (`840cfd1`) per owner approval of the `0.18.34` roadmap.
+
+- **Preserved folder navigation & scroll state (`App/Locations.swift`, `App/Browser.swift`)**:
+  - Added canonical `Location.navigationKey` and `Location.childRowID(inside:)` across local folders, On My iPhone/iCloud Drive places, SMB shares, archives, and Photos folders so returning to a parent or ancestor via **Back (`‹`)**, **Parent (`↑`)**, or address-bar breadcrumbs restores the exact folder row even after a cold relaunch.
+  - Added per-pane Back/Forward navigation history (`canGoBack`, `canGoForward`, `goBack()`, `goForward()`, `goToParent()`), per-folder `FolderNavigationState` (`anchorID` + `photoLimit`), visible top-row tracking (`rowAppeared`/`rowDisappeared`), `ScrollViewReader` scroll restoration in `PaneView`, and a subtle teal row highlight flash when returning up from a child folder or archive.
+  - Added a compact **Back (`‹`)** button beside **Parent (`↑`)** (keeping `arrow.up` / `"Parent folder"` identifiers intact for UI tests) and **Forward** inside the `⋯` menu when available.
+- **Color-coded file-type icons + bottom-right thumbnail type badges (`App/Thumbnails.swift`, `App/Views.swift`, `App/Browser.swift`)**:
+  - Added `FileTypeStyle`, `FileIcon.style(for:isFolder:)`, `FileTypeIconView` (36×36 tinted rounded card with colored SF Symbol + extension tag pill for Markdown, OpenSCAD, STEP/IGES, STL/3MF/OBJ, DXF, G-code/CNC, archives, PDF, media, spreadsheets/presentations/docs, config/JSON/YAML/CFG, shell scripts, installers/IPA, source code, and generic extensions), and `PreviewTypeBadge` (15×15 corner badge with system-background ring).
+  - Updated `FileThumbnail` and `PhotoThumbnail` (`name:` passed from `PaneView`) to render `FileTypeIconView` when no preview thumbnail is available and overlay `PreviewTypeBadge` at the bottom-right corner (`offset(x: 2, y: 2)`) whenever a thumbnail preview is displayed (e.g., photo vs purple play badge for videos, red PDF badge, teal ruler badge for DXF). Kept `FileIcon.symbol(for:isFolder:)` unchanged for backwards compatibility.
+- **Persistent files/folders sorting (`App/Locations.swift`, `App/Browser.swift`)**:
+  - Extended `ListOrder` with `foldersFirst: Bool = true` (backwards-compatible `.mixed` suffix in stored strings).
+  - Added `@MainActor SortStore` (`UserDefaults`-backed global file/photo defaults + LRU-capped 500 per-folder overrides with Combine `$revision` fan-out so all open panes and tabs stay synchronized live).
+  - Updated `Pane` and `PaneView`'s **Sort by** menu with per-folder persistence across launches/tabs, **Folders on top** toggle, **Use as default for all folders** (or **for Photos**) so newly added tabs and folders inherit the default, and **Reset folder to default** when a folder has a custom override.
+- **Quick Wins (`App/TransferCenter.swift`, `App/Views.swift`, `App/Info.swift`, `App/Browser.swift`)**:
+  - **Keep screen awake**: Added reference-counted `ScreenWakeLock` (`UIApplication.shared.isIdleTimerDisabled`, persisted under `keepScreenAwake.v1`, default on, toggle in ⚙︎ menu) automatically acquired during `TransferCenter` transfers, `ShareSpeedSheet` SMB/LAN tests, and `ExplorerView` long-running `working` actions (scans, archives, SCAD export).
+  - **One-tap Copy report**: Added `ShareSpeedSheet.formattedReport(...)` and **Copy report** button (with checkmark confirmation) copying version, share, engine, upload/download throughput, SHA-256 status, request timings, and raw LAN results.
+  - **Paste-to-Verify Checksum**: Added `ChecksumMatch`, `MediaInfo.verifyChecksum(_:sha256:md5:)` (handling raw hex, uppercase, `SHA256.txt` `"<hash>  filename"` lines, labeled strings, and spaced/colon hex), and live Paste-to-Verify UI inside `InfoView`'s Checksums section.
+  - **Smart "Send to" picker in Tab Mode**: Passed all other open tabs (`SendTarget`) into `PaneView`; keeps a single one-tap `"Send to <address>"` button when 1 destination is eligible and shows a `Menu("Send to")` listing every eligible tab when 2+ destinations are available.
+- **Regression coverage (`Tests/Build34Tests.swift`, `Tests/BatchOneTests.swift`, `Tests/TransferTests.swift`)**:
+  - Added 8 unit tests covering navigation keys/child inference, `Pane` scroll anchor + Back/Forward/Parent restoration, `FileIcon.style` + legacy symbols, `ListOrder` `foldersFirst` serialization, `SortStore` per-folder persistence + global default + live multi-tab sync + reset, `MediaInfo.verifyChecksum` formats, `ScreenWakeLock` reference counting + persistence, and `ShareSpeedSheet.formattedReport`.
+- **Simulator results**: Pending CI run on `dev/build34`.
+- **Package validation**: Pending CI IPA build on `dev/build34`.
+- **Physical device check (next step — pending)**:
+  - Install `Newexplorer-v0.18.34-unsigned.ipa` via KravaSigner on iPhone 17 Pro Max (iOS 27.2.1).
+  - Verify scroll preservation & highlight when descending into folders/archives and pressing **Back (`‹`)**, **Parent (`↑`)**, or breadcrumbs; verify file-type icon cards and bottom-right preview badges on photos, videos, PDFs, and DXF files; verify per-folder sort persistence, **Folders on top**, and **Use as default for all folders** across relaunches and new tabs; verify **Keep screen awake** toggle in ⚙︎, **Copy report** in SMB speed test, **Paste-to-Verify** checksums in ⓘ Info, and **Send to** menu with 3+ tabs open in Tab Mode.
 
 ### Build 33 (0.17.33) · Consolidated `0.17.x` release merged to `main` & repository cleanup
 
