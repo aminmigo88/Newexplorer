@@ -767,17 +767,18 @@ struct ExplorerView: View {
                 .padding(.horizontal, 8)
                 if tabMode {
                     // Both panes stay loaded, so each tab keeps its folder and scroll position.
+                    // Inactive tabs move off-screen inside the clipped ZStack so their accessibility
+                    // elements never overlap or intercept hit-testing on the active pane.
+                    let hiddenOffset = max(geo.size.width, 1000) + 100
                     ZStack {
-                        pane(first, label: "A").opacity(activeTab == 0 ? 1 : 0).allowsHitTesting(activeTab == 0)
-                            .accessibilityHidden(activeTab != 0)
-                        pane(second, label: "B").opacity(activeTab == 1 ? 1 : 0).allowsHitTesting(activeTab == 1)
-                            .accessibilityHidden(activeTab != 1)
+                        tabPane(first, label: "A", visible: activeTab == 0, hiddenOffset: hiddenOffset)
+                        tabPane(second, label: "B", visible: activeTab == 1, hiddenOffset: hiddenOffset)
                         ForEach(tabs.entries) { entry in
-                            let visible = activeTab == entry.index
-                            pane(entry.pane, label: String(entry.index + 1))
-                                .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+                            tabPane(entry.pane, label: String(entry.index + 1), visible: activeTab == entry.index, hiddenOffset: hiddenOffset)
                         }
-                    }.disabled(working)
+                    }
+                    .clipped()
+                    .disabled(working)
                 } else {
                     let layout = geo.size.width > geo.size.height ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
                     layout {
@@ -944,6 +945,15 @@ struct ExplorerView: View {
         [SendTarget(id: "A", label: "Tab 1", pane: first),
          SendTarget(id: "B", label: "Tab 2", pane: second)]
         + tabs.entries.map { SendTarget(id: String($0.index + 1), label: "Tab \($0.index + 1)", pane: $0.pane) }
+    }
+
+    private func tabPane(_ model: Pane, label: String, visible: Bool, hiddenOffset: CGFloat) -> some View {
+        pane(model, label: label)
+            .opacity(visible ? 1 : 0)
+            .offset(x: visible ? 0 : hiddenOffset)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .zIndex(visible ? 1 : 0)
     }
 
     private func pane(_ model: Pane, label: String) -> some View {

@@ -26,11 +26,13 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(tab1), app.debugDescription)
         tab1.tap()
         XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+        XCTAssertFalse(selectA.isHittable, app.debugDescription)
 
         let tab0 = app.buttons["tab-0"]
         XCTAssertTrue(waitUntilHittable(tab0), app.debugDescription)
         tab0.tap()
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertFalse(selectB.isHittable, app.debugDescription)
 
         mode.tap()
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
