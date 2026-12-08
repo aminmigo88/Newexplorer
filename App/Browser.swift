@@ -948,15 +948,12 @@ struct ExplorerView: View {
     }
 
     private func tabPane(_ model: Pane, label: String, visible: Bool, hiddenOffset: CGFloat) -> some View {
-        // Avoid `.accessibilityHidden(!visible)` here: passing `false` on iOS 26 un-hides
-        // icon-only Button child Images with a nil accessibility parent, breaking hit-testing.
-        // Moving inactive panes off-screen inside the clipped ZStack keeps them non-hittable
-        // while preserving SwiftUI pane identity and scroll state.
+        // Keep inactive panes off-screen inside the clipped ZStack without toggling
+        // opacity, allowsHitTesting, or accessibilityHidden: on iOS 26 SwiftUI, transitioning
+        // those modifiers from hidden to visible re-wraps icon-only Buttons around orphaned
+        // child Images (parent == nil), breaking hit-testing on the active tab.
         pane(model, label: label)
-            .opacity(visible ? 1 : 0)
             .offset(x: visible ? 0 : hiddenOffset)
-            .allowsHitTesting(visible)
-            .zIndex(visible ? 1 : 0)
     }
 
     private func pane(_ model: Pane, label: String) -> some View {
