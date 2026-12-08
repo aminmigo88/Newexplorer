@@ -1,6 +1,54 @@
 import XCTest
 
 final class LocationChoiceTests: XCTestCase {
+    func testWorkspaceChromeKeepsBothPaneActionsReachable() {
+        let app = XCUIApplication()
+        app.launch()
+        let mode = app.buttons["view-mode"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 15), app.debugDescription)
+        // Avoid -tabMode/-activeTab launch arguments: NSArgumentDomain overrides @AppStorage writes.
+        if mode.label == "Show both panes" {
+            mode.tap()
+        }
+        defer {
+            if mode.exists && mode.label == "Show both panes" && mode.isHittable {
+                mode.tap()
+            }
+        }
+        let selectA = app.buttons["select-mode-A"]
+        let selectB = app.buttons["select-mode-B"]
+        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+
+        mode.tap()
+        let tab1 = app.buttons["tab-1"]
+        XCTAssertTrue(waitUntilHittable(tab1), app.debugDescription)
+        tab1.tap()
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+        XCTAssertFalse(selectA.isHittable, app.debugDescription)
+
+        let tab0 = app.buttons["tab-0"]
+        XCTAssertTrue(waitUntilHittable(tab0), app.debugDescription)
+        tab0.tap()
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertFalse(selectB.isHittable, app.debugDescription)
+
+        mode.tap()
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+    }
+
+    private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if element.exists && element.isHittable { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < deadline
+        return element.exists && element.isHittable
+    }
+
     func testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand() {
         let app = XCUIApplication()
         app.resetAuthorizationStatus(for: .photos)

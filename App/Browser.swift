@@ -695,18 +695,22 @@ struct ExplorerView: View {
         GeometryReader { geo in
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(.teal)
-                    Text("Newexplorer").font(.title2.bold())
+                    Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
+                    Text("NewExplorer").font(.headline.weight(.semibold))
                     Spacer()
                     if working { ProgressView() }
                     Button { showingUSB = true } label: {
                         Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
-                            .foregroundStyle(usbBridge.connectedPeer != nil ? .green : (usbBridge.isRunning ? .teal : .accentColor))
+                            .foregroundStyle(usbBridge.connectedPeer != nil ? .green : (usbBridge.isRunning ? Seaglass.accent : .secondary))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("USB Cable Mode")
                     .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(tabMode ? "Show both panes" : "Show one pane with tabs")
                     .accessibilityIdentifier("view-mode")
@@ -755,21 +759,26 @@ struct ExplorerView: View {
                                 catch { notice = error.localizedDescription }
                             }
                         }.disabled(transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running)
-                    } label: { Image(systemName: "gearshape") }.disabled(working)
-                }.padding(.horizontal, 16)
+                    } label: { Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.disabled(working)
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 4)
+                .seaglassSurface()
+                .padding(.horizontal, 8)
                 if tabMode {
                     // Both panes stay loaded, so each tab keeps its folder and scroll position.
+                    // Inactive tabs move off-screen inside the clipped ZStack so their accessibility
+                    // elements never overlap or intercept hit-testing on the active pane.
+                    let hiddenOffset = max(geo.size.width, 1000) + 100
                     ZStack {
-                        pane(first, label: "A").opacity(activeTab == 0 ? 1 : 0).allowsHitTesting(activeTab == 0)
-                            .accessibilityHidden(activeTab != 0)
-                        pane(second, label: "B").opacity(activeTab == 1 ? 1 : 0).allowsHitTesting(activeTab == 1)
-                            .accessibilityHidden(activeTab != 1)
+                        tabPane(first, label: "A", visible: activeTab == 0, hiddenOffset: hiddenOffset)
+                        tabPane(second, label: "B", visible: activeTab == 1, hiddenOffset: hiddenOffset)
                         ForEach(tabs.entries) { entry in
-                            let visible = activeTab == entry.index
-                            pane(entry.pane, label: String(entry.index + 1))
-                                .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+                            tabPane(entry.pane, label: String(entry.index + 1), visible: activeTab == entry.index, hiddenOffset: hiddenOffset)
                         }
-                    }.disabled(working)
+                    }
+                    .clipped()
+                    .disabled(working)
                 } else {
                     let layout = geo.size.width > geo.size.height ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
                     layout {
@@ -816,7 +825,8 @@ struct ExplorerView: View {
                 }
             }.padding(.vertical, 6)
         }
-        .tint(.teal)
+        .background(Seaglass.canvas.ignoresSafeArea())
+        .tint(Seaglass.accent)
         .onChange(of: working) { _, isWorking in
             if isWorking {
                 if workingWakeToken == nil { workingWakeToken = wakeLock.acquire() }
@@ -935,6 +945,15 @@ struct ExplorerView: View {
         [SendTarget(id: "A", label: "Tab 1", pane: first),
          SendTarget(id: "B", label: "Tab 2", pane: second)]
         + tabs.entries.map { SendTarget(id: String($0.index + 1), label: "Tab \($0.index + 1)", pane: $0.pane) }
+    }
+
+    private func tabPane(_ model: Pane, label: String, visible: Bool, hiddenOffset: CGFloat) -> some View {
+        // Keep inactive panes off-screen inside the clipped ZStack without toggling
+        // opacity, allowsHitTesting, or accessibilityHidden: on iOS 26 SwiftUI, transitioning
+        // those modifiers from hidden to visible re-wraps icon-only Buttons around orphaned
+        // child Images (parent == nil), breaking hit-testing on the active tab.
+        pane(model, label: label)
+            .offset(x: visible ? 0 : hiddenOffset)
     }
 
     private func pane(_ model: Pane, label: String) -> some View {
@@ -1662,11 +1681,12 @@ struct PaneView: View {
                     // A bigger icon with a visible border, so it reads as a button.
                     HStack(spacing: 3) {
                         Image(systemName: pane.location.symbol).font(.title3)
+                        Text(label).font(.caption2.weight(.bold)).monospacedDigit()
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 1))
+                    .background(Seaglass.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     .contentShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .menuOrder(.fixed)
@@ -1776,7 +1796,8 @@ struct PaneView: View {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
-            }.padding(10)
+            }.padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Seaglass.accent.opacity(0.055))
             Divider()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -1869,7 +1890,7 @@ struct PaneView: View {
                                 }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
                             }
                             .id(row.id)
-                            .listRowBackground(Color.teal.opacity(highlightedRowID == row.id ? 0.16 : 0))
+                            .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : 0))
                             .onAppear { pane.rowAppeared(row.id) }
                             .onDisappear { pane.rowDisappeared(row.id) }
                             .contextMenu {
@@ -1953,6 +1974,7 @@ struct PaneView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
                     .onDisappear { highlightTask?.cancel() }
@@ -1971,8 +1993,9 @@ struct PaneView: View {
             }.font(.subheadline.weight(.semibold)).padding(10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
+        .background(Seaglass.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.10)).allowsHitTesting(false) }
         .padding(.horizontal, 6)
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active, photoLocation, !pane.busy,

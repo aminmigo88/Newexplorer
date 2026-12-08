@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.39 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.40 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens http://127.0.0.1:8089 in your browser.

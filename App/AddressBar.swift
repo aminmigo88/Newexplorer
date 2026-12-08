@@ -157,9 +157,8 @@ struct PaneTabs: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity)
-            .background(selected ? AnyShapeStyle(.background) : AnyShapeStyle(.quaternary),
-                        in: UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10))
-            .overlay(UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10).stroke(selected ? Color.teal : .clear))
+            .background(selected ? Seaglass.accent.opacity(0.14) : Seaglass.panel, in: Capsule())
+            .overlay { Capsule().strokeBorder(selected ? Seaglass.accent : Color.secondary.opacity(0.2)).allowsHitTesting(false) }
         }
         .buttonStyle(.plain)
         .foregroundStyle(selected ? .primary : .secondary)

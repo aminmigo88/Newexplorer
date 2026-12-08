@@ -17,6 +17,49 @@
 
 ## Current work
 
+### Build 40 (1.0.40) · Seaglass and Silverline (`dev/build40-ui`, Draft [PR #37](https://github.com/aminmigo88/Newexplorer/pull/37))
+
+Approved visual update on `dev/build40-ui` from Build 39 `59bb797`. Preserves pane identity, action handlers, transfer status, USB pairing, tray entry points and browser element IDs.
+
+- **Visual & chrome changes (`2577615`, `App/Seaglass.swift`, `App/Browser.swift`, `App/AddressBar.swift`, `App/TransferCenter.swift`, `Companion/src/web_ui.html`)**:
+  - **iPhone Seaglass workspace**: Added adaptive `Seaglass` palette (`accent`, `canvas`, `panel` supporting light + charcoal/champagne dark mode) and `.seaglassSurface()` modifier (`.regularMaterial` falling back to opaque `Seaglass.panel` when Reduce Transparency is enabled), frosted top toolbar with `44×44` hit targets (`.contentShape(Rectangle())` added in `faad68e`) and `TransferBar` strip, capsule `PaneTabs`, tinted pane header pill with pane label, and continuous 16 pt rounded pane panels.
+  - **Windows Silverline companion dashboard**: Updated `Companion/src/web_ui.html` with adaptive light/dark palette (`--on-accent`, `#1559aa` light / `#e2c999` dark champagne), `<nav class="tabs">` with inline SVG icons, 218 px sidebar layout on wide displays (`@media (min-width: 1000px)`), and compact stacked narrow layout (`@media (max-width: 600px)`), preserving all existing DOM IDs and event bindings.
+  - Synced `1.0.40` / build `40` across `Scripts/generate_project.py`, `Newexplorer.xcodeproj/project.pbxproj`, `Scripts/package_ipa.py`, `.github/workflows/simulator.yml` (`Newexplorer-v1.0.40-unsigned` and `newexplorer-companion-v1.0.40-windows-x86_64`), `App/USBBridge.swift`, `Companion/Cargo.{toml,lock}`, `Companion/src/main.rs`, and `README.md`.
+- **Simulator failure triage & fixes (`faad68e`, `96f7856`, `1b0c585`, `dcabee5`)**:
+  - Initial Build 40 CI run (`48056282034` on `2577615`) failed in `LocationChoiceTests/testWorkspaceChromeKeepsBothPaneActionsReachable()` because `app.launchArguments += ["-tabMode", "NO", "-activeTab", "0"]` pinned those keys in Foundation's read-only `NSArgumentDomain`, masking every `@AppStorage("tabMode")` and `@AppStorage("activeTab")` write during the test (`faad68e` removed those launch arguments, normalized initial split-pane state with `defer` teardown restore, and added hittability waits).
+  - Unblocking tab switching exposed a real iOS 26 SwiftUI tab-mode hit-testing bug in `ExplorerView` (`App/Browser.swift`): keeping inactive tabs in the same `ZStack` coordinates with `.opacity(0)` / `.allowsHitTesting(false)` / `.accessibilityHidden(true)` left overlapping accessibility elements on screen, and transitioning `.opacity(0 → 1)` / `.allowsHitTesting(false → true)` / `.accessibilityHidden(true → false)` caused iOS 26 SwiftUI to re-wrap the three bare-icon header buttons (`select-mode-*`, `nav-back-*`, `arrow.up`) around orphaned child `Image` accessibility nodes (`parentAccessibilityElement = nil`), making `isHittable` return `false` on the active tab (verified via `SimulatorTests.xcresult` binary element snapshots and screen recording).
+  - Fixed via `ExplorerView.tabPane(_:label:visible:hiddenOffset:)` (`dcabee5`), isolating inactive panes purely by translating them off-screen (`offset(x: max(geo.size.width, 1000) + 100)`) inside a `.clipped()` `ZStack` — preserving SwiftUI pane identity, folder state, and scroll position without opacity/hit-test/accessibility state transitions. Strengthened `testWorkspaceChromeKeepsBothPaneActionsReachable()` to assert both that active-tab controls are hittable and inactive-tab controls are non-hittable across Tab 1, Tab 0, and split-pane return.
+- **Host Rust Companion tests (`RUSTFLAGS="-D warnings"`, source `dcabee5`)**:
+  - Linux VM: **17/17 PASS** (`0` warnings, `0.16 s`).
+  - macOS-15 ([branch run 48077308528](https://github.com/aminmigo88/Newexplorer/actions/runs/48077308528) & [PR #37 run 48077326671](https://github.com/aminmigo88/Newexplorer/actions/runs/48077326671)): **17/17 PASS** (`0` warnings, `0.30 s` / `0.39 s`).
+  - Windows (`windows-latest`, branch run `48077308528` & PR #37 run `48077326671`): **17/17 PASS** (`0` warnings, `0.15 s` / `0.22 s`), compiled standalone `newexplorer-companion.exe` with `-D warnings`.
+- **Simulator results (source `dcabee5`, zero compiler warnings in Build 40 touched Swift/Rust files)**:
+  - [Branch run 48077308528](https://github.com/aminmigo88/Newexplorer/actions/runs/48077308528): **PASS** (`25m 12s`) across **162** tests (`157/157` unit PASS, `3` UI PASS including `testWorkspaceChromeKeepsBothPaneActionsReachable()` in `13.53 s`, `1` expected failure `testSystemFilesPickerDeliversSingleFile()`, `0` skipped, `0` unexpected/blocking failures; non-blocking known simulator Photos indexing warning on `LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()`).
+  - [Draft PR #37 run 48077326671](https://github.com/aminmigo88/Newexplorer/actions/runs/48077326671) ([Draft PR #37](https://github.com/aminmigo88/Newexplorer/pull/37), stacked `dev/build40-ui` → `dev/build38`): **PASS** (`26m 33s`), `companion-windows` **PASS** (`17/17`), `tests` **PASS** (same non-blocking known simulator Photos warning on `testPhotoFoldersViewerSwipeInfoSendAndArchives()`).
+- **Package validation (independently downloaded & verified from branch run `48077308528`, source `dcabee5`)**:
+  - **iOS unsigned IPA** — Artifact [`Newexplorer-v1.0.40-unsigned`](https://github.com/aminmigo88/Newexplorer/actions/runs/48077308528/artifacts/16178190615) (ID `16178190615`): `Newexplorer-v1.0.40-unsigned.ipa`, **`18,549,400` bytes**, SHA-256 `358bc86afa1004dfde8e793e413a0b418f007a0726f36cd264bf6245b5b9f67a`.
+    - Verified: ZIP integrity OK (`37` entries, zero `_CodeSignature`), `SHA256.txt` match OK, `CFBundleShortVersionString = 1.0.40`, `CFBundleVersion = 40`, custom `BUNDLE_ID` secret embedded, `UIFileSharingEnabled = true`, `LSSupportsOpeningDocumentsInPlace = true`, `NSAllowsLocalNetworking = true`, all 3 permission usage descriptions present, `Assets.car` and `ThirdPartyNotices.txt` present, embedded frameworks `['AMSMB2.framework']` only (`1,088,240` bytes arm64 Mach-O), and main arm64 Mach-O binary (`57,587,096` bytes) contains all verified Build 40 + Build 39/38/37/36 markers (`Seaglass`, `seaglassSurface`, `SeaglassSurface`, `Show one pane with tabs`, `tabPane`, `NewExplorer`, `readPOSIXChunk`, `runChunkWithRetry`, `USBBridgeService`, `USBModeSheet`, `USBReverseTunnel`, `WebDAVSession`, `X-NewExplorer-Companion`, `nx_smb_client_new`, `smb2 0.43.4`).
+  - **Windows portable Zero-CLI Companion** — Artifact [`newexplorer-companion-v1.0.40-windows-x86_64`](https://github.com/aminmigo88/Newexplorer/actions/runs/48077308528/artifacts/16173504315) (ID `16173504315`): `newexplorer-companion.exe`, **`571,904` bytes**, SHA-256 `a09ffc7d7fcaafa4aa8e41465777b9e40be295027e036a6914eaae08a63a3f7e`.
+    - Verified: `SHA256.txt` match OK, valid PE32+ x86_64 header (`MZ` / `PE\0\0` / machine `0x8664` / optional magic `0x020B`), and all 15 verified markers (`1.0.40`, `NewExplorerCompanion/1.0.40`, `Companion views`, `--on-accent`, `#1559aa`, `#e2c999`, `grid-template-columns: 218px`, `Shell_NotifyIconW`, `NX-REV 1`, `/_nx_ui/save-from-iphone`, `/_nx_ui/download-zip`, `X-NewExplorer-Companion`, `/_nx/v1/`, `BCryptGenRandom`, `Upload file handle is closed.`).
+- **Open issues**:
+  - Before merging PR #34–#37 to `main`, revert the `.github/workflows/simulator.yml` artifact `if:` gate back to `github.ref == 'refs/heads/main'` only.
+  - The Build 39 physical retest (3.02 GB transfer both directions + cancellation) remains outstanding and can be verified directly on Build 40 (which includes all Build 39 fixes).
+#### Physical-device results for Build 40
+
+Amine confirmed both Photos checks on 8 December 2026 using NewExplorer 1.0.40 on his iPhone 17 Pro Max running iOS 27.2.1.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Browse Photos → Others in Pane B | **PASS** | Amine’s device screenshot shows multiple photo filenames and thumbnails loaded in split view. |
+| View, swipe and send a photo to Pane A | **PASS** | Amine confirmed he could open a photo, swipe to the next one, use **Send to Pane A**, and open the local copy in Pane A. |
+
+The iOS 26.2 simulator run timed out waiting for a second photo in Others before reaching the viewer and send steps. The physical-device passes cover the two checks above. Archive operations and VoiceOver focus on inactive tabs are outside these results.
+
+- **Remaining physical-device checks**
+  - Use the matching Windows companion 1.0.40 (artifact ID `16173504315`) for the USB checks.
+  - Verify Seaglass iPhone UI in portrait, landscape, split-pane ↔ tab switching (preserving folder & scroll position), large Dynamic Type text, light/dark mode, and Reduce Transparency; verify Silverline Windows Companion dashboard in wide sidebar and narrow layouts in light/dark mode.
+  - Verify USB pairing, folder picking, the multi-GB (`3.02 GB`) transfer in both directions (confirming it passes the Build 38 `2 GB / 66%` mark cleanly with matching SHA-256), and mid-transfer cancellation preserving destination files with zero `.NX-` leftovers. Keep Draft PR #37 in draft until owner approval.
+
 ### Build 39 (1.0.39) · Bidirectional Wired USB-C Mode, Zero-CLI Windows Companion & >2 GB Transfer Fix (`dev/build38`)
 
 Owner approved both USB directions with zero-CLI Windows UX initially as `1.0.38` (build `38`) on `dev/build38` (stacked cleanly on `dev/build37`, keeping PR #34 and PR #35 untouched in draft), tested `1.0.38` on physical hardware, reported the >2 GB upload stall, and requested bumping the fix release cleanly to **`1.0.39` (build `39`)** for both the iOS IPA and Windows `.exe` (`621d39f`).
