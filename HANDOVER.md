@@ -44,8 +44,19 @@ Approved visual update on `dev/build40-ui` from Build 39 `59bb797`. Preserves pa
 - **Open issues**:
   - Before merging PR #34–#37 to `main`, revert the `.github/workflows/simulator.yml` artifact `if:` gate back to `github.ref == 'refs/heads/main'` only.
   - The Build 39 physical retest (3.02 GB transfer both directions + cancellation) remains outstanding and can be verified directly on Build 40 (which includes all Build 39 fixes).
-- **Physical device check (next step — pending)**:
-  - Install `Newexplorer-v1.0.40-unsigned.ipa` (artifact ID `16178190615`) via KravaSigner on iPhone 17 Pro Max (`iOS 27.2.1`) and replace `newexplorer-companion.exe` on Windows with `1.0.40` (artifact ID `16173504315`).
+#### Physical-device results for Build 40
+
+Amine confirmed both Photos checks on 8 December 2026 using NewExplorer 1.0.40 on his iPhone 17 Pro Max running iOS 27.2.1.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Browse Photos → Others in Pane B | **PASS** | Amine’s device screenshot shows multiple photo filenames and thumbnails loaded in split view. |
+| View, swipe and send a photo to Pane A | **PASS** | Amine confirmed he could open a photo, swipe to the next one, use **Send to Pane A**, and open the local copy in Pane A. |
+
+The iOS 26.2 simulator run timed out waiting for a second photo in Others before reaching the viewer and send steps. The physical-device passes cover the two checks above. Archive operations and VoiceOver focus on inactive tabs are outside these results.
+
+- **Remaining physical-device checks**
+  - Use the matching Windows companion 1.0.40 (artifact ID `16173504315`) for the USB checks.
   - Verify Seaglass iPhone UI in portrait, landscape, split-pane ↔ tab switching (preserving folder & scroll position), large Dynamic Type text, light/dark mode, and Reduce Transparency; verify Silverline Windows Companion dashboard in wide sidebar and narrow layouts in light/dark mode.
   - Verify USB pairing, folder picking, the multi-GB (`3.02 GB`) transfer in both directions (confirming it passes the Build 38 `2 GB / 66%` mark cleanly with matching SHA-256), and mid-transfer cancellation preserving destination files with zero `.NX-` leftovers. Keep Draft PR #37 in draft until owner approval.
 
