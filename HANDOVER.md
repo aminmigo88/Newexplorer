@@ -17,6 +17,10 @@
 
 ## Current work
 
+### Build 40 (1.0.40) · Seaglass and Silverline
+
+Approved visual update on `dev/build40-ui` from Build 39 `59bb797`. Preserve pane identity, action handlers, transfer status, USB pairing, tray entry points and browser element IDs. Verify portrait, landscape, tab switching, large text, light/dark and Reduce Transparency. On hardware check USB pairing, folder picking, a multi-GB transfer in both directions and cancellation. The Build 39 physical retest remains outstanding in this handover.
+
 ### Build 39 (1.0.39) · Bidirectional Wired USB-C Mode, Zero-CLI Windows Companion & >2 GB Transfer Fix (`dev/build38`)
 
 Owner approved both USB directions with zero-CLI Windows UX initially as `1.0.38` (build `38`) on `dev/build38` (stacked cleanly on `dev/build37`, keeping PR #34 and PR #35 untouched in draft), tested `1.0.38` on physical hardware, reported the >2 GB upload stall, and requested bumping the fix release cleanly to **`1.0.39` (build `39`)** for both the iOS IPA and Windows `.exe` (`621d39f`).

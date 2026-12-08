@@ -6,31 +6,34 @@
 <title>NewExplorer Companion — USB &amp; LAN</title>
 <style>
 :root {
-  --bg: #f4f6f8;
+  color-scheme: light dark;
+  --on-accent: white;
+  --bg: #f0f1f3;
   --surface: #ffffff;
-  --surface2: #eef2f6;
-  --border: #d8e0e8;
-  --text: #111827;
-  --muted: #64748b;
-  --accent: #0d9488;
-  --accent-hover: #0f766e;
-  --accent-soft: rgba(13, 148, 136, 0.12);
+  --surface2: #f1f2f4;
+  --border: #d4d7dc;
+  --text: #202329;
+  --muted: #535e6a;
+  --accent: #1559aa;
+  --accent-hover: #104887;
+  --accent-soft: #dae8fa;
   --danger: #dc2626;
   --warn: #d97706;
   --ok: #16a34a;
-  --radius: 12px;
+  --radius: 14px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f1419;
-    --surface: #171e26;
-    --surface2: #1f2933;
-    --border: #2c3846;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #14b8a6;
-    --accent-hover: #2dd4bf;
-    --accent-soft: rgba(20, 184, 166, 0.16);
+    --on-accent: #221e18;
+    --bg: #191a1c;
+    --surface: #242528;
+    --surface2: #303134;
+    --border: #47484d;
+    --text: #f4f2ed;
+    --muted: #c4c2bd;
+    --accent: #e2c999;
+    --accent-hover: #eedab4;
+    --accent-soft: #474036;
     --danger: #ef4444;
     --warn: #f59e0b;
     --ok: #22c55e;
@@ -99,8 +102,8 @@ header {
   font-weight: 600;
 }
 .tab.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-soft);
+  color: var(--accent);
   border-color: var(--accent);
 }
 button {
@@ -115,7 +118,7 @@ button {
   font-weight: 500;
 }
 button:hover:not(:disabled) { border-color: var(--accent); }
-button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 button.danger { color: var(--danger); border-color: rgba(220,38,38,.4); }
 button:disabled { opacity: .45; cursor: default; }
@@ -316,7 +319,7 @@ aside {
   position: fixed;
   bottom: 20px;
   right: 20px;
-  background: #111827;
+  background: #202329;
   color: #fff;
   padding: 10px 16px;
   border-radius: 10px;
@@ -371,6 +374,38 @@ aside {
   .workspace { flex-direction: column; }
   aside { width: 100%; border-right: none; border-bottom: 1px solid var(--border); max-height: 200px; }
 }
+
+.tab { display: inline-flex; align-items: center; gap: 8px; }
+.tab svg { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.brand { letter-spacing: -.025em; }
+.file-table td:nth-child(3) { font-variant-numeric: tabular-nums; }
+.check-box { color: white; }
+.photo-card.selected .check-box { color: var(--on-accent); }
+@media (min-width: 1000px) {
+  body { display: grid; grid-template-columns: 218px minmax(0,1fr); align-items: start; }
+  header { flex-direction: column; align-items: stretch; flex-wrap: nowrap; height: 100vh; overflow: auto; padding: 27px 12px 16px; background: var(--bg); border: 0; border-right: 1px solid var(--border); }
+  .brand { padding: 0 8px; font-size: 18px; line-height: 1.25; }
+  .tabs { flex-direction: column; margin: 7px 0 0; gap: 3px; }
+  .tab { border-color: transparent; padding: 10px 11px; text-align: left; }
+  .tab.active { border-color: transparent; }
+  .status-pill { order: 1; margin-top: auto; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  main { min-height: 100vh; background: var(--surface); min-width: 0; }
+  .workspace { min-height: 100vh; }
+  aside { width: clamp(150px,16vw,220px); background: var(--surface2); }
+  .content { padding: 24px clamp(16px,2vw,32px); }
+  .center-card { align-self: flex-start; margin-top: clamp(32px,12vh,120px); }
+  .settings-grid { align-content: start; }
+}
+@media (max-width: 600px) {
+  header { gap: 7px; padding: 9px 12px; position: static; }
+  .tabs { margin-left: 0; flex-wrap: wrap; gap: 4px; }
+  .tab { font-size: 12px; padding: 8px; }
+  .content { padding: 12px; }
+  .toolbar input[type="text"] { min-width: 0; flex-basis: 100%; }
+  .pin-row { flex-wrap: wrap; }
+  .file-table th, .file-table td { padding: 7px 4px; overflow-wrap: anywhere; }
+}
 </style>
 </head>
 <body>
@@ -380,11 +415,11 @@ aside {
     <span>NewExplorer Companion</span>
   </div>
   <span id="usbStatusPill" class="status-pill">Checking USB…</span>
-  <div class="tabs">
-    <button class="tab active" data-tab="photos">Photos (USB)</button>
-    <button class="tab" data-tab="files">iPhone Files (USB)</button>
-    <button class="tab" data-tab="pc">Windows PC &amp; Settings</button>
-  </div>
+  <nav class="tabs" aria-label="Companion views">
+    <button class="tab active" data-tab="photos"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-5 4 3 3-4 5 6"/></svg>Photos (USB)</button>
+    <button class="tab" data-tab="files"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>iPhone Files (USB)</button>
+    <button class="tab" data-tab="pc"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M12 18v3m-5 0h10"/></svg>Windows PC &amp; Settings</button>
+  </nav>
 </header>
 
 <main id="mainArea">

@@ -1,6 +1,22 @@
 import XCTest
 
 final class LocationChoiceTests: XCTestCase {
+    func testWorkspaceChromeKeepsBothPaneActionsReachable() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-tabMode", "NO", "-activeTab", "0"]
+        app.launch()
+        let mode = app.buttons["view-mode"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["usb-mode-button"].isHittable)
+        mode.tap()
+        app.buttons["tab-1"].tap()
+        XCTAssertTrue(app.buttons["select-mode-B"].isHittable)
+        app.buttons["tab-0"].tap()
+        XCTAssertTrue(app.buttons["select-mode-A"].isHittable)
+        mode.tap()
+        XCTAssertTrue(app.buttons["select-mode-B"].isHittable)
+    }
+
     func testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand() {
         let app = XCUIApplication()
         app.resetAuthorizationStatus(for: .photos)
