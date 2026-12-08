@@ -19,7 +19,7 @@ enum SlicedThreeMF {
 
     /// Plate numbers that have G-code (`Metadata/plate_<n>.gcode`), lowest first.
     static func plates(_ url: URL) -> [Int] {
-        guard let archive = try? Archive(url: url, accessMode: .read) else { return [] }
+        guard let archive = openArchive(url) else { return [] }
         return plates(in: archive)
     }
 
@@ -62,8 +62,9 @@ enum SlicedThreeMF {
 
     /// The slicer's picture of the (first) plate, scaled down to `maxPixels`; nil when there is none.
     static func embeddedPicture(_ url: URL, maxPixels: CGFloat) -> UIImage? {
-        guard let archive = try? Archive(url: url, accessMode: .read) else { return nil }
-        var best: (rank: Int, entry: Entry)?
+        guard let archive = openArchive(url) else { return nil }
+        // ZIPFoundation's Entry, not the app's file-list Entry.
+        var best: (rank: Int, entry: ZIPFoundation.Entry)?
         for entry in archive where entry.type == .file && entry.uncompressedSize <= maxPictureBytes {
             guard let rank = pictureRank(entry.path) else { continue }
             if best == nil || rank < best!.rank { best = (rank, entry) }
@@ -101,8 +102,15 @@ enum SlicedThreeMF {
         }
     }
 
-    private static func entry(in archive: Archive, path: String) -> Entry? {
+    private static func entry(in archive: Archive, path: String) -> ZIPFoundation.Entry? {
         archive[path] ?? archive["/" + path]
+    }
+
+    /// The throwing initializer; the failable one is deprecated in ZIPFoundation.
+    private static func openArchive(_ url: URL) -> Archive? {
+        let archive: Archive
+        do { archive = try Archive(url: url, accessMode: .read) } catch { return nil }
+        return archive
     }
 
     /// `n` from `<prefix><n><suffix>` (letter case ignored, a leading "/" allowed).

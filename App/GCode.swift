@@ -337,7 +337,7 @@ enum GCodeFileLoader {
             let document = try PlainTextFile.load(url)
             return Loaded(document: document, model: GCodeDocument.parse(document.text), partialCode: false)
         }
-        return try Files.read(url) { item in
+        return try Files.read(url) { item -> Loaded in
             let handle = try FileHandle(forReadingFrom: item)
             defer { try? handle.close() }
             var stream = GCodeStream()

@@ -230,7 +230,11 @@ final class BackgroundTransfer {
     private func beginGracePeriod() {
         guard useGracePeriod, grace == .invalid else { return }
         grace = UIApplication.shared.beginBackgroundTask(withName: "NewExplorer transfer") { [weak self] in
-            MainActor.assumeIsolated { self?.endGracePeriod() }
+            // iOS calls this on the main thread when the grace period runs out.
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.endGracePeriod()
+            }
         }
     }
 
