@@ -1815,9 +1815,12 @@ mod tests {
         let session = ("Cookie", cookie.as_str());
         let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[], b"");
         assert_eq!(code, 403, "status (which holds the LAN token) needs the dashboard cookie");
+        // The WebDAV server stores the canonical root (/private/var on macOS, \\?\C:\ on Windows), so compare
+        // with what it holds before the attempt.
+        let root_before = bridge_root.read().unwrap().clone();
         let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/config", &[("Content-Type", "text/plain")], br#"{"shared_root":"/"}"#);
         assert_eq!(code, 403, "another website can't change the shared folder");
-        assert_eq!(*bridge_root.read().unwrap(), dir);
+        assert_eq!(*bridge_root.read().unwrap(), root_before);
         let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session, ("Origin", "https://evil.example")], b"");
         assert_eq!(code, 403);
         let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session, ("Sec-Fetch-Site", "cross-site")], b"");
