@@ -23,6 +23,11 @@ use crate::protocol::{
 
 pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Rotate persistent HTTP/1.1 connections periodically so no single `usbmuxd` or TCP socket
+/// accumulates gigabytes of state without refreshing onto a clean channel.
+pub(crate) const MAX_KEEPALIVE_REQUESTS: u64 = 32;
+pub(crate) const MAX_KEEPALIVE_BYTES: u64 = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub enum AuthMode {
     Token(String),
@@ -134,11 +139,13 @@ fn handle_connection(
     uploads: Arc<UploadManager>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
 
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut requests_served: u64 = 0;
+    let mut bytes_transferred: u64 = 0;
 
     loop {
         let head = match read_request_head(&mut reader) {
@@ -170,7 +177,12 @@ fn handle_connection(
             }
         };
 
-        let keep_alive = head.wants_keep_alive();
+        requests_served = requests_served.saturating_add(1);
+        let req_body_len = head.content_length().unwrap_or(0);
+        let keep_alive = head.wants_keep_alive()
+            && requests_served < MAX_KEEPALIVE_REQUESTS
+            && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
+
         if !is_authorized(&head, &config.auth) {
             // Drain small unauthenticated bodies or close connection cleanly.
             let www_auth = match &config.auth {
@@ -195,7 +207,9 @@ fn handle_connection(
             break;
         }
 
-        let cont = dispatch_request(&head, &mut reader, &mut writer, &config, &uploads, keep_alive)?;
+        let (cont, payload_bytes) =
+            dispatch_request(&head, &mut reader, &mut writer, &config, &uploads, keep_alive)?;
+        bytes_transferred = bytes_transferred.saturating_add(payload_bytes);
         if !cont || !keep_alive {
             break;
         }
@@ -262,7 +276,7 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-/// Returns `Ok(true)` if the connection can stay open for keep-alive reuse.
+/// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
     reader: &mut BufReader<TcpStream>,
@@ -270,7 +284,7 @@ fn dispatch_request(
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
-) -> io::Result<bool> {
+) -> io::Result<(bool, u64)> {
     // Fast Companion extensions under `/_nx/v1/`
     if head.path.starts_with("/_nx/v1/") {
         if !config.fast_extensions {
@@ -283,7 +297,7 @@ fn dispatch_request(
                 false,
                 &[],
             )?;
-            return Ok(false);
+            return Ok((false, 0));
         }
         return handle_fast_api(head, reader, writer, config, uploads, keep_alive);
     }
@@ -309,12 +323,12 @@ fn dispatch_request(
                 ));
             }
             write_simple_response(writer, 200, "OK", "text/plain", b"", keep_alive, &extra)?;
-            Ok(keep_alive)
+            Ok((keep_alive, 0))
         }
         "PROPFIND" => {
             let _ = read_small_body(reader, head);
             handle_propfind(head, writer, config, keep_alive)?;
-            Ok(keep_alive)
+            Ok((keep_alive, 0))
         }
         "GET" | "HEAD" => {
             let _ = read_small_body(reader, head);
@@ -335,7 +349,7 @@ fn dispatch_request(
                 )?,
                 Err(e) => write_fs_error(writer, e, keep_alive)?,
             }
-            Ok(keep_alive)
+            Ok((keep_alive, 0))
         }
         "DELETE" => {
             let _ = read_small_body(reader, head);
@@ -351,7 +365,7 @@ fn dispatch_request(
                 )?,
                 Err(e) => write_fs_error(writer, e, keep_alive)?,
             }
-            Ok(keep_alive)
+            Ok((keep_alive, 0))
         }
         "MOVE" | "COPY" => {
             let _ = read_small_body(reader, head);
@@ -365,7 +379,7 @@ fn dispatch_request(
                     keep_alive,
                     &[],
                 )?;
-                return Ok(keep_alive);
+                return Ok((keep_alive, 0));
             };
             let dest_path = extract_destination_path(dest_hdr);
             let overwrite = head
@@ -388,7 +402,7 @@ fn dispatch_request(
                 }
                 Err(e) => write_fs_error(writer, e, keep_alive)?,
             }
-            Ok(keep_alive)
+            Ok((keep_alive, 0))
         }
         _ => {
             write_simple_response(
@@ -400,7 +414,7 @@ fn dispatch_request(
                 false,
                 &[],
             )?;
-            Ok(false)
+            Ok((false, 0))
         }
     }
 }
@@ -412,7 +426,7 @@ fn handle_fast_api(
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
-) -> io::Result<bool> {
+) -> io::Result<(bool, u64)> {
     let sub = &head.path["/_nx/v1/".len()..];
 
     if head.method == "GET" && sub == "caps" {
@@ -434,7 +448,7 @@ fn handle_fast_api(
             keep_alive,
             &[],
         )?;
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "GET" && sub == "list" {
@@ -473,7 +487,7 @@ fn handle_fast_api(
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "GET" && sub == "stat" {
@@ -519,7 +533,7 @@ fn handle_fast_api(
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "GET" && sub == "measure" {
@@ -543,7 +557,7 @@ fn handle_fast_api(
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "GET" && sub == "search" {
@@ -594,7 +608,7 @@ fn handle_fast_api(
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "POST" && sub == "upload/init" {
@@ -610,7 +624,7 @@ fn handle_fast_api(
                 keep_alive,
                 &[],
             )?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         };
         let Some(JsonVal::Str(path)) = obj.get("path") else {
             write_simple_response(
@@ -622,7 +636,7 @@ fn handle_fast_api(
                 keep_alive,
                 &[],
             )?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         };
         let size = match obj.get("size") {
             Some(JsonVal::Int(n)) if *n >= 0 => *n as u64,
@@ -636,7 +650,7 @@ fn handle_fast_api(
                     keep_alive,
                     &[],
                 )?;
-                return Ok(keep_alive);
+                return Ok((keep_alive, 0));
             }
         };
         let overwrite = matches!(obj.get("overwrite"), Some(JsonVal::Bool(true)));
@@ -660,7 +674,7 @@ fn handle_fast_api(
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     if let Some(rest) = sub.strip_prefix("upload/") {
@@ -691,7 +705,7 @@ fn handle_fast_api(
                 }
                 Err(e) => write_fs_error(writer, e, keep_alive)?,
             }
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
 
         if head.method == "PUT" && !rest.contains('/') {
@@ -706,7 +720,7 @@ fn handle_fast_api(
                     false,
                     &[],
                 )?;
-                return Ok(false);
+                return Ok((false, 0));
             };
             let Some(chunk_len) = head.content_length() else {
                 write_simple_response(
@@ -718,14 +732,14 @@ fn handle_fast_api(
                     false,
                     &[],
                 )?;
-                return Ok(false);
+                return Ok((false, 0));
             };
             if head.expects_continue() {
                 writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 writer.flush()?;
             }
-            let write_res = uploads.write_chunk(id, offset, chunk_len, |file| {
-                stream_request_body(reader, head, Some(chunk_len), |bytes| file.write_all(bytes))
+            let write_res = uploads.write_chunk(id, offset, chunk_len, |write_slice| {
+                stream_request_body(reader, head, Some(chunk_len), |bytes| write_slice(bytes))
             });
             match write_res {
                 Ok(written) => {
@@ -739,11 +753,11 @@ fn handle_fast_api(
                         keep_alive,
                         &[],
                     )?;
-                    return Ok(keep_alive);
+                    return Ok((keep_alive, written));
                 }
                 Err(e) => {
                     write_fs_error(writer, e, false)?;
-                    return Ok(false);
+                    return Ok((false, 0));
                 }
             }
         }
@@ -760,7 +774,7 @@ fn handle_fast_api(
                 keep_alive,
                 &[],
             )?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
     }
 
@@ -773,7 +787,7 @@ fn handle_fast_api(
         keep_alive,
         &[],
     )?;
-    Ok(keep_alive)
+    Ok((keep_alive, 0))
 }
 
 fn handle_propfind(
@@ -848,19 +862,19 @@ fn handle_get_or_head(
     writer: &mut TcpStream,
     config: &ServerConfig,
     keep_alive: bool,
-) -> io::Result<bool> {
+) -> io::Result<(bool, u64)> {
     let (_, path) = match resolve_jailed_path(&config.current_root(), &head.path) {
         Ok(pair) => pair,
         Err(e) => {
             write_fs_error(writer, e, keep_alive)?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
     };
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) => {
             write_fs_error(writer, FsError::from(e), keep_alive)?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
     };
     if meta.file_type().is_symlink() {
@@ -869,7 +883,7 @@ fn handle_get_or_head(
             FsError::Forbidden("Symbolic links are unsupported.".to_string()),
             keep_alive,
         )?;
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
     if meta.is_dir() {
         write_simple_response(
@@ -881,7 +895,7 @@ fn handle_get_or_head(
             keep_alive,
             &[],
         )?;
-        return Ok(keep_alive);
+        return Ok((keep_alive, 0));
     }
 
     let file_size = meta.len();
@@ -899,7 +913,7 @@ fn handle_get_or_head(
                 keep_alive,
                 &[("Content-Range", content_range.as_str())],
             )?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
     };
 
@@ -917,14 +931,15 @@ fn handle_get_or_head(
         Ok(f) => f,
         Err(e) => {
             write_fs_error(writer, FsError::from(e), keep_alive)?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, 0));
         }
     };
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
 
-    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let eff_keep_alive = keep_alive && (head.method == "HEAD" || length < MAX_KEEPALIVE_BYTES);
+    let conn_hdr = if eff_keep_alive { "keep-alive" } else { "close" };
     let mut header_buf = format!(
         "{status_line}\r\nDate: {}\r\nLast-Modified: {modified}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {length}\r\nConnection: {conn_hdr}\r\n",
         format_http_date(SystemTime::now())
@@ -937,7 +952,7 @@ fn handle_get_or_head(
 
     if head.method == "HEAD" || length == 0 {
         writer.flush()?;
-        return Ok(keep_alive);
+        return Ok((eff_keep_alive, 0));
     }
 
     let mut buf = vec![0u8; 256 * 1024];
@@ -946,13 +961,13 @@ fn handle_get_or_head(
         let to_read = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..to_read])?;
         if n == 0 {
-            return Ok(false);
+            return Ok((false, length.saturating_sub(remaining)));
         }
         writer.write_all(&buf[..n])?;
         remaining -= n as u64;
     }
     writer.flush()?;
-    Ok(keep_alive)
+    Ok((eff_keep_alive, length))
 }
 
 fn handle_webdav_put(
@@ -961,12 +976,12 @@ fn handle_webdav_put(
     writer: &mut TcpStream,
     config: &ServerConfig,
     keep_alive: bool,
-) -> io::Result<bool> {
+) -> io::Result<(bool, u64)> {
     let (norm, target_path) = match resolve_jailed_path(&config.current_root(), &head.path) {
         Ok(pair) => pair,
         Err(e) => {
             write_fs_error(writer, e, false)?;
-            return Ok(false);
+            return Ok((false, 0));
         }
     };
     if norm == "/" || target_path.is_dir() {
@@ -979,7 +994,7 @@ fn handle_webdav_put(
             false,
             &[],
         )?;
-        return Ok(false);
+        return Ok((false, 0));
     }
     let Some(parent) = target_path.parent() else {
         write_simple_response(
@@ -991,7 +1006,7 @@ fn handle_webdav_put(
             false,
             &[],
         )?;
-        return Ok(false);
+        return Ok((false, 0));
     };
     if !parent.exists() {
         write_simple_response(
@@ -1003,7 +1018,7 @@ fn handle_webdav_put(
             false,
             &[],
         )?;
-        return Ok(false);
+        return Ok((false, 0));
     }
 
     let overwrite = head
@@ -1021,7 +1036,7 @@ fn handle_webdav_put(
             false,
             &[],
         )?;
-        return Ok(false);
+        return Ok((false, 0));
     }
 
     if head.expects_continue() {
@@ -1058,7 +1073,7 @@ fn handle_webdav_put(
                 false,
                 &[],
             );
-            return Ok(false);
+            return Ok((false, 0));
         }
     };
 
@@ -1075,14 +1090,14 @@ fn handle_webdav_put(
                 keep_alive,
                 &[],
             )?;
-            return Ok(keep_alive);
+            return Ok((keep_alive, written));
         }
     }
 
     if let Err(e) = replace_atomically(&staged, &target_path) {
         let _ = fs::remove_file(&staged);
         write_fs_error(writer, e, keep_alive)?;
-        return Ok(keep_alive);
+        return Ok((keep_alive, written));
     }
 
     let (code, reason) = if existed {
@@ -1100,7 +1115,7 @@ fn handle_webdav_put(
         keep_alive,
         &[("X-Bytes-Written", len_str.as_str())],
     )?;
-    Ok(keep_alive)
+    Ok((keep_alive, written))
 }
 
 fn extract_destination_path(dest: &str) -> String {
@@ -1430,6 +1445,67 @@ mod tests {
 
         let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/caps", &[], b"");
         assert_eq!(code, 404);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_alive_connection_rotates_after_request_budget() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Anonymous, true);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+
+        for i in 1..=MAX_KEEPALIVE_REQUESTS {
+            let req = format!(
+                "GET /_nx/v1/caps HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+
+            let mut hdr = String::new();
+            let mut content_len = 0usize;
+            let mut saw_keep_alive = false;
+            let mut saw_close = false;
+            loop {
+                let mut line = String::new();
+                let n = std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                assert!(n > 0, "Unexpected EOF on request {i}");
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap();
+                }
+                if lower.starts_with("connection:") {
+                    if lower.contains("keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                    if lower.contains("close") {
+                        saw_close = true;
+                    }
+                }
+                hdr.push_str(&line);
+            }
+            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "Unexpected status on request {i}: {hdr}");
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+
+            if i < MAX_KEEPALIVE_REQUESTS {
+                assert!(saw_keep_alive, "Expected keep-alive on request {i}");
+                assert!(!saw_close, "Unexpected close on request {i}");
+            } else {
+                assert!(saw_close, "Expected Connection: close on request {i}");
+            }
+        }
+
+        // Server must close cleanly right after the final rotated response.
+        let mut extra = [0u8; 1];
+        assert_eq!(reader.read(&mut extra).unwrap(), 0);
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

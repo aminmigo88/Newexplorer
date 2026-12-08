@@ -188,8 +188,8 @@ pub fn is_existing_instance_running(ui_port: u16) -> bool {
 
 fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<String> {
     let mut s = connect_device_port(transport, device_id, DEFAULT_IPHONE_USB_PORT).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
     s.write_all(b"GET /_nx_usb/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .ok()?;
     s.flush().ok()?;
@@ -217,29 +217,40 @@ fn usb_watcher_loop(
         UsbTransport::Loopback { .. } => 150,
         UsbTransport::Usbmuxd => 1200,
     };
+    let mut consecutive_ping_misses: u8 = 0;
     while !shutdown.load(Ordering::Relaxed) {
+        let prev = status.read().unwrap().clone();
         let next = match list_usb_devices(&cfg.transport) {
-            Err(UsbError::NoDriver(msg)) => UsbStatusSnapshot {
-                state: "no_driver".to_string(),
-                detail: msg,
-                device_id: None,
-                device_serial: None,
-                iphone_version: None,
-            },
-            Err(_) => UsbStatusSnapshot {
-                state: "waiting_for_iphone".to_string(),
-                detail: String::new(),
-                device_id: None,
-                device_serial: None,
-                iphone_version: None,
-            },
-            Ok(devices) if devices.is_empty() => UsbStatusSnapshot {
-                state: "waiting_for_iphone".to_string(),
-                detail: String::new(),
-                device_id: None,
-                device_serial: None,
-                iphone_version: None,
-            },
+            Err(UsbError::NoDriver(msg)) => {
+                consecutive_ping_misses = 0;
+                UsbStatusSnapshot {
+                    state: "no_driver".to_string(),
+                    detail: msg,
+                    device_id: None,
+                    device_serial: None,
+                    iphone_version: None,
+                }
+            }
+            Err(_) => {
+                consecutive_ping_misses = 0;
+                UsbStatusSnapshot {
+                    state: "waiting_for_iphone".to_string(),
+                    detail: String::new(),
+                    device_id: None,
+                    device_serial: None,
+                    iphone_version: None,
+                }
+            }
+            Ok(devices) if devices.is_empty() => {
+                consecutive_ping_misses = 0;
+                UsbStatusSnapshot {
+                    state: "waiting_for_iphone".to_string(),
+                    detail: String::new(),
+                    device_id: None,
+                    device_serial: None,
+                    iphone_version: None,
+                }
+            }
             Ok(devices) => {
                 // Prefer the first attached USB device that answers /_nx_usb/ping.
                 let mut found: Option<UsbStatusSnapshot> = None;
@@ -255,13 +266,28 @@ fn usb_watcher_loop(
                         break;
                     }
                 }
-                found.unwrap_or_else(|| UsbStatusSnapshot {
-                    state: "waiting_for_app".to_string(),
-                    detail: "Open USB Cable Mode in NewExplorer on your iPhone.".to_string(),
-                    device_id: Some(devices[0].device_id),
-                    device_serial: Some(devices[0].serial.clone()),
-                    iphone_version: None,
-                })
+                if let Some(conn) = found {
+                    consecutive_ping_misses = 0;
+                    conn
+                } else if prev.state == "connected"
+                    && prev
+                        .device_id
+                        .is_some_and(|id| devices.iter().any(|d| d.device_id == id))
+                    && consecutive_ping_misses < 2
+                {
+                    // Avoid flickering out of "connected" if a heavy transfer briefly delays ping.
+                    consecutive_ping_misses = consecutive_ping_misses.saturating_add(1);
+                    prev
+                } else {
+                    consecutive_ping_misses = 0;
+                    UsbStatusSnapshot {
+                        state: "waiting_for_app".to_string(),
+                        detail: "Open USB Cable Mode in NewExplorer on your iPhone.".to_string(),
+                        device_id: Some(devices[0].device_id),
+                        device_serial: Some(devices[0].serial.clone()),
+                        iphone_version: None,
+                    }
+                }
             }
         };
         *status.write().unwrap() = next;
@@ -354,16 +380,16 @@ fn reverse_worker_loop(
         }
         static ACTIVE_SPLICES: AtomicUsize = AtomicUsize::new(0);
         let dav_addr = cfg.local_dav_addr;
-        if ACTIVE_SPLICES.load(Ordering::Relaxed) < 32 {
+        if ACTIVE_SPLICES.load(Ordering::Relaxed) < 64 {
             ACTIVE_SPLICES.fetch_add(1, Ordering::SeqCst);
             thread::spawn(move || {
                 let _guard = SpliceGuard(&ACTIVE_SPLICES);
-                let _ = usb_stream.set_read_timeout(Some(Duration::from_secs(120)));
-                let _ = usb_stream.set_write_timeout(Some(Duration::from_secs(120)));
+                let _ = usb_stream.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = usb_stream.set_write_timeout(Some(Duration::from_secs(300)));
                 if let Ok(local) = TcpStream::connect_timeout(&dav_addr, Duration::from_secs(5)) {
                     let _ = local.set_nodelay(true);
-                    let _ = local.set_read_timeout(Some(Duration::from_secs(120)));
-                    let _ = local.set_write_timeout(Some(Duration::from_secs(120)));
+                    let _ = local.set_read_timeout(Some(Duration::from_secs(300)));
+                    let _ = local.set_write_timeout(Some(Duration::from_secs(300)));
                     splice_usb_and_tcp(usb_stream, local);
                 }
             });
@@ -383,40 +409,60 @@ fn splice_usb_and_tcp(mut usb_r: UsbStream, mut tcp_w: TcpStream) {
 
     let h = thread::spawn(move || {
         let mut buf = vec![0u8; SPLICE_BUF];
+        let mut had_error = false;
         loop {
             match tcp_r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if usb_w.write_all(&buf[..n]).is_err() {
+                        had_error = true;
                         break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => {
+                    had_error = true;
+                    break;
+                }
             }
         }
         let _ = usb_w.flush();
         if let Some(u) = usb_stop {
-            u.shutdown_both();
+            if had_error {
+                u.shutdown_both();
+            } else {
+                // Clean half-close so rotated Connection: close HTTP responses finish without RST.
+                u.shutdown_write();
+            }
         }
     });
 
     let mut buf = vec![0u8; SPLICE_BUF];
+    let mut had_error = false;
     loop {
         match usb_r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if tcp_w.write_all(&buf[..n]).is_err() {
+                    had_error = true;
                     break;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => {
+                had_error = true;
+                break;
+            }
         }
     }
     let _ = tcp_w.flush();
     if let Some(t) = tcp_stop {
-        let _ = t.shutdown(std::net::Shutdown::Both);
+        let mode = if had_error {
+            std::net::Shutdown::Both
+        } else {
+            std::net::Shutdown::Write
+        };
+        let _ = t.shutdown(mode);
     }
     let _ = h.join();
 }
@@ -1540,6 +1586,47 @@ mod tests {
         let rev_text = String::from_utf8_lossy(&rev_resp);
         assert!(rev_text.contains("200 OK"));
         assert!(rev_text.ends_with("Hello from Windows PC over USB!"));
+
+        // Verify reverse tunnel handles keep-alive rotation cleanly (half-close without RST) across
+        // 32 requests and immediately replenishes a fresh standby connection for request #33.
+        let (mut rev_conn2, _) = mock_rev_listener.accept().unwrap();
+        rev_conn2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader2 = BufReader::new(rev_conn2.try_clone().unwrap());
+        let mut g2 = String::new();
+        reader2.read_line(&mut g2).unwrap();
+        assert!(g2.starts_with("NX-REV 1 "));
+        rev_conn2.write_all(&[0x01]).unwrap();
+        for i in 1..=crate::server::MAX_KEEPALIVE_REQUESTS {
+            rev_conn2
+                .write_all(b"GET /pc-file.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer REVTOK\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            rev_conn2.flush().unwrap();
+            let mut cl = 0usize;
+            let mut saw_close = false;
+            loop {
+                let mut line = String::new();
+                let n = reader2.read_line(&mut line).unwrap();
+                assert!(n > 0, "Unexpected EOF over reverse tunnel on request {i}");
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    cl = v.trim().parse().unwrap();
+                }
+                if lower.starts_with("connection:") && lower.contains("close") {
+                    saw_close = true;
+                }
+            }
+            let mut body = vec![0u8; cl];
+            reader2.read_exact(&mut body).unwrap();
+            assert_eq!(body, b"Hello from Windows PC over USB!");
+            if i == crate::server::MAX_KEEPALIVE_REQUESTS {
+                assert!(saw_close, "Expected Connection: close on rotated reverse tunnel request {i}");
+            }
+        }
+        let mut eof_probe = [0u8; 1];
+        assert_eq!(reader2.read(&mut eof_probe).unwrap(), 0);
 
         // Verify /api/iphone proxy enforces PIN & streams bytes cleanly.
         let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[("X-NX-Pin", "000000")], b"");

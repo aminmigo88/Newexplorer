@@ -83,6 +83,19 @@ impl UsbStream {
         }
     }
 
+    pub fn shutdown_write(&self) {
+        use std::net::Shutdown;
+        match self {
+            UsbStream::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+            #[cfg(unix)]
+            UsbStream::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+        }
+    }
+
     pub fn shutdown_both(&self) {
         use std::net::Shutdown;
         match self {

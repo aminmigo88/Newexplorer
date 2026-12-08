@@ -489,4 +489,361 @@ final class Build38Tests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("disconnect"))
         }
     }
+
+    // MARK: - 4. Multi-GB Hardening: POSIX Chunk Read + Keep-Alive Rotation + Transient HTTP 500 / Drop Recovery
+
+    private final class FaultInjectingCompanionServer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var running = false
+        private var exitSem: DispatchSemaphore?
+        private(set) var port: UInt16 = 0
+
+        private var uploadSize: Int = 0
+        private var uploadBuffer = Data()
+        private var committedFile = Data()
+        private var downloadPayload: Data
+
+        private var putFaultsInjected = Set<Int>()
+        private var getFaultsInjected = Set<Int>()
+        private var putRequestCount = 0
+        private var getRequestCount = 0
+
+        init(downloadPayload: Data) {
+            self.downloadPayload = downloadPayload
+        }
+
+        var metrics: (putFaults: Int, getFaults: Int, putCalls: Int, getCalls: Int, committed: Data) {
+            lock.withLock {
+                (putFaultsInjected.count, getFaultsInjected.count, putRequestCount, getRequestCount, committedFile)
+            }
+        }
+
+        func start() throws {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+            let bound = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0, Darwin.listen(fd, 32) == 0 else {
+                Darwin.close(fd)
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+            var actual = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &actual) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.getsockname(fd, sa, &len)
+                }
+            }
+            let sem = DispatchSemaphore(value: 0)
+            lock.withLock {
+                port = UInt16(bigEndian: actual.sin_port)
+                running = true
+                exitSem = sem
+            }
+            Thread.detachNewThread { [weak self] in
+                defer {
+                    Darwin.close(fd)
+                    sem.signal()
+                }
+                self?.acceptLoop(fd)
+            }
+        }
+
+        func stop() {
+            let sem = lock.withLock { () -> DispatchSemaphore? in
+                running = false
+                let s = exitSem
+                exitSem = nil
+                return s
+            }
+            _ = sem?.wait(timeout: .now() + 1.0)
+        }
+
+        private func isRunning() -> Bool { lock.withLock { running } }
+
+        private func acceptLoop(_ fd: Int32) {
+            while isRunning() {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let rc = Darwin.poll(&pfd, 1, 25)
+                if rc <= 0 { continue }
+                var addr = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let client = withUnsafeMutablePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.accept(fd, sa, &len)
+                    }
+                }
+                if client < 0 { continue }
+                Thread.detachNewThread { [weak self] in
+                    let cFlags = fcntl(client, F_GETFL, 0)
+                    if cFlags >= 0 && (cFlags & O_NONBLOCK) != 0 {
+                        _ = fcntl(client, F_SETFL, cFlags & ~O_NONBLOCK)
+                    }
+                    var one: Int32 = 1
+                    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                    var tv = timeval(tv_sec: 10, tv_usec: 0)
+                    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    self?.serveClient(client)
+                    Darwin.close(client)
+                }
+            }
+        }
+
+        private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                var sent = 0
+                while sent < raw.count {
+                    let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    sent += n
+                }
+                return true
+            }
+        }
+
+        private func sendHTTP(_ fd: Int32, status: Int, reason: String, contentType: String = "application/json",
+                              body: Data = Data(), keepAlive: Bool = false, extra: [(String, String)] = []) -> Bool {
+            var hdr = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: \(keepAlive ? "keep-alive" : "close")\r\n"
+            for (k, v) in extra { hdr += "\(k): \(v)\r\n" }
+            hdr += "\r\n"
+            guard sendAll(fd, Data(hdr.utf8)) else { return false }
+            return body.isEmpty ? true : sendAll(fd, body)
+        }
+
+        private func serveClient(_ fd: Int32) {
+            var buf = Data()
+            let tmp = UnsafeMutablePointer<UInt8>.allocate(capacity: 65_536)
+            defer { tmp.deallocate() }
+            let marker = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            var handledOnConn = 0
+
+            while isRunning() {
+                var sepRange: Range<Data.Index>?
+                while true {
+                    if let r = buf.range(of: marker) { sepRange = r; break }
+                    let n = Darwin.recv(fd, tmp, 65_536, 0)
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 { return }
+                    buf.append(tmp, count: n)
+                }
+                guard let sep = sepRange,
+                      let headText = String(data: buf[..<sep.lowerBound], encoding: .utf8) else { return }
+                buf.removeSubrange(..<sep.upperBound)
+                let lines = headText.components(separatedBy: "\r\n")
+                guard let first = lines.first else { return }
+                let parts = first.split(separator: " ", omittingEmptySubsequences: true)
+                guard parts.count >= 2 else { return }
+                let method = String(parts[0]).uppercased()
+                let target = String(parts[1])
+                var headers: [String: String] = [:]
+                for l in lines.dropFirst() {
+                    if let c = l.firstIndex(of: ":") {
+                        headers[l[..<c].trimmingCharacters(in: .whitespaces).lowercased()] = l[l.index(after: c)...].trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+                if headers["expect"]?.lowercased().contains("100-continue") == true {
+                    _ = sendAll(fd, Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+                }
+                while buf.count < contentLen {
+                    let n = Darwin.recv(fd, tmp, min(65_536, contentLen - buf.count), 0)
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 { return }
+                    buf.append(tmp, count: n)
+                }
+                let body = contentLen > 0 ? Data(buf.prefix(contentLen)) : Data()
+                if contentLen > 0 { buf.removeFirst(contentLen) }
+
+                handledOnConn += 1
+                // Rotate keep-alive every 2 requests to stress connection handoff!
+                let keepAlive = handledOnConn < 2 && headers["connection"]?.lowercased() != "close"
+
+                if method == "OPTIONS" {
+                    let ok = sendHTTP(fd, status: 200, reason: "OK", contentType: "text/plain", keepAlive: keepAlive, extra: [
+                        ("DAV", "1, 2"),
+                        ("Accept-Ranges", "bytes"),
+                        ("X-NewExplorer-Companion", "1"),
+                        ("X-NewExplorer-Version", "1.0.38"),
+                        ("X-NewExplorer-Capabilities", "fast-list,sha256,range-download,chunked-upload,search,measure"),
+                    ])
+                    if !ok || !keepAlive { return }
+                } else if method == "GET" && target == "/_nx/v1/caps" {
+                    let json = Data("{\"protocol\":1,\"version\":\"1.0.38\",\"hostname\":\"FaultHost\",\"root_name\":\"Share\",\"max_streams\":4,\"chunk_size\":524288,\"features\":[\"range-download\",\"chunked-upload\",\"sha256\"]}".utf8)
+                    if !sendHTTP(fd, status: 200, reason: "OK", body: json, keepAlive: keepAlive) || !keepAlive { return }
+                } else if method == "POST" && target == "/_nx/v1/upload/init" {
+                    let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                    let sz = (obj["size"] as? NSNumber)?.intValue ?? 0
+                    lock.withLock {
+                        uploadSize = sz
+                        uploadBuffer = Data(count: sz)
+                    }
+                    let json = Data("{\"id\":\"up-1\",\"chunk_size\":524288,\"max_streams\":4}".utf8)
+                    if !sendHTTP(fd, status: 201, reason: "Created", body: json, keepAlive: keepAlive) || !keepAlive { return }
+                } else if method == "PUT" && target.hasPrefix("/_nx/v1/upload/up-1") {
+                    let offset: Int = {
+                        guard let q = target.split(separator: "?").last,
+                              let val = q.split(separator: "=").last else { return 0 }
+                        return Int(val) ?? 0
+                    }()
+                    let action: Int = lock.withLock {
+                        putRequestCount += 1
+                        if offset == 524_288 && putFaultsInjected.insert(offset).inserted {
+                            return 1 // Inject HTTP 500 (os error 10060)
+                        }
+                        if offset == 1_048_576 && putFaultsInjected.insert(offset).inserted {
+                            return 2 // Inject abrupt connection drop
+                        }
+                        if offset >= 0 && offset + body.count <= uploadBuffer.count {
+                            uploadBuffer.replaceSubrange(offset..<(offset + body.count), with: body)
+                        }
+                        return 0
+                    }
+                    if action == 1 {
+                        _ = sendHTTP(fd, status: 500, reason: "Internal Server Error", contentType: "text/plain",
+                                     body: Data("A connection attempt failed ... (os error 10060)".utf8), keepAlive: false)
+                        return
+                    }
+                    if action == 2 {
+                        return // Drop socket without response
+                    }
+                    let resp = Data("{\"written\":\(body.count)}".utf8)
+                    if !sendHTTP(fd, status: 200, reason: "OK", body: resp, keepAlive: keepAlive) || !keepAlive { return }
+                } else if method == "POST" && target == "/_nx/v1/upload/up-1/commit" {
+                    let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                    let want = obj["sha256"] as? String ?? ""
+                    let (actual, size) = lock.withLock { () -> (String, Int) in
+                        let hex = SHA256.hash(data: uploadBuffer).map { String(format: "%02x", $0) }.joined()
+                        if hex == want { committedFile = uploadBuffer }
+                        return (hex, uploadSize)
+                    }
+                    if actual == want {
+                        let resp = Data("{\"ok\":true,\"size\":\(size),\"sha256\":\"\(actual)\"}".utf8)
+                        if !sendHTTP(fd, status: 200, reason: "OK", body: resp, keepAlive: keepAlive) || !keepAlive { return }
+                    } else {
+                        _ = sendHTTP(fd, status: 400, reason: "Bad Request", contentType: "text/plain", body: Data("SHA mismatch".utf8), keepAlive: false)
+                        return
+                    }
+                } else if method == "DELETE" && target.hasPrefix("/_nx/v1/upload/") {
+                    _ = sendHTTP(fd, status: 204, reason: "No Content", contentType: "text/plain", keepAlive: false)
+                    return
+                } else if method == "GET" && target == "/resilient.bin" {
+                    let rangeVal = headers["range"] ?? ""
+                    let spec = rangeVal.replacingOccurrences(of: "bytes=", with: "")
+                    let bounds = spec.split(separator: "-")
+                    let start = Int(bounds.first ?? "0") ?? 0
+                    let end = Int(bounds.last ?? "0") ?? max(downloadPayload.count - 1, 0)
+                    let action: Int = lock.withLock {
+                        getRequestCount += 1
+                        if start == 1_048_576 && getFaultsInjected.insert(start).inserted {
+                            return 1 // Inject HTTP 503
+                        }
+                        if start == 2_097_152 && getFaultsInjected.insert(start).inserted {
+                            return 2 // Inject truncated response body
+                        }
+                        return 0
+                    }
+                    if action == 1 {
+                        _ = sendHTTP(fd, status: 503, reason: "Service Unavailable", contentType: "text/plain", body: Data("busy".utf8), keepAlive: false)
+                        return
+                    }
+                    let slice = downloadPayload.subdata(in: start..<(end + 1))
+                    if action == 2 {
+                        let truncated = slice.prefix(4096)
+                        let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(downloadPayload.count)\r\nConnection: close\r\n\r\n"
+                        _ = sendAll(fd, Data(hdr.utf8))
+                        _ = sendAll(fd, truncated)
+                        return // Drop socket mid-body!
+                    }
+                    let ok = sendHTTP(fd, status: 206, reason: "Partial Content", contentType: "application/octet-stream", body: slice, keepAlive: keepAlive, extra: [
+                        ("Accept-Ranges", "bytes"),
+                        ("Content-Range", "bytes \(start)-\(end)/\(downloadPayload.count)"),
+                    ])
+                    if !ok || !keepAlive { return }
+                } else {
+                    _ = sendHTTP(fd, status: 404, reason: "Not Found", contentType: "text/plain", body: Data("Not Found".utf8), keepAlive: false)
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor func testChunkedUploadAndRangeDownloadRecoverFromTransientHTTP500AndConnectionDrops() async throws {
+        // 1. Verify retry classification policy.
+        XCTAssertTrue(WebDAVSession.shouldRetryChunkStatus(500))
+        XCTAssertTrue(WebDAVSession.shouldRetryChunkStatus(503))
+        XCTAssertFalse(WebDAVSession.shouldRetryChunkStatus(401))
+        XCTAssertFalse(WebDAVSession.shouldRetryChunkStatus(404))
+        XCTAssertFalse(WebDAVSession.shouldRetryChunkStatus(412))
+        XCTAssertTrue(WebDAVSession.shouldRetryChunkError(URLError(.timedOut)))
+        XCTAssertTrue(WebDAVSession.shouldRetryChunkError(URLError(.networkConnectionLost)))
+        XCTAssertFalse(WebDAVSession.shouldRetryChunkError(CancellationError()))
+
+        // 2. Verify pure-POSIX chunk reader reads exact bytes across chunk boundaries with zero FileHandle usage.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("NXResilient-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let uploadPayload = makeRandomData(bytes: 3 * 1024 * 1024, seed: 0xAA55_1234_5678_9ABC)
+        let uploadExpectedSHA = sha256Hex(uploadPayload)
+        let srcURL = scratch.appendingPathComponent("upload-3m.bin")
+        try uploadPayload.write(to: srcURL, options: .atomic)
+
+        let readFD = Darwin.open(srcURL.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(readFD, 0)
+        var reassembled = Data()
+        while true {
+            let chunk = try WebDAVSession.readPOSIXChunk(fd: readFD, maxBytes: 524_288)
+            if chunk.isEmpty { break }
+            reassembled.append(chunk)
+        }
+        Darwin.close(readFD)
+        XCTAssertEqual(sha256Hex(reassembled), uploadExpectedSHA)
+
+        // 3. Exercise full WebDAVSession uploadFile & downloadFile against fault-injecting Companion server.
+        let downloadPayload = makeRandomData(bytes: 4_718_592, seed: 0x7788_99AA_BBCC_DDEE) // 4.5 MiB -> 5 parallel ranges
+        let downloadExpectedSHA = sha256Hex(downloadPayload)
+        let server = FaultInjectingCompanionServer(downloadPayload: downloadPayload)
+        try server.start()
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        XCTAssertTrue(session.capabilities.isCompanion)
+
+        let upMeter = TransferMeter()
+        try await session.uploadFile(at: srcURL, toPath: "/resilient-up.bin", replacing: true, meter: upMeter, mode: .auto)
+        XCTAssertEqual(upMeter.bytes, Int64(uploadPayload.count), "Retries must not double-count upload progress bytes")
+
+        let dstURL = scratch.appendingPathComponent("download-4.5m.bin")
+        let dnMeter = TransferMeter()
+        try await session.downloadFile(atPath: "/resilient.bin", to: dstURL, knownSize: Int64(downloadPayload.count), meter: dnMeter, mode: .auto)
+        XCTAssertEqual(dnMeter.bytes, Int64(downloadPayload.count), "Retries must not double-count download progress bytes")
+        XCTAssertEqual(try sha256Hex(of: dstURL), downloadExpectedSHA)
+
+        let stats = server.metrics
+        XCTAssertEqual(stats.putFaults, 2, "Expected both HTTP 500 (10060) and dropped-socket upload faults to fire")
+        XCTAssertEqual(stats.getFaults, 2, "Expected both HTTP 503 and truncated-range download faults to fire")
+        XCTAssertGreaterThanOrEqual(stats.putCalls, 8, "6 upload chunks + 2 retries = at least 8 PUT requests")
+        XCTAssertGreaterThanOrEqual(stats.getCalls, 7, "5 download ranges + 2 retries = at least 7 GET requests")
+        XCTAssertEqual(sha256Hex(stats.committed), uploadExpectedSHA)
+    }
 }

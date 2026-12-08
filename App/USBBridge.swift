@@ -147,7 +147,7 @@ private enum LoopbackSocket {
         return (fd, UInt16(bigEndian: actual.sin_port))
     }
 
-    static func configureAccepted(_ fd: Int32, timeoutSeconds: Int = 120) {
+    static func configureAccepted(_ fd: Int32, timeoutSeconds: Int = 300) {
         // Darwin accept() inherits O_NONBLOCK from the listening socket; restore blocking mode.
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 && (flags & O_NONBLOCK) != 0 {
@@ -156,7 +156,7 @@ private enum LoopbackSocket {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        var tv = timeval(tv_sec: max(0, timeoutSeconds), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -220,16 +220,21 @@ private enum LoopbackSocket {
             let bufSize = 131_072
             let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
             defer { buf.deallocate() }
+            var hadError = false
             while true {
                 let n = Darwin.recv(src, buf, bufSize, 0)
                 if n < 0 {
                     if errno == EINTR { continue }
+                    hadError = true
                     break
                 }
                 if n == 0 { break }
-                if !writeAll(fd: dst, bytes: buf, count: n) { break }
+                if !writeAll(fd: dst, bytes: buf, count: n) {
+                    hadError = true
+                    break
+                }
             }
-            Darwin.shutdown(dst, SHUT_WR)
+            Darwin.shutdown(dst, hadError ? SHUT_RDWR : SHUT_WR)
         }
 
         Thread.detachNewThread {
@@ -395,8 +400,8 @@ private final class USBReverseTunnel: @unchecked Sendable {
             pcName = "Windows PC"
         }
         let token = String(parts[3])
-        // Remove short handshake timeout for pooled standby wait.
-        LoopbackSocket.configureAccepted(fd, timeoutSeconds: 120)
+        // Clear handshake timeout while sitting idle in standby pool; active timeout is applied on splice.
+        LoopbackSocket.configureAccepted(fd, timeoutSeconds: 0)
 
         let info = USBPeerInfo(pcName: pcName, token: token)
         var dropped: [Int32] = []
@@ -427,7 +432,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
-    private func popReverseConnection(waitSeconds: TimeInterval = 4.0) -> Int32? {
+    private func popReverseConnection(waitSeconds: TimeInterval = 8.0) -> Int32? {
         let deadline = Date().addingTimeInterval(waitSeconds)
         while true {
             var candidate: Int32?
@@ -503,11 +508,12 @@ private final class USBReverseTunnel: @unchecked Sendable {
                     Darwin.close(localClient)
                     return
                 }
-                LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 120)
-                guard let usbFD = self.popReverseConnection(waitSeconds: 4.0) else {
+                LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
+                guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
                     Darwin.close(localClient)
                     return
                 }
+                LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
                 self.condition.lock()
                 if !self.running {
                     self.condition.unlock()
