@@ -1497,7 +1497,7 @@ mod tests {
                                     200,
                                     "OK",
                                     "application/json",
-                                    b"{\"app\":\"NewExplorer\",\"version\":\"1.0.38\",\"requires_pin\":true}",
+                                    b"{\"app\":\"NewExplorer\",\"version\":\"1.0.39\",\"requires_pin\":true}",
                                     &[],
                                 );
                             } else if head.header("x-nx-pin") != Some("654321") {

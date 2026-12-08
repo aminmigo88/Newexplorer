@@ -159,7 +159,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build38'
         with:
-          name: Newexplorer-v1.0.38-unsigned
+          name: Newexplorer-v1.0.39-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
@@ -192,7 +192,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build38'
         with:
-          name: newexplorer-companion-v1.0.38-windows-x86_64
+          name: newexplorer-companion-v1.0.39-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt

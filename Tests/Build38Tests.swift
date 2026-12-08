@@ -682,12 +682,12 @@ final class Build38Tests: XCTestCase {
                         ("DAV", "1, 2"),
                         ("Accept-Ranges", "bytes"),
                         ("X-NewExplorer-Companion", "1"),
-                        ("X-NewExplorer-Version", "1.0.38"),
+                        ("X-NewExplorer-Version", "1.0.39"),
                         ("X-NewExplorer-Capabilities", "fast-list,sha256,range-download,chunked-upload,search,measure"),
                     ])
                     if !ok || !keepAlive { return }
                 } else if method == "GET" && target == "/_nx/v1/caps" {
-                    let json = Data("{\"protocol\":1,\"version\":\"1.0.38\",\"hostname\":\"FaultHost\",\"root_name\":\"Share\",\"max_streams\":4,\"chunk_size\":524288,\"features\":[\"range-download\",\"chunked-upload\",\"sha256\"]}".utf8)
+                    let json = Data("{\"protocol\":1,\"version\":\"1.0.39\",\"hostname\":\"FaultHost\",\"root_name\":\"Share\",\"max_streams\":4,\"chunk_size\":524288,\"features\":[\"range-download\",\"chunked-upload\",\"sha256\"]}".utf8)
                     if !sendHTTP(fd, status: 200, reason: "OK", body: json, keepAlive: keepAlive) || !keepAlive { return }
                 } else if method == "POST" && target == "/_nx/v1/upload/init" {
                     let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]

@@ -214,16 +214,20 @@ pub fn list_usb_devices(transport: &UsbTransport) -> Result<Vec<UsbDevice>, UsbE
         }]),
         UsbTransport::Usbmuxd => {
             let mut stream = open_usbmuxd()?;
-            let req = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>ClientVersionString</key><string>NewExplorerCompanion/1.0.38</string>
-  <key>MessageType</key><string>ListDevices</string>
-  <key>ProgName</key><string>NewExplorerCompanion</string>
-  <key>kLibUSBMuxVersion</key><integer>3</integer>
-</dict>
-</plist>"#;
+            let req = concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\">\n",
+                "<dict>\n",
+                "  <key>ClientVersionString</key><string>NewExplorerCompanion/",
+                env!("CARGO_PKG_VERSION"),
+                "</string>\n",
+                "  <key>MessageType</key><string>ListDevices</string>\n",
+                "  <key>ProgName</key><string>NewExplorerCompanion</string>\n",
+                "  <key>kLibUSBMuxVersion</key><integer>3</integer>\n",
+                "</dict>\n",
+                "</plist>"
+            );
             let pkt = encode_plist_packet(1, req);
             stream.write_all(&pkt).map_err(UsbError::Io)?;
             stream.flush().map_err(UsbError::Io)?;
@@ -262,12 +266,13 @@ pub fn connect_device_port(
         UsbTransport::Usbmuxd => {
             let mut stream = open_usbmuxd()?;
             let swapped_port = usbmux_port_number(port);
+            let ver = env!("CARGO_PKG_VERSION");
             let req = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>ClientVersionString</key><string>NewExplorerCompanion/1.0.38</string>
+  <key>ClientVersionString</key><string>NewExplorerCompanion/{ver}</string>
   <key>DeviceID</key><integer>{device_id}</integer>
   <key>MessageType</key><string>Connect</string>
   <key>PortNumber</key><integer>{swapped_port}</integer>
