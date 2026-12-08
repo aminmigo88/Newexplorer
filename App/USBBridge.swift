@@ -567,25 +567,54 @@ private struct ParsedHTTPRequest {
 }
 
 private final class USBHTTPServer: @unchecked Sendable {
+    /// After this many different wrong PINs the iPhone makes a new PIN (the same wrong PIN sent again counts once).
+    static let maxDifferentWrongPins = 10
+
     private let lock = NSLock()
     private var running = false
     private var exitSem: DispatchSemaphore?
     private var pin: String
+    private var wrongPins = Set<String>()
     private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
     private let onActivity: @Sendable () -> Void
+    private let onPinRotated: @Sendable (String) -> Void
 
     private(set) var port: UInt16 = 0
 
     init(pin: String,
          paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
-         onActivity: @escaping @Sendable () -> Void) {
+         onActivity: @escaping @Sendable () -> Void,
+         onPinRotated: @escaping @Sendable (String) -> Void) {
         self.pin = pin
         self.paneProvider = paneProvider
         self.onActivity = onActivity
+        self.onPinRotated = onPinRotated
     }
 
     func updatePin(_ newPin: String) {
-        lock.withLock { pin = newPin }
+        lock.withLock {
+            pin = newPin
+            wrongPins.removeAll()
+        }
+    }
+
+    /// Checks a PIN sent in a header. The tenth different wrong PIN replaces the PIN with a new one.
+    private func pinMatches(_ supplied: String) -> Bool {
+        var rotated: String?
+        let ok = lock.withLock { () -> Bool in
+            if Self.constantTimeEqual(supplied, pin) { return true }
+            wrongPins.insert(String(supplied.prefix(64)))
+            if wrongPins.count >= Self.maxDifferentWrongPins {
+                var fresh = USBBridgeService.generateSixDigitPin()
+                while fresh == pin { fresh = USBBridgeService.generateSixDigitPin() }
+                pin = fresh
+                wrongPins.removeAll()
+                rotated = fresh
+            }
+            return false
+        }
+        if let rotated { onPinRotated(rotated) }
+        return ok
     }
 
     func start(port requestedPort: UInt16) throws {
@@ -617,10 +646,6 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     private func isRunning() -> Bool {
         lock.withLock { running }
-    }
-
-    private func currentPin() -> String {
-        lock.withLock { pin }
     }
 
     private func acceptLoop(listenFD: Int32) {
@@ -663,24 +688,29 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.40"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.41"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
         }
 
-        // 2. Constant-time PIN authentication required for every other route.
-        let expected = currentPin()
-        let supplied = extractSuppliedPin(from: req)
-        guard let supplied, Self.constantTimeEqual(supplied, expected) else {
-            sendText(fd: fd, status: 401, reason: "Unauthorized", body: "Invalid or missing pairing PIN.")
+        // 2. Constant-time PIN authentication required for every other route. The PIN only travels in a
+        // header (X-NX-Pin, Bearer, or as the password of WebDAV Basic sign-in), never in a link.
+        let isDAV = req.path == "/dav" || req.path.hasPrefix("/dav/")
+        guard let supplied = Self.suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
+              pinMatches(supplied) else {
+            // WebDAV apps on the PC ask for a password when they see this challenge; the dashboard's own
+            // requests get no challenge, so the browser doesn't show its sign-in box.
+            let challenge = isDAV ? ["WWW-Authenticate": "Basic realm=\"NewExplorer iPhone (USB)\", charset=\"UTF-8\""] : [:]
+            sendBytes(fd: fd, status: 401, reason: "Unauthorized", contentType: "text/plain; charset=utf-8",
+                      data: Data("Invalid or missing pairing PIN.".utf8), extraHeaders: challenge)
             return
         }
 
         onActivity()
 
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
-        if req.path == "/dav" || req.path.hasPrefix("/dav/") {
+        if isDAV {
             handleWebDAV(fd: fd, req: req)
             return
         }
@@ -1397,6 +1427,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
+        let links = Self.davLinkPrefix(req.header("x-nx-dav-base"))
         let trimmed = req.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let parts = trimmed.split(separator: "/").map(String.init)
         // parts[0] == "dav"
@@ -1407,10 +1438,10 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             let roots = availableRoots().filter { !$0.isPhotos }
             var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
-            xml += Self.davResponseXML(href: "/dav/", displayName: "iPhone", isDir: true, size: 0, date: Date())
+            xml += Self.davResponseXML(href: links + "/dav/", displayName: "iPhone", isDir: true, size: 0, date: Date())
             if (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces) != "0" {
                 for r in roots {
-                    xml += Self.davResponseXML(href: "/dav/\(r.id)/", displayName: r.title, isDir: true, size: 0, date: Date())
+                    xml += Self.davResponseXML(href: links + "/dav/\(r.id)/", displayName: r.title, isDir: true, size: 0, date: Date())
                 }
             }
             xml += "</D:multistatus>\n"
@@ -1427,14 +1458,14 @@ private final class USBHTTPServer: @unchecked Sendable {
                 let target = try resolveTarget(rootID: rootID, logicalPath: innerPath)
                 let depth = (req.header("depth") ?? "1").trimmingCharacters(in: .whitespaces)
                 var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
-                let baseHref = "/dav/" + rootID + (innerPath == "/" ? "/" : Self.percentEncodePath(innerPath))
+                let baseHref = links + "/dav/" + rootID + (innerPath == "/" ? "/" : Self.percentEncodePath(innerPath))
                 switch target {
                 case let .placeVirtualRoot(place):
-                    xml += Self.davResponseXML(href: "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
+                    xml += Self.davResponseXML(href: links + "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
                     if depth != "0" {
                         let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
                         for e in entries where !e.name.hasPrefix(".NX-") {
-                            let h = "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
+                            let h = links + "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: e.name, isDir: e.isFolder, size: e.bytes ?? 0, date: e.date ?? Date())
                         }
                     }
@@ -1458,7 +1489,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         let children = try Files.read(url) { try Directory.localEntries($0) }
                         for c in children where !c.name.hasPrefix(".NX-") {
                             let childLogical = norm == "/" ? "/" + c.name : norm + "/" + c.name
-                            let h = "/dav/\(rootID)" + Self.percentEncodePath(childLogical) + (c.isFolder ? "/" : "")
+                            let h = links + "/dav/\(rootID)" + Self.percentEncodePath(childLogical) + (c.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: c.name, isDir: c.isFolder, size: c.bytes ?? 0, date: c.date ?? Date())
                         }
                     }
@@ -1765,13 +1796,33 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func extractSuppliedPin(from req: ParsedHTTPRequest) -> String? {
-        if let p = req.header("x-nx-pin"), !p.isEmpty { return p.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if let auth = req.header("authorization"), auth.lowercased().hasPrefix("bearer ") {
-            return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+    /// The PIN from `X-NX-Pin`, `Authorization: Bearer <PIN>` or `Authorization: Basic` (any user name, the PIN as
+    /// password). A `pin` in the link is ignored, so the PIN never ends up in browser history or logs.
+    static func suppliedPin(xNXPin: String?, authorization: String?) -> String? {
+        // The iPhone shows the PIN as "123 456", so spaces typed with it are ignored.
+        func clean(_ raw: Substring) -> String? {
+            let pin = String(raw.filter { !$0.isWhitespace })
+            return pin.isEmpty ? nil : pin
         }
-        if let q = req.query["pin"], !q.isEmpty { return q.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let p = xNXPin, let pin = clean(Substring(p)) { return pin }
+        guard let auth = authorization?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let lower = auth.lowercased()
+        if lower.hasPrefix("bearer ") {
+            return clean(auth.dropFirst(7))
+        }
+        if lower.hasPrefix("basic ") {
+            let encoded = auth.dropFirst(6).trimmingCharacters(in: .whitespaces)
+            guard let decoded = Data(base64Encoded: encoded).flatMap({ String(data: $0, encoding: .utf8) }),
+                  let colon = decoded.firstIndex(of: ":") else { return nil }
+            return clean(decoded[decoded.index(after: colon)...])
+        }
         return nil
+    }
+
+    /// The path the PC sees in front of `/dav`. NewExplorer Companion serves the iPhone at `/iphone/dav/`, so it
+    /// asks for links with that prefix; anything else gets plain `/dav/` links.
+    static func davLinkPrefix(_ requested: String?) -> String {
+        requested?.trimmingCharacters(in: .whitespacesAndNewlines) == "/iphone" ? "/iphone" : ""
     }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -1891,6 +1942,8 @@ final class USBBridgeService: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var pairingPin = ""
+    /// True after the iPhone replaced the PIN because too many different wrong PINs were tried.
+    @Published private(set) var pinRotatedAfterWrongTries = false
     @Published private(set) var iphonePort: UInt16 = 0
     @Published private(set) var reversePort: UInt16 = 0
     @Published private(set) var localProxyPort: UInt16 = 0
@@ -1898,6 +1951,12 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var standbyStreams = 0
     @Published private(set) var lastError: String?
     @Published private(set) var lastActivity: Date?
+    /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
+    @Published private(set) var peerCompanionVersion: String?
+    /// That Companion can take a newer version of itself over USB (1.0.41 and later).
+    @Published private(set) var peerCanSelfUpdate = false
+    @Published private(set) var companionUpdateBusy = false
+    @Published private(set) var companionUpdateMessage: String?
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
@@ -1930,13 +1989,23 @@ final class USBBridgeService: ObservableObject {
                 guard let self, self.generation == gen else { return }
                 self.lastActivity = Date()
             }
+        }, onPinRotated: { [weak self] newPin in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.pairingPin = newPin
+                self.pinRotatedAfterWrongTries = true
+            }
         })
 
         let rev = USBReverseTunnel { [weak self] peer, count in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else { return }
+                let changed = self.connectedPeer != peer
                 self.connectedPeer = peer
                 self.standbyStreams = count
+                if changed, peer != nil {
+                    Task { await self.refreshPeerCompanion() }
+                }
             }
         }
 
@@ -1956,6 +2025,7 @@ final class USBBridgeService: ObservableObject {
         httpServer = http
         reverseTunnel = rev
         pairingPin = pin
+        pinRotatedAfterWrongTries = false
         iphonePort = http.port
         reversePort = rev.reversePort
         localProxyPort = rev.localProxyPort
@@ -1980,11 +2050,16 @@ final class USBBridgeService: ObservableObject {
         connectedPeer = nil
         standbyStreams = 0
         lastError = nil
+        pinRotatedAfterWrongTries = false
+        peerCompanionVersion = nil
+        peerCanSelfUpdate = false
+        companionUpdateMessage = nil
     }
 
     func regeneratePin() {
         let pin = Self.generateSixDigitPin()
         pairingPin = pin
+        pinRotatedAfterWrongTries = false
         httpServer?.updatePin(pin)
     }
 
@@ -2003,7 +2078,60 @@ final class USBBridgeService: ObservableObject {
         )
     }
 
-    static func generateSixDigitPin() -> String {
+    /// Asks the PC Companion at the other end of the cable for its version.
+    func refreshPeerCompanion() async {
+        guard connectedPeer != nil else { return }
+        guard let session = try? await makeUSBWebDAVSession() else { return }
+        peerCompanionVersion = session.capabilities.companionVersion
+        peerCanSelfUpdate = session.capabilities.supportsSelfUpdate
+        session.disconnect()
+    }
+
+    /// The Companion in this app is newer than the one on the PC.
+    var pcCompanionIsOlder: Bool {
+        guard let bundled = CompanionBundle.bundled, let current = peerCompanionVersion else { return false }
+        return CompanionBundle.isNewer(bundled.version, than: current)
+    }
+
+    /// Sends the Companion in this app to the PC over USB. The PC checks it, swaps it in and restarts.
+    func updatePCCompanion() async {
+        guard !companionUpdateBusy, let bundled = CompanionBundle.bundled else { return }
+        companionUpdateBusy = true
+        companionUpdateMessage = nil
+        defer { companionUpdateBusy = false }
+        do {
+            let exe = try Data(contentsOf: bundled.url)
+            let session = try await makeUSBWebDAVSession()
+            let restarting: Bool
+            do {
+                restarting = try await session.installCompanionUpdate(exe, version: bundled.version)
+                session.disconnect()
+            } catch {
+                session.disconnect()
+                throw error
+            }
+            guard restarting else {
+                companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. Restart it on the PC."
+                return
+            }
+            companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. The PC is restarting it…"
+            // The new Companion reconnects over the cable by itself; wait for it to answer.
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard isRunning else { return }
+                await refreshPeerCompanion()
+                if peerCompanionVersion == bundled.version {
+                    companionUpdateMessage = "PC Companion updated to \(bundled.version)."
+                    return
+                }
+            }
+            companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. If the PC doesn't reconnect, start NewExplorer Companion again on the PC."
+        } catch {
+            companionUpdateMessage = error.localizedDescription
+        }
+    }
+
+    nonisolated static func generateSixDigitPin() -> String {
         var bytes = [UInt8](repeating: 0, count: 4)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let raw = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
@@ -2089,6 +2217,12 @@ struct USBModeSheet: View {
                             .accessibilityLabel("Generate new PIN")
                         }
                         .padding(.vertical, 4)
+                        if bridge.pinRotatedAfterWrongTries {
+                            Label("Too many wrong PINs were tried, so iPhone made a new PIN.", systemImage: "exclamationmark.shield")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("usb-pin-rotated-notice")
+                        }
                         Text("Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -2125,6 +2259,31 @@ struct USBModeSheet: View {
                             }
                             .disabled(connectingPane != nil)
                             .accessibilityIdentifier("usb-open-pane-b")
+
+                            if bridge.pcCompanionIsOlder, let bundled = CompanionBundle.bundled {
+                                if bridge.peerCanSelfUpdate {
+                                    Button {
+                                        Task { await bridge.updatePCCompanion() }
+                                    } label: {
+                                        HStack {
+                                            Label("Update PC Companion to \(bundled.version)", systemImage: "arrow.down.circle")
+                                            if bridge.companionUpdateBusy { Spacer(); ProgressView() }
+                                        }
+                                    }
+                                    .disabled(bridge.companionUpdateBusy || connectingPane != nil)
+                                    .accessibilityIdentifier("usb-update-companion")
+                                } else {
+                                    Text("NewExplorer Companion \(bridge.peerCompanionVersion ?? "") on this PC is older than \(bundled.version). Replace it once with \(bundled.version) from GitHub; after that, NewExplorer updates it over USB.")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let message = bridge.companionUpdateMessage {
+                                Text(message)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("usb-update-companion-message")
+                            }
                         } else {
                             HStack(spacing: 10) {
                                 ProgressView()

@@ -204,6 +204,8 @@ final class TransferCenter: ObservableObject {
         timing = "Calculating size…"
         rate = TransferRate()
         let meter = self.meter
+        // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
+        BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel() }
         Task {
             defer { ScreenWakeLock.shared.release(wakeToken) }
             var report = Report()
@@ -264,6 +266,9 @@ final class TransferCenter: ObservableObject {
             timing = ""
             finished(report)
             if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
+            if !running {
+                BackgroundTransfer.shared.end(success: report.failure == nil && !report.cancelled && !report.stopped)
+            }
         }
     }
 
@@ -334,6 +339,8 @@ final class TransferCenter: ObservableObject {
             fraction = items.count > 1 ? Double(position) / Double(items.count) : nil
             detail = bytes > 0 ? size(bytes) : ""
         }
+        BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
+                                         fraction: fraction)
     }
 }
 

@@ -167,7 +167,7 @@ final class Build37Tests: XCTestCase {
             lanResult: "Send 95 MB/s · Receive 110 MB/s",
             version: "0.20.37"
         )
-        XCTAssertTrue(report.contains("Newexplorer v0.20.37 WebDAV Speed Report"))
+        XCTAssertTrue(report.contains("NewExplorer v0.20.37 WebDAV Speed Report"))
         XCTAssertTrue(report.contains("Fast Companion (parallel)"))
         XCTAssertTrue(report.contains("SHA-256 verified"))
         XCTAssertTrue(report.contains("Send 95 MB/s"))

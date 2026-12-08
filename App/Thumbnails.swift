@@ -202,9 +202,52 @@ struct PreviewTypeBadge: View {
 final class ThumbnailCache {
     static let shared = ThumbnailCache()
     private let images = NSCache<NSString, UIImage>()
+    // Files a PC said it has no thumbnail for, so their rows don't ask again.
+    private var missing = Set<String>()
     private init() { images.countLimit = 600 }
     func image(_ key: String) -> UIImage? { images.object(forKey: key as NSString) }
     func store(_ image: UIImage, _ key: String) { images.setObject(image, forKey: key as NSString) }
+    func isMissing(_ key: String) -> Bool { missing.contains(key) }
+    func markMissing(_ key: String) {
+        if missing.count >= 5000 { missing.removeAll() }
+        missing.insert(key)
+    }
+}
+
+// A file in a NewExplorer Companion folder on a PC; the PC makes its thumbnail.
+struct RemoteThumbnailSource: Sendable {
+    let session: WebDAVSession
+    let path: String
+}
+
+enum RemoteThumbnailResult: Sendable {
+    case image(Data)
+    case missing
+    case failed
+}
+
+// At most three thumbnail requests to a PC at a time, so a long folder doesn't crowd out browsing.
+actor RemoteThumbnailGate {
+    static let shared = RemoteThumbnailGate()
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func run(_ body: @Sendable () async -> RemoteThumbnailResult) async -> RemoteThumbnailResult {
+        if active >= 3 {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            active += 1
+        }
+        defer {
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            } else {
+                active = max(0, active - 1)
+            }
+        }
+        guard !Task.isCancelled else { return .failed }
+        return await body()
+    }
 }
 
 private actor DXFThumbnailGate {
@@ -232,9 +275,11 @@ private actor DXFThumbnailGate {
 // A QuickLook thumbnail for a photo, video or PDF on this iPhone, otherwise a color-coded icon for its type.
 // When a preview thumbnail is shown, a tiny file-type badge sits on its bottom-right corner.
 // Files still in iCloud keep their icon, so listing a folder never downloads them.
+// In a NewExplorer Companion folder on a PC, the PC sends the thumbnail Windows shows for the file.
 struct FileThumbnail: View {
     let row: Entry
     let url: URL?
+    var remote: RemoteThumbnailSource? = nil
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
     @State private var picture: UIImage?
@@ -242,8 +287,11 @@ struct FileThumbnail: View {
     private var style: FileTypeStyle { FileIcon.style(for: row.name, isFolder: row.isFolder) }
 
     private var key: String? {
-        guard let url, !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
-        let version = url.path + "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
+        guard !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
+        let stamp = "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
+        if let remote { return "remote|" + remote.session.baseURLString + "|" + remote.path + stamp }
+        guard let url else { return nil }
+        let version = url.path + stamp
         // Drawings and 3D models are rendered in light or dark mode colors.
         return (DXFDrawing.handles(row.name) || Model3DThumbnail.handles(row.name))
             ? version + (scheme == .dark ? "|dark" : "|light")
@@ -267,9 +315,36 @@ struct FileThumbnail: View {
         .task(id: key) { await load() }
     }
     private func load() async {
-        guard let key, let url else { picture = nil; return }
+        guard let key else { picture = nil; return }
         if let cached = ThumbnailCache.shared.image(key) { picture = cached; return }
         picture = nil
+        if let remote {
+            guard !ThumbnailCache.shared.isMissing(key) else { return }
+            let pixels = Int((36 * scale).rounded())
+            let result = await RemoteThumbnailGate.shared.run {
+                do {
+                    guard let data = try await remote.session.thumbnail(atPath: remote.path, pixels: pixels) else { return .missing }
+                    return .image(data)
+                } catch {
+                    return .failed
+                }
+            }
+            switch result {
+            case .image(let data):
+                guard let made = UIImage(data: data) else {
+                    ThumbnailCache.shared.markMissing(key)
+                    return
+                }
+                ThumbnailCache.shared.store(made, key)
+                if !Task.isCancelled { picture = made }
+            case .missing:
+                ThumbnailCache.shared.markMissing(key)
+            case .failed:
+                break
+            }
+            return
+        }
+        guard let url else { return }
         if DXFDrawing.handles(row.name) {
             // Very large drawings keep their icon rather than being read for a thumbnail.
             guard (row.bytes ?? 0) <= 20_000_000 else { return }

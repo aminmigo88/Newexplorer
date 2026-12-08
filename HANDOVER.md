@@ -17,6 +17,26 @@
 
 ## Current work
 
+### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`) — IN PROGRESS
+
+Approved by Amine ("Go, NewExplorer, include #5"). Work stopped mid-way because the usage limit was near; this is the checkpoint.
+
+Done (not yet verified in CI):
+- Companion 1.0.41 (`Companion/`, 28 Rust tests pass on Linux, Windows target check clean): dashboard only answers its own page (Host check + `nx_ui` cookie, Origin/Sec-Fetch-Site refused); real "Share over Wi-Fi" switch (off = LAN refused, USB works); dashboard keeps the USB PIN server-side (`POST/DELETE /_nx_ui/pin`); `/iphone/dav` proxy sends `X-NX-DAV-Base: /iphone`; `GET /_nx/v1/thumb` (Windows Shell thumbnail → own baseline JPEG encoder, no crates); `POST /_nx/v1/companion/update` (USB/loopback only; SHA-256, PE x64, `NewExplorerCompanion/<ver>` marker, never older; `.exe.old` swap, `--after-update <pid>` restart; `--self-update-test-target` for CI).
+- iPhone USB server (`App/USBBridge.swift`): PIN only in headers (X-NX-Pin, Bearer, or Basic password with any user name; spaces ignored; `?pin=` ignored); 10 different wrong PINs → new PIN + orange notice in USB sheet (`usb-pin-rotated-notice`); `/dav` 401s carry `WWW-Authenticate: Basic realm="NewExplorer iPhone (USB)"`; DAV links use the `/iphone` prefix when the Companion asks.
+- Name "NewExplorer" in display name and visible strings (keychain services, queue labels, targets, module unchanged); UI test ids `item-A-NewExplorer`; speed-report tests updated; committed `.pyc` removed, `__pycache__/`/`*.pyc` ignored.
+- Copies keep running outside the app: `App/BackgroundTransfer.swift` (BGContinuedProcessingTask created by name because CI's Xcode 16.4 / iOS 18.5 SDK lacks it; only when Info.plist permits `<bundle ID>.transfer.*`; plus a short `beginBackgroundTask` grace period); hooked into `TransferCenter` begin/update/end; Info.plist `BGTaskSchedulerPermittedIdentifiers` + `UIBackgroundModes processing`.
+- Companion folder thumbnails: `WebDAVCapabilities.supportsThumbnails/supportsSelfUpdate`, `WebDAVSession.thumbnail(atPath:pixels:)`, `installCompanionUpdate(_:version:)`; `FileThumbnail(remote:)` + `RemoteThumbnailGate` (3 at a time) + missing-thumbnail cache.
+- PC Companion update from the phone: `App/CompanionBundle.swift` (bundled exe, PE + marker check, version compare); `USBBridgeService.refreshPeerCompanion/updatePCCompanion`; USB sheet button `usb-update-companion` (or a "replace once from GitHub" note for Companions without the endpoint).
+- Version 1.0.41 / build 41 in `generate_project.py` (project regenerated), `package_ipa.py` asserts, `Companion/Cargo.toml`.
+
+Still to do:
+1. Bambu: `App/SlicedPrint.swift` — slicer picture (`Metadata/plate_1.png`, `thumbnail.png`, `plate_1_small.png`, other `plate_N.png`) as `.3mf` thumbnail at any size (mesh fallback keeps the 30 MB limit); `.gcode.3mf` opens the G-code viewer with a plate menu (`Metadata/plate_N.gcode`, streamed with ZIPFoundation `extract`); G-code viewer without the 10 MB limit (refactor `GCodeDocument.parse` into a line-fed `GCodeParser`; big files streamed in chunks split at CR/LF bytes, Code tab shows the first 2 MB read-only with a note); `PageContent.gcode` gets extras (plates, partial note).
+2. `Tests/Build41Tests.swift`: PIN header-only/Basic/rotation/no-rotation-on-repeats/WWW-Authenticate/DAV prefix; BackgroundTransfer state machine with fake scheduler + `makeRequest` on the iOS 26 simulator; CompanionBundle PE/marker/version; loopback Companion caps (`self-update`), update 202 + 409 downgrade + 400 non-PE; WebDAV thumbnail 404 → nil on Linux/mac Companion; G-code streaming parse equals `parse(text)`; `.gcode.3mf` plate list and picture.
+3. CI: `actions: read`; macOS job waits for the Windows artifact (REST listing) and downloads it to `build/companion`; loopback Companion gets `--self-update-test-target "$RUNNER_TEMP/companion-update-target.exe"`; artifact gates add `dev/build41`; names `NewExplorer-v1.0.41-unsigned` and `newexplorer-companion-v1.0.41-windows-x86_64`.
+4. `package_ipa.py`: IPA name `NewExplorer-v…`; copy `build/companion/newexplorer-companion.exe` into the app root and check PE + marker + version.
+5. README (features, 1.0.41 history, name) and this section's evidence; open draft PR into `dev/build40-ui`; watch CI; verify artifacts; send Amine one numbered test list (install IPA with KravaSigner, replace the Companion by hand one last time).
+
 ### Build 40 (1.0.40) · Seaglass and Silverline (`dev/build40-ui`, Draft [PR #37](https://github.com/aminmigo88/Newexplorer/pull/37))
 
 Approved visual update on `dev/build40-ui` from Build 39 `59bb797`. Preserves pane identity, action handlers, transfer status, USB pairing, tray entry points and browser element IDs.

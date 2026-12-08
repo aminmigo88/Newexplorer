@@ -903,6 +903,10 @@ fn proxy_to_iphone(
     if let Some(pin) = pin_override {
         req_hdr.push_str(&format!("X-NX-Pin: {pin}\r\n"));
     }
+    if rewrite_dav_dest {
+        // WebDAV apps reach the iPhone at /iphone/dav/, so its links must start there too.
+        req_hdr.push_str("X-NX-DAV-Base: /iphone\r\n");
+    }
     for name in forward_headers {
         if pin_override.is_some() && (name == "x-nx-pin" || name == "authorization") {
             continue;
@@ -1662,8 +1666,14 @@ mod tests {
                                     b"{\"app\":\"NewExplorer\",\"version\":\"1.0.39\",\"requires_pin\":true}",
                                     &[],
                                 );
-                            } else if head.header("x-nx-pin") != Some("654321") {
+                            } else if head.header("x-nx-pin") != Some("654321")
+                                && head.header("authorization") != Some("Basic dXNlcjo2NTQzMjE=")
+                            {
                                 let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"Bad PIN", &[]);
+                            } else if head.path.starts_with("/dav") {
+                                // Echo the link prefix the Companion asked for.
+                                let base = head.header("x-nx-dav-base").unwrap_or("").to_string();
+                                let _ = write_resp(&mut s, 207, "Multi-Status", "application/xml", base.as_bytes(), &[]);
                             } else if head.path == "/_nx_usb/files/download" {
                                 let _ = write_resp(
                                     &mut s,
@@ -1833,6 +1843,16 @@ mod tests {
         // The WebDAV mount never borrows the dashboard's PIN.
         let (code, _) = http_call(ui_addr, "PROPFIND", "/iphone/dav/app_files/", &[session], b"");
         assert_eq!(code, 401);
+        // WebDAV apps sign in with any user name and the PIN as password, and get links under /iphone/dav/.
+        let (code, base) = http_call(
+            ui_addr,
+            "PROPFIND",
+            "/iphone/dav/app_files/",
+            &[("Authorization", "Basic dXNlcjo2NTQzMjE="), ("X-NX-DAV-Base", "/evil")],
+            b"",
+        );
+        assert_eq!(code, 207);
+        assert_eq!(String::from_utf8_lossy(&base), "/iphone");
 
         // Verify /_nx_ui/save-from-iphone pulls file directly to PC disk & preserves existing files.
         let pull_json = br#"{"items":[{"kind":"file","root":"app_files","path":"/a.bin","name":"pulled.bin"}]}"#;

@@ -693,7 +693,7 @@ struct ShareSpeedSheet: View {
                                             version: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) -> String {
         var lines: [String] = []
         let ver = (version?.isEmpty == false) ? " v\(version!)" : ""
-        lines.append("Newexplorer\(ver) SMB Speed Report")
+        lines.append("NewExplorer\(ver) SMB Speed Report")
         lines.append("Share: \(computer)/\(folder) (\(sizeMiB) MiB)")
         if let result {
             lines.append("Engine: \(result.engine.title)")

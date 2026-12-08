@@ -191,7 +191,7 @@ final class Places: ObservableObject {
     }
 
     static var appName: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Newexplorer"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "NewExplorer"
     }
 
     // App folders come back as their "Documents" folder, so look for the name Files shows.
