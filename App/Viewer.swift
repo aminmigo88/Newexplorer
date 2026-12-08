@@ -118,6 +118,19 @@ final class ViewerModel: ObservableObject {
             )
             return .scad(payload)
         }
+        // Sliced Bambu Studio / OrcaSlicer files (.gcode.3mf) open in the G-code viewer, one plate at a time.
+        if SlicedThreeMF.isSlicedName(url.lastPathComponent),
+           let opened = try? await Task.detached(priority: .userInitiated, operation: { () -> SlicedThreeMF.Opened? in
+               try SlicedThreeMF.open(url)
+           }).value {
+            let extras = GCodeViewExtras(partialCode: opened.first.partialCode, plates: opened.plates, plate: opened.plates.first,
+                                         loadPlate: { plate in
+                                             try await Task.detached(priority: .userInitiated) {
+                                                 try SlicedThreeMF.loadPlate(url, plate: plate)
+                                             }.value
+                                         })
+            return .gcode(opened.first.document, opened.first.model, extras)
+        }
         // STL, OBJ, 3MF, STEP and IGES models open in the 3D view.
         if Model3DFile.handles(url.lastPathComponent) {
             let cancellation = CADReader.handles(url.lastPathComponent) ? try CADCancellation() : nil
@@ -142,12 +155,10 @@ final class ViewerModel: ObservableObject {
                 return .markdown(rendered.0, rendered.1)
             }
         }
+        // G-code of any size: files over 10 MB are read in pieces and the Code tab shows their beginning.
         if GCodeDocument.handles(url.lastPathComponent),
-           let parsed = try? await Task.detached(priority: .userInitiated, operation: { () -> (PlainTextDocument, GCodeModel) in
-               let doc = try PlainTextFile.load(url)
-               return (doc, GCodeDocument.parse(doc.text))
-           }).value {
-            return .gcode(parsed.0, parsed.1)
+           let loaded = try? await Task.detached(priority: .userInitiated, operation: { try GCodeFileLoader.load(url) }).value {
+            return .gcode(loaded.document, loaded.model, GCodeViewExtras(partialCode: loaded.partialCode))
         }
         if PlainTextFile.handles(url.lastPathComponent),
            let doc = try? await Task.detached(priority: .userInitiated, operation: { try PlainTextFile.load(url) }).value {
@@ -553,7 +564,7 @@ enum PageContent {
     case file(URL)
     case text(PlainTextDocument, Bool, String)
     case markdown(PlainTextDocument, String)
-    case gcode(PlainTextDocument, GCodeModel)
+    case gcode(PlainTextDocument, GCodeModel, GCodeViewExtras)
     case image(UIImage)
     case video(AVPlayerItem)
     case drawing(DXFDrawing, URL?)
@@ -629,8 +640,8 @@ final class PageController: UIViewController {
             embed(TextPreviewController(document: doc, monospaced: mono, filename: filename))
         case let .markdown(doc, html):
             embed(MarkdownPreviewController(document: doc, html: html))
-        case let .gcode(doc, model):
-            embed(GCodePreviewController(document: doc, model: model))
+        case let .gcode(doc, model, extras):
+            embed(GCodePreviewController(document: doc, model: model, extras: extras))
         case let .image(image):
             embed(ZoomImageController(image: image))
         case let .drawing(drawing, folder):

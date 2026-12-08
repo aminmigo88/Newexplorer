@@ -361,12 +361,18 @@ struct FileThumbnail: View {
             return
         }
         if Model3DThumbnail.handles(row.name) {
-            guard (row.bytes ?? 0) <= 30_000_000 else { return }
+            // A 3MF file with the slicer's own picture of the plate (Bambu Studio, OrcaSlicer, PrusaSlicer) shows that
+            // picture at any size; other models are drawn from their mesh up to 30 MB.
+            let bytes = row.bytes ?? 0
+            let isThreeMF = (row.name as NSString).pathExtension.lowercased() == "3mf"
+            guard bytes <= 30_000_000 || isThreeMF else { return }
             let side = max(72, 36 * scale)
             let dark = scheme == .dark
             let made = await Model3DThumbnailGate.shared.run {
-                await Task.detached(priority: .utility) {
-                    Model3DThumbnail.image(url, side: side, dark: dark)
+                await Task.detached(priority: .utility) { () -> UIImage? in
+                    if isThreeMF, let picture = SlicedThreeMF.embeddedPicture(url, maxPixels: side) { return picture }
+                    guard bytes <= 30_000_000 else { return nil }
+                    return Model3DThumbnail.image(url, side: side, dark: dark)
                 }.value
             }
             guard let made, !Task.isCancelled else { return }

@@ -17,25 +17,31 @@
 
 ## Current work
 
-### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`) — IN PROGRESS
+### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`)
 
-Approved by Amine ("Go, NewExplorer, include #5"). Work stopped mid-way because the usage limit was near; this is the checkpoint.
+Approved by Amine ("Go, NewExplorer, include #5"). All nine items are implemented; CI and device checks are below.
 
-Done (not yet verified in CI):
-- Companion 1.0.41 (`Companion/`, 28 Rust tests pass on Linux, Windows target check clean): dashboard only answers its own page (Host check + `nx_ui` cookie, Origin/Sec-Fetch-Site refused); real "Share over Wi-Fi" switch (off = LAN refused, USB works); dashboard keeps the USB PIN server-side (`POST/DELETE /_nx_ui/pin`); `/iphone/dav` proxy sends `X-NX-DAV-Base: /iphone`; `GET /_nx/v1/thumb` (Windows Shell thumbnail → own baseline JPEG encoder, no crates); `POST /_nx/v1/companion/update` (USB/loopback only; SHA-256, PE x64, `NewExplorerCompanion/<ver>` marker, never older; `.exe.old` swap, `--after-update <pid>` restart; `--self-update-test-target` for CI).
-- iPhone USB server (`App/USBBridge.swift`): PIN only in headers (X-NX-Pin, Bearer, or Basic password with any user name; spaces ignored; `?pin=` ignored); 10 different wrong PINs → new PIN + orange notice in USB sheet (`usb-pin-rotated-notice`); `/dav` 401s carry `WWW-Authenticate: Basic realm="NewExplorer iPhone (USB)"`; DAV links use the `/iphone` prefix when the Companion asks.
-- Name "NewExplorer" in display name and visible strings (keychain services, queue labels, targets, module unchanged); UI test ids `item-A-NewExplorer`; speed-report tests updated; committed `.pyc` removed, `__pycache__/`/`*.pyc` ignored.
-- Copies keep running outside the app: `App/BackgroundTransfer.swift` (BGContinuedProcessingTask created by name because CI's Xcode 16.4 / iOS 18.5 SDK lacks it; only when Info.plist permits `<bundle ID>.transfer.*`; plus a short `beginBackgroundTask` grace period); hooked into `TransferCenter` begin/update/end; Info.plist `BGTaskSchedulerPermittedIdentifiers` + `UIBackgroundModes processing`.
-- Companion folder thumbnails: `WebDAVCapabilities.supportsThumbnails/supportsSelfUpdate`, `WebDAVSession.thumbnail(atPath:pixels:)`, `installCompanionUpdate(_:version:)`; `FileThumbnail(remote:)` + `RemoteThumbnailGate` (3 at a time) + missing-thumbnail cache.
-- PC Companion update from the phone: `App/CompanionBundle.swift` (bundled exe, PE + marker check, version compare); `USBBridgeService.refreshPeerCompanion/updatePCCompanion`; USB sheet button `usb-update-companion` (or a "replace once from GitHub" note for Companions without the endpoint).
-- Version 1.0.41 / build 41 in `generate_project.py` (project regenerated), `package_ipa.py` asserts, `Companion/Cargo.toml`.
+Decisions:
+- BGContinuedProcessingTask is created by name (`NSClassFromString` + `alloc`/`initWithIdentifier:title:subtitle:` IMPs) because CI builds with Xcode 16.4 / iOS 18.5 SDK; moving CI to Xcode 26 would also bring the Liquid Glass look, which wasn't approved. Requests are made only when Info.plist permits `<bundle ID>.transfer.*` (a re-signed IPA with another bundle ID just loses the system banner); every iOS version also gets a `beginBackgroundTask` grace period.
+- Wrong PINs are counted as *different* wrong values (a stale client repeating one old PIN counts once), so the dashboard's in-flight requests after a manual "new PIN" can't trigger a second change.
+- WebDAV over USB: besides Basic sign-in, the iPhone writes its links under `/iphone/dav/` when the Companion sends `X-NX-DAV-Base: /iphone`; without that, WebDAV apps lose their way after the first listing.
+- G-code: one parser fed line by line (`GCodeParser`); files over 10 MB and plate G-code inside `.gcode.3mf` are streamed (cut only at CR/LF bytes). The preview keeps up to 2,000,000 moves (was 250,000) so whole multi-hour prints fit; the Code tab shows the first 2 MB of a file over 10 MB. Bambu header lines (BambuStudio, total estimated time, total layer number, total filament length/weight) are read.
+- `.3mf` thumbnails use the slicer's picture (`Metadata/plate_1.png`, `thumbnail.png`, `plate_1_small.png`, other `plate_N.png`, MakerWorld `Auxiliaries/.thumbnails`) at any size; `pick_N.png`/`top_N.png` are never used; the mesh fallback keeps the 30 MB limit.
+- The IPA carries the CI-built Windows Companion (`newexplorer-companion.exe` at the app root); `package_ipa.py` checks PE x64, the `NewExplorerCompanion/<app version>` marker and `SHA256.txt`. The phone offers the update only over USB and only when the PC's version is older; the PC re-checks everything.
+- Visible name "NewExplorer" (display name, alerts, speed reports, README); keychain services, queue labels, targets, scheme and module keep "Newexplorer" so saved passwords and builds keep working.
 
-Still to do:
-1. Bambu: `App/SlicedPrint.swift` — slicer picture (`Metadata/plate_1.png`, `thumbnail.png`, `plate_1_small.png`, other `plate_N.png`) as `.3mf` thumbnail at any size (mesh fallback keeps the 30 MB limit); `.gcode.3mf` opens the G-code viewer with a plate menu (`Metadata/plate_N.gcode`, streamed with ZIPFoundation `extract`); G-code viewer without the 10 MB limit (refactor `GCodeDocument.parse` into a line-fed `GCodeParser`; big files streamed in chunks split at CR/LF bytes, Code tab shows the first 2 MB read-only with a note); `PageContent.gcode` gets extras (plates, partial note).
-2. `Tests/Build41Tests.swift`: PIN header-only/Basic/rotation/no-rotation-on-repeats/WWW-Authenticate/DAV prefix; BackgroundTransfer state machine with fake scheduler + `makeRequest` on the iOS 26 simulator; CompanionBundle PE/marker/version; loopback Companion caps (`self-update`), update 202 + 409 downgrade + 400 non-PE; WebDAV thumbnail 404 → nil on Linux/mac Companion; G-code streaming parse equals `parse(text)`; `.gcode.3mf` plate list and picture.
-3. CI: `actions: read`; macOS job waits for the Windows artifact (REST listing) and downloads it to `build/companion`; loopback Companion gets `--self-update-test-target "$RUNNER_TEMP/companion-update-target.exe"`; artifact gates add `dev/build41`; names `NewExplorer-v1.0.41-unsigned` and `newexplorer-companion-v1.0.41-windows-x86_64`.
-4. `package_ipa.py`: IPA name `NewExplorer-v…`; copy `build/companion/newexplorer-companion.exe` into the app root and check PE + marker + version.
-5. README (features, 1.0.41 history, name) and this section's evidence; open draft PR into `dev/build40-ui`; watch CI; verify artifacts; send Amine one numbered test list (install IPA with KravaSigner, replace the Companion by hand one last time).
+Evidence so far:
+- Companion: 28 Rust tests pass on Linux (`RUSTFLAGS="-D warnings"`), Windows target check clean. First CI runs failed one test on macOS and Windows (shared-root comparison against a non-canonical temp path); fixed in `916749e`.
+- iPhone: not yet compiled at the time of writing; see the CI run for the commit after `916749e`.
+
+Open issues / next checks (iPhone 17 Pro Max, iOS 27.2.1, KravaSigner):
+1. Install the 1.0.41 IPA; replace the PC Companion by hand one last time with the 1.0.41 artifact.
+2. USB: wrong PIN 10 different times in the dashboard → new PIN + orange notice; WinSCP/rclone WebDAV at `http://127.0.0.1:8089/iphone/dav/` with the PIN as password lists and opens folders.
+3. Dashboard: "Share over Wi-Fi" off → phone can't reach the PC over Wi-Fi, USB still works.
+4. Start a big copy, go to the Home Screen: the system progress shows and the copy finishes; Stop there cancels it.
+5. Companion folder with photos/videos/PDFs on the PC: thumbnails appear.
+6. Bambu `.3mf` and `.gcode.3mf` thumbnails; open a multi-plate `.gcode.3mf`, switch plates; open a G-code file over 10 MB.
+7. Later Companion update: with a newer IPA, USB Cable Mode → Update PC Companion.
 
 ### Build 40 (1.0.40) · Seaglass and Silverline (`dev/build40-ui`, Draft [PR #37](https://github.com/aminmigo88/Newexplorer/pull/37))
 

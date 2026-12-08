@@ -51,17 +51,14 @@ struct CompanionBundle: Sendable, Equatable {
     /// True when `candidate` is a higher "1.0.41"-style version than `current`; false when either isn't one.
     static func isNewer(_ candidate: String, than current: String) -> Bool {
         guard let a = numbers(candidate), let b = numbers(current) else { return false }
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0
-            let y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
+        for (x, y) in zip(a, b) where x != y { return x > y }
         return false
     }
 
+    /// "major.minor.build", as the Companion itself reads versions.
     private static func numbers(_ version: String) -> [Int]? {
         let parts = version.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts.count <= 4 else { return nil }
+        guard parts.count == 3 else { return nil }
         var result: [Int] = []
         for part in parts {
             guard !part.isEmpty, part.count <= 9, part.allSatisfy(\.isASCII), let n = Int(part), n >= 0 else { return nil }

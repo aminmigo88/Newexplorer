@@ -52,164 +52,35 @@ struct GCodeModel {
 
 enum GCodeDocument {
     static let extensions: Set<String> = ["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"]
-    static let maxSegments = 250_000
+    // Enough for a whole multi-hour print (about 40 MB of memory); later moves are left out of the preview.
+    static let maxSegments = 2_000_000
 
     static func handles(_ name: String) -> Bool {
         extensions.contains((name as NSString).pathExtension.lowercased())
     }
 
     static func parse(_ text: String) -> GCodeModel {
-        var summary = GCodeSummary()
-        var layers: [GCodeLayer] = []
-        var currentSegments: [GCodeSegment] = []
-        var totalSegments = 0
-
-        var absXYZ = true
-        var absE = true
-        var scale: Double = 1.0 // mm; G20 sets 25.4
-        var x: Double = 0, y: Double = 0, z: Double = 0, e: Double = 0
-        var currentLayerZ: Float = 0
-        var hasLayerExtrusion = false
-        var lastZ: Double = 0
-
-        func flushLayerIfNeeded(nextZ: Float) {
-            if !currentSegments.isEmpty && hasLayerExtrusion {
-                layers.append(GCodeLayer(index: layers.count + 1, z: currentLayerZ, segments: currentSegments))
-                currentSegments = []
-                hasLayerExtrusion = false
-            }
-            currentLayerZ = nextZ
-        }
-
+        var parser = GCodeParser()
         text.enumerateLines { rawLine, _ in
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { return }
-
-            // Parse slicer metadata comments.
-            if line.hasPrefix(";") {
-                parseComment(line, into: &summary)
-                let upper = line.uppercased()
-                if upper.hasPrefix(";LAYER:") || upper.hasPrefix(";LAYER_CHANGE") || upper.hasPrefix("; CHANGE_LAYER") {
-                    flushLayerIfNeeded(nextZ: Float(z))
-                }
-                return
-            }
-
-            // Strip inline comments (`;` or `( ... )`).
-            var code = line
-            if let semi = code.firstIndex(of: ";") {
-                let comment = String(code[semi...])
-                parseComment(comment, into: &summary)
-                code = String(code[..<semi])
-            }
-            if let paren = code.firstIndex(of: "(") {
-                code = String(code[..<paren])
-            }
-            let tokens = code.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard let first = tokens.first else { return }
-            let cmd = first.uppercased()
-
-            switch cmd {
-            case "G20": scale = 25.4; return
-            case "G21": scale = 1.0; return
-            case "G90": absXYZ = true; return
-            case "G91": absXYZ = false; return
-            case "M82": absE = true; return
-            case "M83": absE = false; return
-            case "M104", "M109":
-                if summary.nozzleTemp == nil, let s = param("S", in: tokens), s > 50 {
-                    summary.nozzleTemp = Int(s.rounded())
-                }
-                return
-            case "M140", "M190":
-                if summary.bedTemp == nil, let s = param("S", in: tokens), s > 10 {
-                    summary.bedTemp = Int(s.rounded())
-                }
-                return
-            case "G92":
-                if let nx = param("X", in: tokens) { x = nx * scale }
-                if let ny = param("Y", in: tokens) { y = ny * scale }
-                if let nz = param("Z", in: tokens) { z = nz * scale }
-                if let ne = param("E", in: tokens) { e = ne }
-                return
-            case "G0", "G00", "G1", "G01":
-                let oldX = x, oldY = y, oldZ = z, oldE = e
-                if let nx = param("X", in: tokens) { x = absXYZ ? nx * scale : x + nx * scale }
-                if let ny = param("Y", in: tokens) { y = absXYZ ? ny * scale : y + ny * scale }
-                if let nz = param("Z", in: tokens) { z = absXYZ ? nz * scale : z + nz * scale }
-                var deltaE: Double = 0
-                if let ne = param("E", in: tokens) {
-                    if absE {
-                        deltaE = ne - oldE
-                        e = ne
-                    } else {
-                        deltaE = ne
-                        e += ne
-                    }
-                }
-                let isExtrusion = (cmd == "G1" || cmd == "G01") && deltaE > 1e-6 && (abs(x - oldX) > 1e-5 || abs(y - oldY) > 1e-5)
-                if isExtrusion {
-                    if z > lastZ + 0.001 && hasLayerExtrusion {
-                        flushLayerIfNeeded(nextZ: Float(z))
-                    } else if !hasLayerExtrusion {
-                        currentLayerZ = Float(z)
-                    }
-                    lastZ = z
-                    hasLayerExtrusion = true
-                    summary.minX = min(summary.minX, Float(min(oldX, x)))
-                    summary.maxX = max(summary.maxX, Float(max(oldX, x)))
-                    summary.minY = min(summary.minY, Float(min(oldY, y)))
-                    summary.maxY = max(summary.maxY, Float(max(oldY, y)))
-                    summary.minZ = min(summary.minZ, Float(min(oldZ, z)))
-                    summary.maxZ = max(summary.maxZ, Float(max(oldZ, z)))
-                }
-                if abs(x - oldX) > 1e-5 || abs(y - oldY) > 1e-5 {
-                    if totalSegments < maxSegments {
-                        currentSegments.append(GCodeSegment(
-                            x1: Float(oldX), y1: Float(oldY),
-                            x2: Float(x), y2: Float(y),
-                            isExtrusion: isExtrusion
-                        ))
-                        totalSegments += 1
-                    } else {
-                        summary.truncated = true
-                    }
-                }
-            default:
-                break
-            }
+            parser.consume(rawLine[...])
         }
-
-        if !currentSegments.isEmpty && hasLayerExtrusion {
-            layers.append(GCodeLayer(index: layers.count + 1, z: currentLayerZ, segments: currentSegments))
-        } else if layers.isEmpty && !currentSegments.isEmpty {
-            // Pure CNC / laser G-code without E axis: keep toolpaths as a single preview layer.
-            for seg in currentSegments {
-                summary.minX = min(summary.minX, min(seg.x1, seg.x2))
-                summary.maxX = max(summary.maxX, max(seg.x1, seg.x2))
-                summary.minY = min(summary.minY, min(seg.y1, seg.y2))
-                summary.maxY = max(summary.maxY, max(seg.y1, seg.y2))
-            }
-            layers.append(GCodeLayer(index: 1, z: currentLayerZ, segments: currentSegments))
-        }
-        summary.layerCount = max(summary.layerCount, layers.count)
-        return GCodeModel(summary: summary, layers: layers)
+        return parser.finish()
     }
 
-    private static func param(_ letter: Character, in tokens: [Substring]) -> Double? {
+    fileprivate static func param(_ letter: Character, in tokens: [Substring]) -> Double? {
         for token in tokens.dropFirst() {
-            guard let first = token.first, first.uppercased() == String(letter) else { continue }
+            guard let first = token.first, first == letter || first.uppercased() == String(letter) else { continue }
             if let value = Double(token.dropFirst()) { return value }
         }
         return nil
     }
 
-    private static func parseComment(_ line: String, into summary: inout GCodeSummary) {
+    fileprivate static func parseComment(_ line: String, into summary: inout GCodeSummary) {
         let body = line.dropFirst().trimmingCharacters(in: .whitespaces)
         let lower = body.lowercased()
         if summary.slicer == nil {
             if lower.contains("orcaslicer") { summary.slicer = "OrcaSlicer" }
-            else if lower.contains("bambu studio") { summary.slicer = "Bambu Studio" }
+            else if lower.contains("bambu studio") || lower.contains("bambustudio") { summary.slicer = "Bambu Studio" }
             else if lower.contains("prusaslicer") { summary.slicer = "PrusaSlicer" }
             else if lower.contains("superslicer") { summary.slicer = "SuperSlicer" }
             else if lower.contains("cura_steamengine") || lower.contains("generated with cura") { summary.slicer = "Cura" }
@@ -223,9 +94,15 @@ enum GCodeDocument {
                 let value = body[body.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 if !value.isEmpty { summary.estimatedTime = value }
             }
-        } else if lower.hasPrefix("filament used [mm]") {
+        } else if let r = lower.range(of: "total estimated time") {
+            // Bambu Studio and OrcaSlicer: "; model printing time: 1h 2m; total estimated time: 1h 8m 15s"
+            let rest = lower[r.upperBound...].drop(while: { $0 == " " || $0 == ":" || $0 == "=" })
+            let value = rest.prefix(while: { $0 != ";" }).trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { summary.estimatedTime = value }
+        } else if lower.hasPrefix("filament used [mm]") || lower.hasPrefix("total filament length [mm]") {
             if let val = trailingNumber(body) { summary.filamentMeters = val / 1000.0 }
-        } else if lower.hasPrefix("filament used [g]") || lower.hasPrefix("total filament used [g]") {
+        } else if lower.hasPrefix("filament used [g]") || lower.hasPrefix("total filament used [g]")
+                    || lower.hasPrefix("total filament weight [g]") {
             if let val = trailingNumber(body) { summary.filamentGrams = val }
         } else if lower.hasPrefix("filament used:") {
             let value = body.dropFirst("filament used:".count).trimmingCharacters(in: .whitespaces)
@@ -234,7 +111,7 @@ enum GCodeDocument {
             }
         } else if lower.hasPrefix("layer_height") || lower.hasPrefix("layer height:") {
             if let val = trailingNumber(body), val > 0, val < 5 { summary.layerHeight = val }
-        } else if lower.hasPrefix("layer_count:") || lower.hasPrefix("total layers count") {
+        } else if lower.hasPrefix("layer_count:") || lower.hasPrefix("total layers count") || lower.hasPrefix("total layer number") {
             if let val = trailingNumber(body), val > 0 { summary.layerCount = max(summary.layerCount, Int(val.rounded())) }
         }
     }
@@ -257,13 +134,241 @@ enum GCodeDocument {
     }
 }
 
+/// Reads G-code one line at a time, so a big file can be fed in pieces without holding all of its text.
+struct GCodeParser {
+    private var summary = GCodeSummary()
+    private var layers: [GCodeLayer] = []
+    private var currentSegments: [GCodeSegment] = []
+    private var totalSegments = 0
+    private var absXYZ = true
+    private var absE = true
+    private var scale: Double = 1.0 // mm; G20 sets 25.4
+    private var x: Double = 0, y: Double = 0, z: Double = 0, e: Double = 0
+    private var currentLayerZ: Float = 0
+    private var hasLayerExtrusion = false
+    private var lastZ: Double = 0
+
+    private mutating func flushLayerIfNeeded(nextZ: Float) {
+        if !currentSegments.isEmpty && hasLayerExtrusion {
+            layers.append(GCodeLayer(index: layers.count + 1, z: currentLayerZ, segments: currentSegments))
+            currentSegments = []
+            hasLayerExtrusion = false
+        }
+        currentLayerZ = nextZ
+    }
+
+    /// Text made of whole lines (UTF-8), as read from a file in pieces.
+    mutating func consume(lines bytes: Data) {
+        let text = String(decoding: bytes, as: UTF8.self)
+        for line in text.split(whereSeparator: { $0.isNewline }) {
+            consume(line)
+        }
+    }
+
+    mutating func consume(_ rawLine: Substring) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { return }
+
+        // Parse slicer metadata comments.
+        if line.hasPrefix(";") {
+            GCodeDocument.parseComment(line, into: &summary)
+            let upper = line.uppercased()
+            if upper.hasPrefix(";LAYER:") || upper.hasPrefix(";LAYER_CHANGE") || upper.hasPrefix("; CHANGE_LAYER") {
+                flushLayerIfNeeded(nextZ: Float(z))
+            }
+            return
+        }
+
+        // Strip inline comments (`;` or `( ... )`).
+        var code = line
+        if let semi = code.firstIndex(of: ";") {
+            let comment = String(code[semi...])
+            GCodeDocument.parseComment(comment, into: &summary)
+            code = String(code[..<semi])
+        }
+        if let paren = code.firstIndex(of: "(") {
+            code = String(code[..<paren])
+        }
+        let tokens = code.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = tokens.first else { return }
+        let cmd = first.uppercased()
+
+        switch cmd {
+        case "G20": scale = 25.4
+        case "G21": scale = 1.0
+        case "G90": absXYZ = true
+        case "G91": absXYZ = false
+        case "M82": absE = true
+        case "M83": absE = false
+        case "M104", "M109":
+            if summary.nozzleTemp == nil, let s = GCodeDocument.param("S", in: tokens), s > 50 {
+                summary.nozzleTemp = Int(s.rounded())
+            }
+        case "M140", "M190":
+            if summary.bedTemp == nil, let s = GCodeDocument.param("S", in: tokens), s > 10 {
+                summary.bedTemp = Int(s.rounded())
+            }
+        case "G92":
+            if let nx = GCodeDocument.param("X", in: tokens) { x = nx * scale }
+            if let ny = GCodeDocument.param("Y", in: tokens) { y = ny * scale }
+            if let nz = GCodeDocument.param("Z", in: tokens) { z = nz * scale }
+            if let ne = GCodeDocument.param("E", in: tokens) { e = ne }
+        case "G0", "G00", "G1", "G01":
+            let oldX = x, oldY = y, oldZ = z, oldE = e
+            if let nx = GCodeDocument.param("X", in: tokens) { x = absXYZ ? nx * scale : x + nx * scale }
+            if let ny = GCodeDocument.param("Y", in: tokens) { y = absXYZ ? ny * scale : y + ny * scale }
+            if let nz = GCodeDocument.param("Z", in: tokens) { z = absXYZ ? nz * scale : z + nz * scale }
+            var deltaE: Double = 0
+            if let ne = GCodeDocument.param("E", in: tokens) {
+                if absE {
+                    deltaE = ne - oldE
+                    e = ne
+                } else {
+                    deltaE = ne
+                    e += ne
+                }
+            }
+            let isExtrusion = (cmd == "G1" || cmd == "G01") && deltaE > 1e-6 && (abs(x - oldX) > 1e-5 || abs(y - oldY) > 1e-5)
+            if isExtrusion {
+                if z > lastZ + 0.001 && hasLayerExtrusion {
+                    flushLayerIfNeeded(nextZ: Float(z))
+                } else if !hasLayerExtrusion {
+                    currentLayerZ = Float(z)
+                }
+                lastZ = z
+                hasLayerExtrusion = true
+                summary.minX = min(summary.minX, Float(min(oldX, x)))
+                summary.maxX = max(summary.maxX, Float(max(oldX, x)))
+                summary.minY = min(summary.minY, Float(min(oldY, y)))
+                summary.maxY = max(summary.maxY, Float(max(oldY, y)))
+                summary.minZ = min(summary.minZ, Float(min(oldZ, z)))
+                summary.maxZ = max(summary.maxZ, Float(max(oldZ, z)))
+            }
+            if abs(x - oldX) > 1e-5 || abs(y - oldY) > 1e-5 {
+                if totalSegments < GCodeDocument.maxSegments {
+                    currentSegments.append(GCodeSegment(
+                        x1: Float(oldX), y1: Float(oldY),
+                        x2: Float(x), y2: Float(y),
+                        isExtrusion: isExtrusion
+                    ))
+                    totalSegments += 1
+                } else {
+                    summary.truncated = true
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    mutating func finish() -> GCodeModel {
+        if !currentSegments.isEmpty && hasLayerExtrusion {
+            layers.append(GCodeLayer(index: layers.count + 1, z: currentLayerZ, segments: currentSegments))
+        } else if layers.isEmpty && !currentSegments.isEmpty {
+            // Pure CNC / laser G-code without E axis: keep toolpaths as a single preview layer.
+            for seg in currentSegments {
+                summary.minX = min(summary.minX, min(seg.x1, seg.x2))
+                summary.maxX = max(summary.maxX, max(seg.x1, seg.x2))
+                summary.minY = min(summary.minY, min(seg.y1, seg.y2))
+                summary.maxY = max(summary.maxY, max(seg.y1, seg.y2))
+            }
+            layers.append(GCodeLayer(index: 1, z: currentLayerZ, segments: currentSegments))
+        }
+        currentSegments = []
+        summary.layerCount = max(summary.layerCount, layers.count)
+        return GCodeModel(summary: summary, layers: layers)
+    }
+}
+
+/// Feeds a G-code file to the parser in pieces, cut only at line ends, and keeps its beginning for the Code tab.
+struct GCodeStream {
+    /// A file up to this size shows in full on the Code tab, like any G-code file before.
+    static let fullCodeBytes = PlainTextFile.maxBytes
+    /// A bigger file shows this much of its beginning on the Code tab.
+    static let partialCodeBytes = 2 * 1024 * 1024
+
+    private var parser = GCodeParser()
+    private var carry = Data()
+    private var head = Data()
+    private var total = 0
+
+    mutating func feed(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        total += chunk.count
+        if head.count < Self.fullCodeBytes + 1 {
+            head.append(chunk.prefix(Self.fullCodeBytes + 1 - head.count))
+        }
+        carry.append(chunk)
+        // CR and LF never occur inside a multi-byte UTF-8 character, so cutting after one is safe.
+        guard let cut = carry.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }) else { return }
+        parser.consume(lines: carry[carry.startIndex...cut])
+        carry.removeSubrange(carry.startIndex...cut)
+    }
+
+    mutating func finish() throws -> GCodeFileLoader.Loaded {
+        if !carry.isEmpty {
+            parser.consume(lines: carry)
+            carry.removeAll()
+        }
+        let model = parser.finish()
+        let partial = total > Self.fullCodeBytes
+        var shown = partial ? head.prefix(Self.partialCodeBytes) : head
+        if partial, let cut = shown.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            shown = shown[shown.startIndex...cut]
+        }
+        let document = try (try? PlainTextFile.decode(Data(shown))) ?? PlainTextFile.decode(Data())
+        return GCodeFileLoader.Loaded(document: document, model: model, partialCode: partial)
+    }
+}
+
+/// Opens a G-code file for the viewer. Up to 10 MB it's read as text, as before; a bigger file is read in
+/// pieces, so the preview covers the whole print and the Code tab shows the beginning.
+enum GCodeFileLoader {
+    struct Loaded {
+        let document: PlainTextDocument
+        let model: GCodeModel
+        /// The Code tab shows only the beginning of the file.
+        let partialCode: Bool
+    }
+
+    static func load(_ url: URL) throws -> Loaded {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if size <= PlainTextFile.maxBytes {
+            let document = try PlainTextFile.load(url)
+            return Loaded(document: document, model: GCodeDocument.parse(document.text), partialCode: false)
+        }
+        return try Files.read(url) { item in
+            let handle = try FileHandle(forReadingFrom: item)
+            defer { try? handle.close() }
+            var stream = GCodeStream()
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                stream.feed(chunk)
+            }
+            return try stream.finish()
+        }
+    }
+}
+
+/// What the G-code viewer adds for big files and sliced 3MF files.
+struct GCodeViewExtras {
+    /// The Code tab shows only the beginning of the file.
+    var partialCode = false
+    /// Plates in a sliced 3MF file; with more than one the viewer offers a plate menu.
+    var plates: [Int] = []
+    var plate: Int?
+    var loadPlate: ((Int) async throws -> GCodeFileLoader.Loaded)?
+}
+
 final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
-    private let document: PlainTextDocument
-    private let model: GCodeModel
+    private var document: PlainTextDocument
+    private var model: GCodeModel
+    private var extras: GCodeViewExtras
+    private var loadingPlate = false
 
     private let topBar = UIView()
     private let modeSwitch = UISegmentedControl(items: ["Preview", "Code"])
     private let travelButton = UIButton(type: .system)
+    private let plateButton = UIButton(type: .system)
     private let summaryLabel = UILabel()
     private let contentHost = UIView()
     private let scroll = UIScrollView()
@@ -278,9 +383,10 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
     private var showTravel = false
     private var laidOutSize = CGSize.zero
 
-    init(document: PlainTextDocument, model: GCodeModel) {
+    init(document: PlainTextDocument, model: GCodeModel, extras: GCodeViewExtras = GCodeViewExtras()) {
         self.document = document
         self.model = model
+        self.extras = extras
         self.currentLayerIndex = max(0, model.layers.count - 1)
         super.init(nibName: nil, bundle: nil)
     }
@@ -305,6 +411,19 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
         travelButton.translatesAutoresizingMaskIntoConstraints = false
         travelButton.addTarget(self, action: #selector(toggleTravel), for: .touchUpInside)
         topBar.addSubview(travelButton)
+
+        // Sliced 3MF files with more than one plate: pick the plate to show.
+        var plateCfg = UIButton.Configuration.gray()
+        plateCfg.cornerStyle = .capsule
+        plateCfg.buttonSize = .small
+        plateCfg.image = UIImage(systemName: "square.grid.2x2")
+        plateCfg.imagePadding = 6
+        plateButton.configuration = plateCfg
+        plateButton.showsMenuAsPrimaryAction = true
+        plateButton.translatesAutoresizingMaskIntoConstraints = false
+        plateButton.accessibilityIdentifier = "gcode-plate"
+        topBar.addSubview(plateButton)
+        updatePlateMenu()
 
         modeSwitch.selectedSegmentIndex = model.layers.isEmpty ? 1 : 0
         modeSwitch.translatesAutoresizingMaskIntoConstraints = false
@@ -373,6 +492,10 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
             travelButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             travelButton.topAnchor.constraint(equalTo: topBar.topAnchor, constant: 8),
 
+            plateButton.leadingAnchor.constraint(equalTo: travelButton.trailingAnchor, constant: 8),
+            plateButton.centerYAnchor.constraint(equalTo: travelButton.centerYAnchor),
+            plateButton.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8),
+
             modeSwitch.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
             modeSwitch.centerYAnchor.constraint(equalTo: travelButton.centerYAnchor),
 
@@ -432,7 +555,65 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
         else if let n = model.summary.nozzleTemp { parts.append("Nozzle \(n)°C") }
         if let size = model.summary.sizeText { parts.append(size) }
         if model.summary.truncated { parts.append("preview capped") }
+        if extras.partialCode { parts.append("Code shows the first 2 MB") }
         return parts.isEmpty ? "G-code toolpath" : parts.joined(separator: " · ")
+    }
+
+    private func updatePlateMenu() {
+        plateButton.isHidden = extras.plates.count < 2
+        guard extras.plates.count >= 2 else { return }
+        let current = extras.plate ?? extras.plates[0]
+        var configuration = plateButton.configuration ?? UIButton.Configuration.gray()
+        configuration.title = "Plate \(current)"
+        configuration.showsActivityIndicator = loadingPlate
+        plateButton.configuration = configuration
+        plateButton.accessibilityLabel = "Plate"
+        plateButton.accessibilityValue = "\(current)"
+        plateButton.menu = UIMenu(children: extras.plates.map { plate in
+            UIAction(title: "Plate \(plate)", state: plate == current ? .on : .off) { [weak self] _ in
+                self?.choosePlate(plate)
+            }
+        })
+    }
+
+    private func choosePlate(_ plate: Int) {
+        guard plate != (extras.plate ?? extras.plates.first), !loadingPlate, let load = extras.loadPlate else { return }
+        loadingPlate = true
+        updatePlateMenu()
+        Task { [weak self] in
+            let result: Result<GCodeFileLoader.Loaded, Error>
+            do { result = .success(try await load(plate)) } catch { result = .failure(error) }
+            guard let self else { return }
+            self.loadingPlate = false
+            switch result {
+            case let .success(loaded):
+                self.display(loaded, plate: plate)
+            case let .failure(error):
+                self.updatePlateMenu()
+                self.summaryLabel.text = error.localizedDescription
+            }
+        }
+    }
+
+    private func display(_ loaded: GCodeFileLoader.Loaded, plate: Int) {
+        document = loaded.document
+        model = loaded.model
+        extras.partialCode = loaded.partialCode
+        extras.plate = plate
+        if let code = codeController {
+            code.willMove(toParent: nil)
+            code.view.removeFromSuperview()
+            code.removeFromParent()
+            codeController = nil
+        }
+        currentLayerIndex = max(0, model.layers.count - 1)
+        layerSlider.maximumValue = Float(max(0, model.layers.count - 1))
+        layerSlider.value = Float(currentLayerIndex)
+        layerSlider.isEnabled = model.layers.count > 1
+        summaryLabel.text = summaryText()
+        updatePlateMenu()
+        refreshMode()
+        updateLayerUI()
     }
 
     @objc private func modeChanged() { refreshMode() }
