@@ -3,18 +3,48 @@ import XCTest
 final class LocationChoiceTests: XCTestCase {
     func testWorkspaceChromeKeepsBothPaneActionsReachable() {
         let app = XCUIApplication()
-        app.launchArguments += ["-tabMode", "NO", "-activeTab", "0"]
         app.launch()
         let mode = app.buttons["view-mode"]
-        XCTAssertTrue(mode.waitForExistence(timeout: 15))
-        XCTAssertTrue(app.buttons["usb-mode-button"].isHittable)
+        XCTAssertTrue(mode.waitForExistence(timeout: 15), app.debugDescription)
+        // Avoid -tabMode/-activeTab launch arguments: NSArgumentDomain overrides @AppStorage writes.
+        if mode.label == "Show both panes" {
+            mode.tap()
+        }
+        defer {
+            if mode.exists && mode.label == "Show both panes" && mode.isHittable {
+                mode.tap()
+            }
+        }
+        let selectA = app.buttons["select-mode-A"]
+        let selectB = app.buttons["select-mode-B"]
+        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+
         mode.tap()
-        app.buttons["tab-1"].tap()
-        XCTAssertTrue(app.buttons["select-mode-B"].isHittable)
-        app.buttons["tab-0"].tap()
-        XCTAssertTrue(app.buttons["select-mode-A"].isHittable)
+        let tab1 = app.buttons["tab-1"]
+        XCTAssertTrue(waitUntilHittable(tab1), app.debugDescription)
+        tab1.tap()
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+
+        let tab0 = app.buttons["tab-0"]
+        XCTAssertTrue(waitUntilHittable(tab0), app.debugDescription)
+        tab0.tap()
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+
         mode.tap()
-        XCTAssertTrue(app.buttons["select-mode-B"].isHittable)
+        XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+    }
+
+    private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if element.exists && element.isHittable { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < deadline
+        return element.exists && element.isHittable
     }
 
     func testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand() {

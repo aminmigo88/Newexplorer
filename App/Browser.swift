@@ -703,12 +703,14 @@ struct ExplorerView: View {
                         Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
                             .foregroundStyle(usbBridge.connectedPeer != nil ? .green : (usbBridge.isRunning ? Seaglass.accent : .secondary))
                             .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("USB Cable Mode")
                     .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(tabMode ? "Show both panes" : "Show one pane with tabs")
                     .accessibilityIdentifier("view-mode")
@@ -757,7 +759,7 @@ struct ExplorerView: View {
                                 catch { notice = error.localizedDescription }
                             }
                         }.disabled(transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running)
-                    } label: { Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44) }.disabled(working)
+                    } label: { Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.disabled(working)
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 4)
