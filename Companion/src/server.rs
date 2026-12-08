@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,6 +20,11 @@ use crate::protocol::{
     percent_encode_path, read_request_head, read_small_body, stream_request_body, xml_escape,
     HttpRequestHead, JsonVal,
 };
+use crate::self_update::{
+    install, is_newer, parse_version, schedule_restart, validate_upload, SelfUpdateTarget,
+    UpdateError, MAX_UPDATE_BYTES,
+};
+use crate::thumbs::{self, ThumbError};
 
 pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,11 +47,30 @@ pub struct ServerConfig {
     pub auth: AuthMode,
     pub fast_extensions: bool,
     pub max_streams: usize,
+    /// "Share over Wi-Fi". When off, only loopback connections (the reverse USB tunnel and this PC)
+    /// are served; connections from the network are closed at once.
+    pub lan_enabled: Arc<AtomicBool>,
+    /// Windows Shell thumbnails at `/_nx/v1/thumb`.
+    pub thumbnails: bool,
+    /// Where `/_nx/v1/companion/update` installs a newer Companion (Windows, or a test file).
+    pub self_update: Option<SelfUpdateTarget>,
 }
 
 impl ServerConfig {
     pub fn current_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
+    }
+
+    /// The Fast Companion features this server offers, as advertised in OPTIONS and `/caps`.
+    pub fn feature_list(&self) -> Vec<&'static str> {
+        let mut features = vec!["fast-list", "sha256", "range-download", "chunked-upload", "search", "measure"];
+        if self.thumbnails {
+            features.push("thumbnail");
+        }
+        if self.self_update.is_some() {
+            features.push("self-update");
+        }
+        features
     }
 
     pub fn current_root_name(&self) -> String {
@@ -113,6 +137,16 @@ impl CompanionServer {
             }
             match stream_res {
                 Ok(stream) => {
+                    if !self.config.lan_enabled.load(Ordering::Relaxed) {
+                        let local = stream
+                            .peer_addr()
+                            .map(|a| a.ip().is_loopback())
+                            .unwrap_or(false);
+                        if !local {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                    }
                     let config = self.config.clone();
                     let uploads = self.uploads.clone();
                     thread::spawn(move || {
@@ -141,6 +175,11 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
+    // Requests through the reverse USB tunnel arrive from loopback; Wi-Fi requests don't.
+    let from_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
 
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
@@ -207,8 +246,15 @@ fn handle_connection(
             break;
         }
 
-        let (cont, payload_bytes) =
-            dispatch_request(&head, &mut reader, &mut writer, &config, &uploads, keep_alive)?;
+        let (cont, payload_bytes) = dispatch_request(
+            &head,
+            &mut reader,
+            &mut writer,
+            &config,
+            &uploads,
+            keep_alive,
+            from_loopback,
+        )?;
         bytes_transferred = bytes_transferred.saturating_add(payload_bytes);
         if !cont || !keep_alive {
             break;
@@ -284,6 +330,7 @@ fn dispatch_request(
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
+    from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     // Fast Companion extensions under `/_nx/v1/`
     if head.path.starts_with("/_nx/v1/") {
@@ -299,12 +346,13 @@ fn dispatch_request(
             )?;
             return Ok((false, 0));
         }
-        return handle_fast_api(head, reader, writer, config, uploads, keep_alive);
+        return handle_fast_api(head, reader, writer, config, uploads, keep_alive, from_loopback);
     }
 
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
+            let capabilities = config.feature_list().join(",");
             let mut extra: Vec<(&str, &str)> = vec![
                 ("DAV", "1, 2"),
                 (
@@ -317,10 +365,7 @@ fn dispatch_request(
             if config.fast_extensions {
                 extra.push(("X-NewExplorer-Companion", "1"));
                 extra.push(("X-NewExplorer-Version", COMPANION_VERSION));
-                extra.push((
-                    "X-NewExplorer-Capabilities",
-                    "fast-list,sha256,range-download,chunked-upload,search,measure",
-                ));
+                extra.push(("X-NewExplorer-Capabilities", capabilities.as_str()));
             }
             write_simple_response(writer, 200, "OK", "text/plain", b"", keep_alive, &extra)?;
             Ok((keep_alive, 0))
@@ -426,18 +471,26 @@ fn handle_fast_api(
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
+    from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     let sub = &head.path["/_nx/v1/".len()..];
 
     if head.method == "GET" && sub == "caps" {
         let _ = read_small_body(reader, head);
+        let features = config
+            .feature_list()
+            .iter()
+            .map(|f| json_escape(f))
+            .collect::<Vec<_>>()
+            .join(",");
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[\"fast-list\",\"sha256\",\"range-download\",\"chunked-upload\",\"search\",\"measure\"]}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
             config.max_streams,
-            DEFAULT_UPLOAD_CHUNK_SIZE
+            DEFAULT_UPLOAD_CHUNK_SIZE,
+            features
         );
         write_simple_response(
             writer,
@@ -609,6 +662,15 @@ fn handle_fast_api(
             Err(e) => write_fs_error(writer, e, keep_alive)?,
         }
         return Ok((keep_alive, 0));
+    }
+
+    if head.method == "GET" && sub == "thumb" {
+        let _ = read_small_body(reader, head);
+        return handle_thumbnail(head, writer, config, keep_alive);
+    }
+
+    if head.method == "POST" && sub == "companion/update" {
+        return handle_companion_update(head, reader, writer, config, from_loopback);
     }
 
     if head.method == "POST" && sub == "upload/init" {
@@ -788,6 +850,199 @@ fn handle_fast_api(
         &[],
     )?;
     Ok((keep_alive, 0))
+}
+
+/// `GET /_nx/v1/thumb?path=…&px=…`: the thumbnail Windows shows for a file, as JPEG.
+/// 404 means there is none (the app then keeps its type icon and doesn't ask again).
+fn handle_thumbnail(
+    head: &HttpRequestHead,
+    writer: &mut TcpStream,
+    config: &ServerConfig,
+    keep_alive: bool,
+) -> io::Result<(bool, u64)> {
+    let not_found = |writer: &mut TcpStream, msg: &str| {
+        write_simple_response(
+            writer,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            msg.as_bytes(),
+            keep_alive,
+            &[],
+        )
+    };
+    if !config.thumbnails {
+        not_found(writer, "Thumbnails aren't available on this computer.")?;
+        return Ok((keep_alive, 0));
+    }
+    let target = head.query.get("path").map(|s| s.as_str()).unwrap_or("/");
+    let px = thumbs::clamp_px(head.query.get("px").and_then(|v| v.parse::<u32>().ok()));
+    let full = match resolve_jailed_path(&config.current_root(), target) {
+        Ok((_, full)) => full,
+        Err(e) => {
+            write_fs_error(writer, e, keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    };
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            not_found(writer, "Only files have thumbnails.")?;
+            return Ok((keep_alive, 0));
+        }
+        Err(e) => {
+            write_fs_error(writer, FsError::from(e), keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    }
+    match thumbs::thumbnail_jpeg(&full, px) {
+        Ok(jpeg) => {
+            write_simple_response(
+                writer,
+                200,
+                "OK",
+                "image/jpeg",
+                &jpeg,
+                keep_alive,
+                &[("Cache-Control", "private, max-age=3600")],
+            )?;
+            Ok((keep_alive, jpeg.len() as u64))
+        }
+        Err(ThumbError::Failed(msg)) => {
+            write_simple_response(
+                writer,
+                500,
+                "Internal Server Error",
+                "text/plain; charset=utf-8",
+                msg.as_bytes(),
+                keep_alive,
+                &[],
+            )?;
+            Ok((keep_alive, 0))
+        }
+        Err(other) => {
+            not_found(writer, &other.to_string())?;
+            Ok((keep_alive, 0))
+        }
+    }
+}
+
+/// `POST /_nx/v1/companion/update`: replace this Companion with a newer build sent by NewExplorer
+/// over the USB cable. Headers: `X-Companion-Version`, `X-Content-SHA256`, `Content-Length`.
+/// Every refusal closes the connection, so an unread body is never taken as the next request.
+fn handle_companion_update(
+    head: &HttpRequestHead,
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+    config: &ServerConfig,
+    from_loopback: bool,
+) -> io::Result<(bool, u64)> {
+    let refuse = |writer: &mut TcpStream, code: u16, reason: &str, msg: &str| {
+        write_simple_response(
+            writer,
+            code,
+            reason,
+            "text/plain; charset=utf-8",
+            msg.as_bytes(),
+            false,
+            &[],
+        )
+        .map(|_| (false, 0u64))
+    };
+    // A refusal before the body is read still takes it in (bounded), so the client sees the
+    // answer instead of a reset connection.
+    let refuse_unread = |reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, code: u16, reason: &str, msg: &str| {
+        if head.content_length().is_some_and(|n| n <= MAX_UPDATE_BYTES) {
+            let _ = stream_request_body(reader, head, Some(MAX_UPDATE_BYTES), |_| Ok(()));
+        }
+        refuse(writer, code, reason, msg)
+    };
+    let Some(target) = config.self_update.clone() else {
+        return refuse_unread(reader, writer, 404, "Not Found", "This Companion can't be updated from the phone.");
+    };
+    if !from_loopback {
+        return refuse_unread(
+            reader,
+            writer,
+            403,
+            "Forbidden",
+            "Connect the USB cable to update NewExplorer Companion.",
+        );
+    }
+    let version = head.header("x-companion-version").unwrap_or("").trim().to_string();
+    if parse_version(&version).is_none() {
+        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
+    }
+    if !is_newer(&version, COMPANION_VERSION) {
+        let msg = format!("This Companion is already {COMPANION_VERSION}; it only installs newer versions.");
+        return refuse_unread(reader, writer, 409, "Conflict", &msg);
+    }
+    let expected = head
+        .header("x-content-sha256")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+    let Some(expected) = expected else {
+        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Content-SHA256.");
+    };
+    let Some(length) = head.content_length() else {
+        return refuse(writer, 411, "Length Required", "Content-Length is required.");
+    };
+    if length == 0 || length > MAX_UPDATE_BYTES {
+        return refuse(writer, 413, "Payload Too Large", "The update has an impossible size.");
+    }
+    if head.expects_continue() {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        writer.flush()?;
+    }
+    let mut hasher = Sha256::new();
+    let mut bytes = Vec::with_capacity(length as usize);
+    let received = stream_request_body(reader, head, Some(MAX_UPDATE_BYTES), |chunk| {
+        hasher.update(chunk);
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    });
+    match received {
+        Ok(n) if n == length => {}
+        _ => return refuse(writer, 400, "Bad Request", "The update upload was interrupted."),
+    }
+    let actual = hasher.finalize_hex();
+    if let Err(UpdateError::Rejected(code, msg)) = validate_upload(&bytes, &version, &expected, &actual) {
+        return refuse(writer, code, "Rejected", &msg);
+    }
+    let staged = match target.staging_path() {
+        Ok(p) => p,
+        Err(e) => return refuse(writer, 500, "Internal Server Error", &format!("Couldn't stage the update: {e}")),
+    };
+    if let Err(e) = fs::write(&staged, &bytes) {
+        let _ = fs::remove_file(&staged);
+        return refuse(writer, 500, "Internal Server Error", &format!("Couldn't save the update: {e}"));
+    }
+    if let Err(e) = install(&target, &staged) {
+        let _ = fs::remove_file(&staged);
+        return refuse(
+            writer,
+            500,
+            "Internal Server Error",
+            &format!("Couldn't replace the Companion: {e}"),
+        );
+    }
+    let body = format!(
+        "{{\"ok\":true,\"version\":{},\"sha256\":{},\"restarting\":{}}}",
+        json_escape(&version),
+        json_escape(&actual),
+        if target.relaunch { "true" } else { "false" }
+    );
+    write_simple_response(
+        writer,
+        202,
+        "Accepted",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        false,
+        &[],
+    )?;
+    schedule_restart(target);
+    Ok((false, length))
 }
 
 fn handle_propfind(
@@ -1191,6 +1446,16 @@ mod tests {
         auth: AuthMode,
         fast_extensions: bool,
     ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+        start_configured_server("127.0.0.1:0", auth, fast_extensions, true, None)
+    }
+
+    fn start_configured_server(
+        bind: &str,
+        auth: AuthMode,
+        fast_extensions: bool,
+        lan_enabled: bool,
+        self_update: Option<SelfUpdateTarget>,
+    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
@@ -1199,14 +1464,174 @@ mod tests {
             auth,
             fast_extensions,
             max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(lan_enabled)),
+            thumbnails: thumbs::supported(),
+            self_update,
         };
-        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
         let flag = server.shutdown_handle();
         thread::spawn(move || {
             let _ = server.serve();
         });
         (dir, addr, flag)
+    }
+
+    /// This machine's non-loopback IPv4 address, when it has one.
+    fn network_ip() -> Option<std::net::IpAddr> {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        sock.connect("192.0.2.1:80").ok()?;
+        let ip = sock.local_addr().ok()?.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    #[test]
+    fn lan_switch_off_serves_loopback_and_closes_network_connections() {
+        let (dir, addr, shutdown) = start_configured_server(
+            "0.0.0.0:0",
+            AuthMode::Token("LAN".to_string()),
+            true,
+            false,
+            None,
+        );
+        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let (code, _, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer LAN")], b"");
+        assert_eq!(code, 200, "loopback (USB tunnel) keeps working with Wi-Fi sharing off");
+        if let Some(ip) = network_ip() {
+            let mut s = TcpStream::connect(SocketAddr::new(ip, addr.port())).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = s.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer LAN\r\n\r\n");
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            assert!(resp.is_empty(), "a network peer must get no response when Wi-Fi sharing is off");
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caps_and_options_advertise_thumbnail_and_self_update_only_when_available() {
+        let token = ("Authorization", "Bearer CAPS");
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("CAPS".to_string()), true);
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[token], b"");
+        let (_, _, caps) = raw_request(addr, "GET", "/_nx/v1/caps", &[token], b"");
+        let caps = String::from_utf8_lossy(&caps).to_string();
+        assert_eq!(headers.contains("thumbnail"), cfg!(windows));
+        assert_eq!(caps.contains("\"thumbnail\""), cfg!(windows));
+        assert!(!headers.contains("self-update"));
+        assert!(!caps.contains("self-update"));
+        fs::write(dir.join("a.txt"), b"x").unwrap();
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/thumb?path=/a.txt&px=64", &[token], b"");
+        assert_ne!(code, 200, "plain text has no Shell thumbnail");
+        if !cfg!(windows) {
+            assert_eq!(code, 404, "non-Windows Companions have no thumbnails at all");
+        }
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/thumb?path=/../outside.txt", &[token], b"");
+        assert!(code == 403 || code == 400 || code == 404, "path escapes stay jailed (got {code})");
+        // Without a target, updates are refused outright.
+        let exe = crate::self_update::tests::fake_companion_exe("99.0.0");
+        let sha = {
+            let mut h = Sha256::new();
+            h.update(&exe);
+            h.finalize_hex()
+        };
+        let (code, _, _) = raw_request(
+            addr,
+            "POST",
+            "/_nx/v1/companion/update",
+            &[token, ("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &sha)],
+            &exe,
+        );
+        assert_eq!(code, 404);
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_update_checks_usb_version_digest_and_installs() {
+        let work = std::env::temp_dir().join(format!("nx-upd-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&work).unwrap();
+        let exe_path = work.join("newexplorer-companion.exe");
+        fs::write(&exe_path, b"running build").unwrap();
+        let target = SelfUpdateTarget { exe_path: exe_path.clone(), relaunch: false };
+        let token = ("Authorization", "Bearer UPD");
+        let (dir, addr, shutdown) = start_configured_server(
+            "0.0.0.0:0",
+            AuthMode::Token("UPD".to_string()),
+            true,
+            true,
+            Some(target.clone()),
+        );
+        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let (_, headers, caps) = raw_request(local, "GET", "/_nx/v1/caps", &[token], b"");
+        assert!(String::from_utf8_lossy(&caps).contains("\"self-update\""), "{headers}");
+
+        let sha_of = |bytes: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            h.finalize_hex()
+        };
+        let newer = crate::self_update::tests::fake_companion_exe("99.0.0");
+        let newer_sha = sha_of(&newer);
+        let post = |version: &str, sha: &str, body: &[u8]| {
+            raw_request(
+                local,
+                "POST",
+                "/_nx/v1/companion/update",
+                &[token, ("X-Companion-Version", version), ("X-Content-SHA256", sha)],
+                body,
+            )
+        };
+
+        // Not newer than this Companion.
+        let same = crate::self_update::tests::fake_companion_exe(COMPANION_VERSION);
+        let (code, _, _) = post(COMPANION_VERSION, &sha_of(&same), &same);
+        assert_eq!(code, 409);
+        let (code, _, _) = post("0.0.1", &sha_of(&same), &same);
+        assert_eq!(code, 409);
+        // Digest mismatch, wrong program, wrong marker, missing token.
+        let (code, _, _) = post("99.0.0", &"0".repeat(64), &newer);
+        assert_eq!(code, 400);
+        let text = b"not a program".to_vec();
+        let (code, _, _) = post("99.0.0", &sha_of(&text), &text);
+        assert_eq!(code, 400);
+        let (code, _, _) = post("98.0.0", &newer_sha, &newer);
+        assert_eq!(code, 400);
+        let (code, _, _) = raw_request(
+            local,
+            "POST",
+            "/_nx/v1/companion/update",
+            &[("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &newer_sha)],
+            b"",
+        );
+        assert_eq!(code, 401);
+        assert_eq!(fs::read(&exe_path).unwrap(), b"running build", "refused updates change nothing");
+
+        // Over Wi-Fi the update is refused even with the right token.
+        if let Some(ip) = network_ip() {
+            let (code, _, _) = raw_request(
+                SocketAddr::new(ip, addr.port()),
+                "POST",
+                "/_nx/v1/companion/update",
+                &[token, ("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &newer_sha)],
+                &newer,
+            );
+            assert_eq!(code, 403);
+            assert_eq!(fs::read(&exe_path).unwrap(), b"running build");
+        }
+
+        let (code, _, body) = post("99.0.0", &newer_sha, &newer);
+        assert_eq!(code, 202, "{}", String::from_utf8_lossy(&body));
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert!(body.contains("\"version\":\"99.0.0\""));
+        assert!(body.contains(&newer_sha));
+        assert!(body.contains("\"restarting\":false"));
+        assert_eq!(fs::read(&exe_path).unwrap(), newer);
+        assert_eq!(fs::read(target.old_path()).unwrap(), b"running build");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&work);
     }
 
     fn raw_request(
