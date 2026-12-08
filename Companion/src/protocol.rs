@@ -46,7 +46,7 @@ impl HttpRequestHead {
 
     pub fn expects_continue(&self) -> bool {
         self.header("expect")
-            .map(|v| v.eq_ignore_ascii_case("100-continue"))
+            .map(|v| v.to_ascii_lowercase().contains("100-continue"))
             .unwrap_or(false)
     }
 }
@@ -650,19 +650,24 @@ mod tests {
         assert_eq!(parse_byte_range(Some("bytes=1000-1005"), 1000), Err(()));
         assert_eq!(parse_byte_range(Some("bytes=50-10"), 1000), Err(()));
         assert_eq!(parse_byte_range(None, 1000), Ok(None));
+        // 64-bit offsets past 2 GiB and 4 GiB must parse without 32-bit truncation.
+        assert_eq!(
+            parse_byte_range(Some("bytes=4294967296-4299161599"), 5_368_709_120),
+            Ok(Some((4_294_967_296, 4_299_161_599)))
+        );
     }
 
     #[test]
     fn flat_json_parser_handles_unicode_escapes_and_numbers() {
         let obj = parse_flat_json_object(
-            r#"{"path":"/Docs/caf\u00e9 \uD83D\uDE80.txt","size":1048576,"overwrite":true,"sha256":null}"#,
+            r#"{"path":"/Docs/caf\u00e9 \uD83D\uDE80.txt","size":5368709120,"overwrite":true,"sha256":null}"#,
         )
         .unwrap();
         assert_eq!(
             obj.get("path"),
             Some(&JsonVal::Str("/Docs/café 🚀.txt".to_string()))
         );
-        assert_eq!(obj.get("size"), Some(&JsonVal::Int(1048576)));
+        assert_eq!(obj.get("size"), Some(&JsonVal::Int(5_368_709_120)));
         assert_eq!(obj.get("overwrite"), Some(&JsonVal::Bool(true)));
         assert_eq!(obj.get("sha256"), Some(&JsonVal::Null));
     }

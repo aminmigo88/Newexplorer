@@ -534,10 +534,23 @@ pub struct UploadSession {
     pub staged_path: PathBuf,
     pub expected_size: u64,
     pub overwrite: bool,
-    pub created: Instant,
+    pub last_activity: Mutex<Instant>,
+    /// Single open handle for the staged file, locked only around short disk seek+write slices
+    /// (never while waiting on network reads) and dropped before commit/abort rename on Windows.
+    file: Mutex<Option<File>>,
     /// Shared lock held for reading during chunk writes, and exclusively during commit/abort
     /// so zero Windows file handles remain open when renaming or deleting `staged_path`.
     pub io_gate: RwLock<bool>,
+}
+
+impl UploadSession {
+    fn close_file(&self) {
+        if let Ok(mut guard) = self.file.lock() {
+            if let Some(mut f) = guard.take() {
+                let _ = f.flush();
+            }
+        }
+    }
 }
 
 impl UploadManager {
@@ -574,15 +587,16 @@ impl UploadManager {
 
         let id = generate_hex_id().map_err(FsError::Io)?;
         let staged_path = parent.join(format!(".NX-up-{id}"));
-        {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged_path)?;
-            if expected_size > 0 {
-                file.set_len(expected_size)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)?;
+        if expected_size > 0 {
+            if let Err(e) = file.set_len(expected_size) {
+                drop(file);
+                let _ = fs::remove_file(&staged_path);
+                return Err(FsError::from(e));
             }
-            // Handle dropped here before returning so parallel writers / commit never conflict on Windows.
         }
 
         let session = std::sync::Arc::new(UploadSession {
@@ -590,12 +604,14 @@ impl UploadManager {
             staged_path,
             expected_size,
             overwrite,
-            created: Instant::now(),
+            last_activity: Mutex::new(Instant::now()),
+            file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
         });
 
         let mut map = self.sessions.lock().unwrap();
         if map.len() >= MAX_UPLOAD_SESSIONS {
+            session.close_file();
             let _ = fs::remove_file(&session.staged_path);
             return Err(FsError::Conflict("Too many active upload sessions.".to_string()));
         }
@@ -603,9 +619,12 @@ impl UploadManager {
         Ok(id)
     }
 
-    pub fn write_chunk<F>(&self, id: &str, offset: u64, chunk_len: u64, writer_fn: F) -> Result<u64, FsError>
+    /// Streams a chunk at `offset` into the session's staged file.
+    /// `reader_fn` receives a slice-writing sink that acquires the file mutex only for each
+    /// short disk write so parallel streams can read from network sockets concurrently.
+    pub fn write_chunk<F>(&self, id: &str, offset: u64, chunk_len: u64, reader_fn: F) -> Result<u64, FsError>
     where
-        F: FnOnce(&mut File) -> io::Result<u64>,
+        F: FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64>,
     {
         let session = {
             let map = self.sessions.lock().unwrap();
@@ -628,10 +647,34 @@ impl UploadManager {
             return Err(FsError::Conflict("Upload session is already closed.".to_string()));
         }
 
-        let mut file = OpenOptions::new().write(true).open(&session.staged_path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let written = writer_fn(&mut file)?;
-        file.flush()?;
+        if let Ok(mut ts) = session.last_activity.lock() {
+            *ts = Instant::now();
+        }
+
+        let mut cursor = offset;
+        let mut write_slice = |bytes: &[u8]| -> io::Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let mut guard = session.file.lock().unwrap();
+            let Some(file) = guard.as_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Upload file handle is closed.",
+                ));
+            };
+            file.seek(SeekFrom::Start(cursor))?;
+            file.write_all(bytes)?;
+            cursor = cursor
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Chunk offset overflow"))?;
+            Ok(())
+        };
+
+        let written = reader_fn(&mut write_slice)?;
+        if let Ok(mut ts) = session.last_activity.lock() {
+            *ts = Instant::now();
+        }
         Ok(written)
     }
 
@@ -646,9 +689,11 @@ impl UploadManager {
         }
         .ok_or_else(|| FsError::NotFound("Upload session not found.".to_string()))?;
 
-        // Wait for any in-flight chunk writes to finish and close their handles.
+        // Wait for any in-flight chunk writes to finish and close the file handle cleanly before
+        // hashing and renaming (required on Windows where open handles block rename/delete).
         let mut active = session.io_gate.write().unwrap();
         *active = false;
+        session.close_file();
 
         let (actual_sha, actual_size) = match sha256_file(&session.staged_path) {
             Ok(pair) => pair,
@@ -697,6 +742,7 @@ impl UploadManager {
         if let Some(session) = session {
             let mut active = session.io_gate.write().unwrap();
             *active = false;
+            session.close_file();
             let _ = fs::remove_file(&session.staged_path);
             true
         } else {
@@ -710,7 +756,12 @@ impl UploadManager {
             let mut map = self.sessions.lock().unwrap();
             let now = Instant::now();
             map.retain(|_, s| {
-                if now.duration_since(s.created) > STALE_UPLOAD_TTL {
+                let last = s
+                    .last_activity
+                    .lock()
+                    .map(|t| *t)
+                    .unwrap_or(now);
+                if now.duration_since(last) > STALE_UPLOAD_TTL {
                     expired.push(s.clone());
                     false
                 } else {
@@ -721,6 +772,7 @@ impl UploadManager {
         for s in expired {
             let mut active = s.io_gate.write().unwrap();
             *active = false;
+            s.close_file();
             let _ = fs::remove_file(&s.staged_path);
         }
     }
@@ -730,6 +782,7 @@ impl Drop for UploadManager {
     fn drop(&mut self) {
         if let Ok(mut map) = self.sessions.lock() {
             for (_, s) in map.drain() {
+                s.close_file();
                 let _ = fs::remove_file(&s.staged_path);
             }
         }
@@ -754,6 +807,58 @@ mod tests {
         let (norm, resolved) = resolve_jailed_path(&root, "///sub//newfile.txt").unwrap();
         assert_eq!(norm, "/sub/newfile.txt");
         assert_eq!(resolved, root.join("sub").join("newfile.txt"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upload_manager_idempotent_retry_and_single_handle_commit_work() {
+        let tmp = std::env::temp_dir().join(format!("nx-upm-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+
+        let id = mgr.init_upload(&root, "/big.bin", 16384, true).unwrap();
+
+        // Write second half, then write first half with corrupt bytes, then retry first half cleanly.
+        let part2 = vec![0xBBu8; 8192];
+        let bad_part1 = vec![0x11u8; 8192];
+        let good_part1 = vec![0xAAu8; 8192];
+
+        mgr.write_chunk(&id, 8192, 8192, |sink| {
+            sink(&part2)?;
+            Ok(part2.len() as u64)
+        })
+        .unwrap();
+        mgr.write_chunk(&id, 0, 8192, |sink| {
+            sink(&bad_part1)?;
+            Ok(bad_part1.len() as u64)
+        })
+        .unwrap();
+        // Idempotent retry overwrites offset 0 with clean bytes.
+        mgr.write_chunk(&id, 0, 8192, |sink| {
+            sink(&good_part1[..4096])?;
+            sink(&good_part1[4096..])?;
+            Ok(good_part1.len() as u64)
+        })
+        .unwrap();
+
+        // 64-bit offset above declared size (>4 GiB) must be rejected without overflowing.
+        assert!(mgr
+            .write_chunk(&id, 5_368_709_120, 4096, |_| Ok(4096))
+            .is_err());
+
+        let mut expected = Vec::with_capacity(16384);
+        expected.extend_from_slice(&good_part1);
+        expected.extend_from_slice(&part2);
+        let mut h = Sha256::new();
+        h.update(&expected);
+        let expected_sha = h.finalize_hex();
+
+        let (sz, actual_sha) = mgr.commit_upload(&id, Some(&expected_sha)).unwrap();
+        assert_eq!(sz, 16384);
+        assert_eq!(actual_sha, expected_sha);
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), expected);
 
         let _ = fs::remove_dir_all(&tmp);
     }

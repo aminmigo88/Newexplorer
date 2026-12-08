@@ -529,8 +529,8 @@ enum Transfer {
     }
 
     private static func withExtendedLifetimeAsync<T>(_ value: T, _ body: () async throws -> Void) async throws {
+        defer { withExtendedLifetime(value) {} }
         try await body()
-        withExtendedLifetime(value) {}
     }
 
     // MARK: SFTP transfers

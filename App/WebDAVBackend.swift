@@ -165,7 +165,7 @@ private final class StreamingDownloadState: @unchecked Sendable {
     let meter: TransferMeter?
     let completion: (Result<(HTTPURLResponse, Int64), Error>) -> Void
     private var response: HTTPURLResponse?
-    private var fileHandle: FileHandle?
+    private var fileDescriptor: Int32 = -1
     private var bytesWritten: Int64 = 0
     private var failed: Error?
     private var finished = false
@@ -187,29 +187,36 @@ private final class StreamingDownloadState: @unchecked Sendable {
                 failed = CancellationError()
                 return false
             }
-            guard Files.fm.createFile(atPath: localURL.path, contents: nil) else {
-                failed = ExplorerError("Could not create local file.")
+            let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            guard fd >= 0 else {
+                failed = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 return false
             }
-            do {
-                fileHandle = try FileHandle(forWritingTo: localURL)
-                return true
-            } catch {
-                failed = error
-                return false
-            }
+            fileDescriptor = fd
+            return true
         }
     }
 
     func receiveData(_ data: Data) -> Bool {
         lock.withLock {
-            guard failed == nil, !finished else { return false }
+            guard failed == nil, !finished, fileDescriptor >= 0 else { return false }
             if meter?.isCancelled == true {
                 failed = CancellationError()
                 return false
             }
             do {
-                try fileHandle?.write(contentsOf: data)
+                try data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var written = 0
+                    while written < raw.count {
+                        let n = Darwin.write(fileDescriptor, base.advanced(by: written), raw.count - written)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        written += n
+                    }
+                }
                 let count = Int64(data.count)
                 bytesWritten += count
                 meter?.add(count)
@@ -225,9 +232,11 @@ private final class StreamingDownloadState: @unchecked Sendable {
         let outcome: Result<(HTTPURLResponse, Int64), Error>? = lock.withLock {
             guard !finished else { return nil }
             finished = true
-            try? fileHandle?.synchronize()
-            try? fileHandle?.close()
-            fileHandle = nil
+            if fileDescriptor >= 0 {
+                Darwin.fsync(fileDescriptor)
+                Darwin.close(fileDescriptor)
+                fileDescriptor = -1
+            }
 
             if let certChallenge {
                 try? Files.fm.removeItem(at: localURL)
@@ -730,6 +739,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     private let urlSession: URLSession
     private let delegate: WebDAVSessionDelegate
+    private let sessionLock = NSLock()
+    private var isDisconnected = false
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -747,7 +758,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     deinit {
-        urlSession.invalidateAndCancel()
+        disconnect()
     }
 
     // MARK: Path Helpers
@@ -844,17 +855,148 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func sendData(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        do {
-            let (data, response) = try await urlSession.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw ExplorerError("Unexpected non-HTTP response from WebDAV server.")
+        let taskHolder = TaskBox<URLSessionDataTask>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let created: URLSessionDataTask? = autoreleasepool {
+                    sessionLock.withLock {
+                        guard !isDisconnected else { return nil }
+                        let task = urlSession.dataTask(with: req) { [delegate] data, response, error in
+                            autoreleasepool {
+                                if let error {
+                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                        continuation.resume(throwing: challenge)
+                                    } else {
+                                        continuation.resume(throwing: error)
+                                    }
+                                    return
+                                }
+                                guard let http = response as? HTTPURLResponse else {
+                                    continuation.resume(throwing: ExplorerError("Unexpected non-HTTP response from WebDAV server."))
+                                    return
+                                }
+                                continuation.resume(returning: (data ?? Data(), http))
+                            }
+                        }
+                        taskHolder.set(task)
+                        task.resume()
+                        return task
+                    }
+                }
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
-            return (data, http)
-        } catch {
-            if let challenge = delegate.consumeCertificateChallenge() {
-                throw challenge
+        } onCancel: {
+            taskHolder.get()?.cancel()
+        }
+    }
+
+    private func sendUploadChunk(_ req: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
+        let taskHolder = TaskBox<URLSessionUploadTask>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let created: URLSessionUploadTask? = autoreleasepool {
+                    sessionLock.withLock {
+                        guard !isDisconnected else { return nil }
+                        let task = urlSession.uploadTask(with: req, from: body) { [delegate] data, response, error in
+                            autoreleasepool {
+                                if let error {
+                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                        continuation.resume(throwing: challenge)
+                                    } else {
+                                        continuation.resume(throwing: error)
+                                    }
+                                    return
+                                }
+                                guard let http = response as? HTTPURLResponse else {
+                                    continuation.resume(throwing: ExplorerError("Unexpected non-HTTP response from WebDAV server."))
+                                    return
+                                }
+                                continuation.resume(returning: (data ?? Data(), http))
+                            }
+                        }
+                        taskHolder.set(task)
+                        task.resume()
+                        return task
+                    }
+                }
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
-            throw error
+        } onCancel: {
+            taskHolder.get()?.cancel()
+        }
+    }
+
+    static func shouldRetryChunkStatus(_ statusCode: Int) -> Bool {
+        statusCode == 408 || statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504
+    }
+
+    static func shouldRetryChunkError(_ error: Error) -> Bool {
+        if error is CancellationError || error is WebDAVCertificateChallenge { return false }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+                 .cannotFindHost, .notConnectedToInternet, .badServerResponse,
+                 .zeroByteResource, .resourceUnavailable, .callIsActive:
+                return true
+            default:
+                return false
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(ECONNRESET) || ns.code == Int(EPIPE) || ns.code == Int(ETIMEDOUT)
+        }
+        return false
+    }
+
+    private func runChunkWithRetry(
+        allowed: ClosedRange<Int> = 200...299,
+        maxAttempts: Int = 4,
+        meter: TransferMeter?,
+        operation: () async throws -> (Data, HTTPURLResponse)
+    ) async throws -> (Data, HTTPURLResponse) {
+        let backoffsNs: [UInt64] = [250_000_000, 750_000_000, 1_500_000_000]
+        var attempt = 0
+        while true {
+            try meter?.check()
+            try Task.checkCancellation()
+            attempt += 1
+            do {
+                let (data, http) = try await operation()
+                if allowed.contains(http.statusCode) {
+                    return (data, http)
+                }
+                let err = Self.httpError(for: http, data: data)
+                if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
+                    let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
+                    try await Task.sleep(nanoseconds: delay)
+                    continue
+                }
+                throw err
+            } catch {
+                if meter?.isCancelled == true || Task.isCancelled {
+                    throw CancellationError()
+                }
+                let disconnected = sessionLock.withLock { isDisconnected }
+                if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
+                    let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
+                    try await Task.sleep(nanoseconds: delay)
+                    continue
+                }
+                throw error
+            }
         }
     }
 
@@ -891,8 +1033,8 @@ final class WebDAVSession: @unchecked Sendable {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
         let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 3600
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 86400
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
@@ -1013,7 +1155,11 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func disconnect() {
-        urlSession.invalidateAndCancel()
+        sessionLock.withLock {
+            guard !isDisconnected else { return }
+            isDisconnected = true
+            urlSession.invalidateAndCancel()
+        }
     }
 
     // MARK: Directory Listing & Metadata
@@ -1076,7 +1222,7 @@ final class WebDAVSession: @unchecked Sendable {
             URLQueryItem(name: "path", value: companionPath(path)),
             URLQueryItem(name: "sha256", value: "1"),
         ])
-        let req = makeRequest(url: url, method: "GET", timeout: 120)
+        let req = makeRequest(url: url, method: "GET", timeout: 600)
         let (data, http) = try await sendData(req)
         try Self.checkHTTP(http, data: data)
         let decoded = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
@@ -1255,13 +1401,24 @@ final class WebDAVSession: @unchecked Sendable {
         let taskHolder = TaskBox<URLSessionDataTask>()
         let (_, bytesWritten) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
-                let task = urlSession.dataTask(with: req)
-                taskHolder.set(task)
-                let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
-                    continuation.resume(with: result)
+                let created: URLSessionDataTask? = sessionLock.withLock {
+                    guard !isDisconnected else { return nil }
+                    let task = urlSession.dataTask(with: req)
+                    taskHolder.set(task)
+                    let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
+                        continuation.resume(with: result)
+                    }
+                    delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
+                    task.resume()
+                    return task
                 }
-                delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
-                task.resume()
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
         } onCancel: {
             taskHolder.get()?.cancel()
@@ -1310,11 +1467,19 @@ final class WebDAVSession: @unchecked Sendable {
                         while let (start, end) = rangeQueue.next() {
                             try meter?.check()
                             try Task.checkCancellation()
-                            var req = self.makeRequest(url: url, method: "GET", timeout: 120)
-                            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                            let (data, http) = try await self.sendData(req)
-                            try Self.checkHTTP(http, data: data, allowed: 200...206)
                             let expectedLen = Int(end - start + 1)
+                            let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
+                                let req = autoreleasepool { () -> URLRequest in
+                                    var r = self.makeRequest(url: url, method: "GET", timeout: 35)
+                                    r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                    return r
+                                }
+                                let (chunkData, http) = try await self.sendData(req)
+                                if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
+                                    throw URLError(.networkConnectionLost)
+                                }
+                                return (chunkData, http)
+                            }
                             guard data.count == expectedLen else {
                                 throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
                             }
@@ -1353,6 +1518,32 @@ final class WebDAVSession: @unchecked Sendable {
                 written += n
             }
         }
+    }
+
+    /// Reads up to `maxBytes` via pure POSIX `Darwin.read` into a directly owned `malloc` buffer
+    /// (zero Objective-C `NSFileHandle` / `NSData` autorelease accumulation across multi-GB loops).
+    static func readPOSIXChunk(fd: Int32, maxBytes: Int) throws -> Data {
+        guard maxBytes > 0 else { return Data() }
+        guard let ptr = Darwin.malloc(maxBytes) else {
+            throw POSIXError(.ENOMEM)
+        }
+        var total = 0
+        while total < maxBytes {
+            let n = Darwin.read(fd, ptr.advanced(by: total), maxBytes - total)
+            if n < 0 {
+                if errno == EINTR { continue }
+                let err = errno
+                Darwin.free(ptr)
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            if n == 0 { break }
+            total += n
+        }
+        if total == 0 {
+            Darwin.free(ptr)
+            return Data()
+        }
+        return Data(bytesNoCopy: ptr, count: total, deallocator: .free)
     }
 
     // MARK: Streaming & Parallel Chunked Fast Uploads
@@ -1425,42 +1616,53 @@ final class WebDAVSession: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let taskIDHolder = TaskBox<Int>()
-                let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
-                    cancelWatcher.get()?.cancel()
-                    if let tid = taskIDHolder.get() {
-                        delegate.unregisterUploadProgress(taskID: tid)
+                let created: URLSessionUploadTask? = sessionLock.withLock {
+                    guard !isDisconnected else { return nil }
+                    let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
+                        cancelWatcher.get()?.cancel()
+                        if let tid = taskIDHolder.get() {
+                            delegate.unregisterUploadProgress(taskID: tid)
+                        }
+                        if let error {
+                            continuation.resume(throwing: error)
+                            return
+                        }
+                        guard let http = response as? HTTPURLResponse else {
+                            continuation.resume(throwing: ExplorerError("Unexpected response from WebDAV server."))
+                            return
+                        }
+                        continuation.resume(returning: (data ?? Data(), http))
                     }
-                    if let error {
-                        continuation.resume(throwing: error)
-                        return
-                    }
-                    guard let http = response as? HTTPURLResponse else {
-                        continuation.resume(throwing: ExplorerError("Unexpected response from WebDAV server."))
-                        return
-                    }
-                    continuation.resume(returning: (data ?? Data(), http))
-                }
-                let tid = task.taskIdentifier
-                taskIDHolder.set(tid)
-                taskHolder.set(task)
-                delegate.registerUploadProgress(taskID: tid) { sent, _ in
-                    if meter?.isCancelled == true {
-                        task.cancel()
-                        return
-                    }
-                    onSent(sent)
-                }
-                let watcher = Task {
-                    while !Task.isCancelled && task.state == .running {
+                    let tid = task.taskIdentifier
+                    taskIDHolder.set(tid)
+                    taskHolder.set(task)
+                    delegate.registerUploadProgress(taskID: tid) { sent, _ in
                         if meter?.isCancelled == true {
                             task.cancel()
-                            break
+                            return
                         }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        onSent(sent)
                     }
+                    let watcher = Task {
+                        while !Task.isCancelled && task.state == .running {
+                            if meter?.isCancelled == true {
+                                task.cancel()
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                    }
+                    cancelWatcher.set(watcher)
+                    task.resume()
+                    return task
                 }
-                cancelWatcher.set(watcher)
-                task.resume()
+                guard let task = created else {
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    return
+                }
+                if Task.isCancelled {
+                    task.cancel()
+                }
             }
         } onCancel: {
             cancelWatcher.get()?.cancel()
@@ -1496,8 +1698,11 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         do {
-            let handle = try FileHandle(forReadingFrom: localURL)
-            defer { try? handle.close() }
+            let fd = Darwin.open(localURL.path, O_RDONLY)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { Darwin.close(fd) }
             var hasher = SHA256()
             var chunkCount = 0
 
@@ -1507,32 +1712,39 @@ final class WebDAVSession: @unchecked Sendable {
                 while offset < fileSize {
                     try meter?.check()
                     try Task.checkCancellation()
-                    let toRead = Int(min(Int64(chunkSize), fileSize - offset))
-                    guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
-                        throw ExplorerError("Unexpected end of local file during upload.")
-                    }
-                    hasher.update(data: chunk)
-                    let chunkOffset = offset
-                    offset += Int64(chunk.count)
-                    chunkCount += 1
 
+                    // Wait for a worker slot BEFORE reading the next chunk so RAM stays bounded at
+                    // maxStreams * chunkSize (<= 16 MiB) even for 10+ GB uploads.
                     if inFlight >= maxStreams {
                         try await group.next()
                         inFlight -= 1
                     }
+
+                    let toRead = Int(min(Int64(chunkSize), fileSize - offset))
+                    let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead)
+                    guard !chunk.isEmpty else {
+                        throw ExplorerError("Unexpected end of local file during upload.")
+                    }
+                    hasher.update(data: chunk)
+                    let chunkOffset = offset
+                    let chunkBytes = Int64(chunk.count)
+                    offset += chunkBytes
+                    chunkCount += 1
+
                     inFlight += 1
                     group.addTask { [self] in
-                        try meter?.check()
-                        let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                            URLQueryItem(name: "offset", value: String(chunkOffset)),
-                        ])
-                        var req = self.makeRequest(url: url, method: "PUT", timeout: 120)
-                        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                        req.setValue(String(chunk.count), forHTTPHeaderField: "Content-Length")
-                        req.httpBody = chunk
-                        let (respData, respHTTP) = try await self.sendData(req)
-                        try Self.checkHTTP(respHTTP, data: respData)
-                        meter?.add(Int64(chunk.count))
+                        _ = try await self.runChunkWithRetry(meter: meter) {
+                            let req = autoreleasepool { () -> URLRequest in
+                                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                                    URLQueryItem(name: "offset", value: String(chunkOffset)),
+                                ])
+                                var r = self.makeRequest(url: url, method: "PUT", timeout: 35)
+                                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                                return r
+                            }
+                            return try await self.sendUploadChunk(req, body: chunk)
+                        }
+                        meter?.add(chunkBytes)
                     }
                 }
                 try await group.waitForAll()
@@ -1541,8 +1753,8 @@ final class WebDAVSession: @unchecked Sendable {
             try meter?.check()
             let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
 
-            // 3. Commit with SHA-256 verification and atomic rename on Companion.
-            var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 120)
+            // 3. Commit with SHA-256 verification and atomic rename on Companion (generous 10 min timeout for multi-GB SHA-256).
+            var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 600)
             commitReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             commitReq.httpBody = try JSONSerialization.data(withJSONObject: ["sha256": digestHex])
             let (commitData, commitHTTP) = try await sendData(commitReq)

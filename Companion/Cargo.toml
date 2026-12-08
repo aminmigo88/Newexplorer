@@ -1,9 +1,9 @@
 [package]
 name = "newexplorer-companion"
-version = "0.20.37"
+version = "1.0.39"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Tiny portable zero-dependency WebDAV + Fast Companion server for NewExplorer on iPhone"
+description = "Portable zero-dependency USB + WebDAV Fast Companion for NewExplorer on iPhone"
 
 [[bin]]
 name = "newexplorer-companion"
