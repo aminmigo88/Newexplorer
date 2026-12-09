@@ -54,173 +54,55 @@ jobs:
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; runtimes=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,devices in reversed(list(runtimes.items())) if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone") and d["isAvailable"]))')
           echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
-      - name: Start loopback SFTP test server
+      - name: Picker experiment (temporary branch, deleted afterwards)
+        env:
+          TEST_RUNNER_FILES_FIXTURE: "1"
         run: |
-          python3 -m venv "$RUNNER_TEMP/sftp-env"
-          "$RUNNER_TEMP/sftp-env/bin/pip" -q install asyncssh==2.21.1
-          "$RUNNER_TEMP/sftp-env/bin/python" Scripts/sftp_test_server.py > "$RUNNER_TEMP/sftp.log" 2>&1 &
-          for attempt in {1..40}; do
-            if [ -f "$RUNNER_TEMP/newexplorer-sftp/.ready" ]; then exit 0; fi
-            sleep 0.25
-          done
-          cat "$RUNNER_TEMP/sftp.log"
-          exit 1
-      - name: Test and start loopback WebDAV Companion
-        run: |
-          RUSTFLAGS="-D warnings" cargo test --manifest-path Companion/Cargo.toml
-          cargo build --release --manifest-path Companion/Cargo.toml
-          mkdir -p "$RUNNER_TEMP/newexplorer-webdav"
-          token="nx-sim-companion-token-37"
-          # Updates sent by the tests replace this file, never the running Companion.
-          update_target="$RUNNER_TEMP/companion-update-target.exe"
-          Companion/target/release/newexplorer-companion \
-            --root "$RUNNER_TEMP/newexplorer-webdav" \
-            --bind 127.0.0.1 \
-            --port 0 \
-            --token "$token" \
-            --ready-file "$RUNNER_TEMP/newexplorer-webdav.ready" \
-            --self-update-test-target "$update_target" \
-            > "$RUNNER_TEMP/webdav.log" 2>&1 &
-          for attempt in {1..40}; do
-            if [ -f "$RUNNER_TEMP/newexplorer-webdav.ready" ]; then
-              port=$(cut -d= -f2 "$RUNNER_TEMP/newexplorer-webdav.ready")
-              echo "TEST_RUNNER_NX_WEBDAV_PORT=$port" >> "$GITHUB_ENV"
-              echo "TEST_RUNNER_NX_WEBDAV_TOKEN=$token" >> "$GITHUB_ENV"
-              echo "TEST_RUNNER_NX_COMPANION_UPDATE_TARGET=$update_target" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat "$RUNNER_TEMP/webdav.log"
-          exit 1
-      - name: Test the app
-        run: |
-          xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          set +e
+          UI="NewexplorerUITests/LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch"
+          build() {
+            xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+              -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          }
+          run() {
+            name="$1"; shift
+            xcrun simctl uninstall "$SIMULATOR_ID" com.example.newexplorer || true
+            xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$name.xcresult" \
+              -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO "$@" > "$name.log" 2>&1
+            echo "== $name: exit $?"
+            xcrun xcresulttool get test-results summary --path "$name.xcresult" | python3 -c 'import json,sys; r=json.load(sys.stdin); print("passed", r["passedTests"], "failed", r["failedTests"], [f["testIdentifierString"] for f in r.get("testFailures", [])])'
+          }
+          build
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
-          status=0
-          TEST_RUNNER_FILES_FIXTURE=1 xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -resultBundlePath SimulatorTests.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO || status=$?
-          xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult \
-            --test-id 'LocationChoiceTests/testSystemFilesPickerDeliversSingleFile()' \
-            | grep -o '"title" : "[^"]*"' | grep -E 'Added folder|while adding|not delivered|Back to On My iPhone|Picking|Open button|Picker still|Step:' || true
-          # The Photos integration test can hang in the simulator. The Files test marks
-          # only its known system-picker delivery failure as expected.
-          xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult | STATUS="$status" python3 -c '
-          import json, os, sys
-          result = json.load(sys.stdin)
-          reported = {"LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()"}
-          failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
-          for test in sorted(failed & reported):
-              print("::warning::" + test + " failed in the simulator; it does not block the build.")
-          assert failed <= reported, ("Failed tests", sorted(failed - reported))
-          assert result["skippedTests"] == 0, result
-          import pathlib, re
-          expected = sum(len(re.findall(r"\bfunc test\w*\(", p.read_text())) for folder in ["Tests", "UITests"] for p in pathlib.Path(folder).glob("*.swift"))
-          assert result["passedTests"] + result.get("expectedFailures", 0) + len(failed) >= expected, result
-          assert os.environ["STATUS"] == "0" or failed, ("Tests stopped without a failed test", result)
-          '
-      - name: Save simulator results
-        if: always() && hashFiles('SimulatorTests.xcresult/Info.plist') != ''
+          run A-ui-only -only-testing:"$UI"
+          run B-transfers-then-ui -only-testing:NewexplorerTests/FileManagementTests/testTransferQueueCopiesInOrderAndRemovesPendingJob \
+            -only-testing:NewexplorerTests/BatchTwoTests/testTransfersTakeEachResultFromItsOwnFolder -only-testing:"$UI"
+          sed -i '' "s/INFOPLIST_KEY_CFBundleDisplayName='NewExplorer'/INFOPLIST_KEY_CFBundleDisplayName='Newexplorer'/" Scripts/generate_project.py
+          python3 Scripts/generate_project.py
+          build
+          run C-old-display-name -only-testing:"$UI"
+          git checkout -- Scripts/generate_project.py
+          python3 Scripts/generate_project.py
+          python3 - <<'PY'
+          import re
+          p = "App/Info.plist"
+          s = open(p).read()
+          s = re.sub(r"\s*<key>BGTaskSchedulerPermittedIdentifiers</key>\s*<array>.*?</array>", "", s, flags=re.S)
+          s = re.sub(r"\s*<key>UIBackgroundModes</key>\s*<array>.*?</array>", "", s, flags=re.S)
+          open(p, "w").write(s)
+          PY
+          grep -c BGTaskScheduler App/Info.plist || true
+          build
+          run D-no-background-keys -only-testing:"$UI"
+          exit 0
+      - name: Save experiment results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SimulatorTests
-          path: SimulatorTests.xcresult
-          retention-days: 7
-      - name: Report simulator test failures
-        if: failure()
-        run: |
-          if [ -d SimulatorTests.xcresult ]; then
-            xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult
-            # The steps each failed test went through, so the report shows where it stopped.
-            failed=$(xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult \
-              | python3 -c 'import json,sys; print("\n".join(f["testIdentifierString"] for f in json.load(sys.stdin).get("testFailures", [])))')
-            for id in $failed; do
-              echo "== Steps of $id"
-              xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult --test-id "$id" \
-                | grep -o '"title" : "[^"]*"' | grep -vE 'Synthesize|Wait for|Find the|Check for|Requesting snapshot|Get all elements|Snapshot accessibility' | tail -40 || true
-            done
-          fi
-      - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        env:
-          # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
-          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
-        run: |
-          if [ -n "$BUNDLE_ID" ]; then
-            python3 Scripts/generate_project.py
-          else
-            echo "::warning::The BUNDLE_ID secret is not set, so the IPA has the placeholder bundle ID com.example.newexplorer. Set it to the App ID of your signing profile (README, Signing)."
-          fi
-          xcodebuild -quiet build -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
-      - name: Wait for the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The companion-windows job runs alongside this one and is normally done long before this step.
-          for attempt in $(seq 1 60); do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v1.0.41-windows-x86_64"; then
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error::The Windows Companion artifact did not appear; check the companion-windows job."
-          exit 1
-      - name: Get the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        uses: actions/download-artifact@v4
-        with:
-          name: newexplorer-companion-v1.0.41-windows-x86_64
-          path: build/companion
-      - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        env:
-          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
-        run: python3 Scripts/package_ipa.py
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        with:
-          name: NewExplorer-v1.0.41-unsigned
+          name: PickerExperiment
           path: |
-            output/*.ipa
-            output/SHA256.txt
-          if-no-files-found: error
-
-  companion-windows:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - name: Test Companion on Windows
-        shell: pwsh
-        run: |
-          $env:RUSTFLAGS = "-D warnings"
-          cargo test --manifest-path Companion/Cargo.toml
-      - name: Build Windows Companion binary
-        shell: pwsh
-        run: |
-          $env:RUSTFLAGS = "-D warnings"
-          cargo build --release --manifest-path Companion/Cargo.toml
-          New-Item -ItemType Directory -Force -Path output-companion | Out-Null
-          Copy-Item "Companion/target/release/newexplorer-companion.exe" "output-companion/newexplorer-companion.exe"
-          $hash = (Get-FileHash "output-companion/newexplorer-companion.exe" -Algorithm SHA256).Hash.ToLower()
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Get-Location) "output-companion/SHA256.txt"),
-            "$hash  newexplorer-companion.exe`n"
-          )
-          Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
-          Get-Content "output-companion/SHA256.txt"
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
-        with:
-          name: newexplorer-companion-v1.0.41-windows-x86_64
-          path: |
-            output-companion/newexplorer-companion.exe
-            output-companion/SHA256.txt
-          if-no-files-found: error
+            *.xcresult
+            *.log
+          retention-days: 3
