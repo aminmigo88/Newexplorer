@@ -54,17 +54,33 @@ jobs:
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; runtimes=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,devices in reversed(list(runtimes.items())) if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone") and d["isAvailable"]))')
           echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
-      - name: Picker experiment (temporary branch, deleted afterwards)
+      - name: Start loopback WebDAV Companion
+        run: |
+          cargo build --release --manifest-path Companion/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/newexplorer-webdav"
+          token="nx-sim-companion-token-37"
+          update_target="$RUNNER_TEMP/companion-update-target.exe"
+          Companion/target/release/newexplorer-companion --root "$RUNNER_TEMP/newexplorer-webdav" --bind 127.0.0.1 --port 0 \
+            --token "$token" --ready-file "$RUNNER_TEMP/newexplorer-webdav.ready" --self-update-test-target "$update_target" \
+            > "$RUNNER_TEMP/webdav.log" 2>&1 &
+          for attempt in {1..40}; do
+            if [ -f "$RUNNER_TEMP/newexplorer-webdav.ready" ]; then
+              port=$(cut -d= -f2 "$RUNNER_TEMP/newexplorer-webdav.ready")
+              echo "TEST_RUNNER_NX_WEBDAV_PORT=$port" >> "$GITHUB_ENV"
+              echo "TEST_RUNNER_NX_WEBDAV_TOKEN=$token" >> "$GITHUB_ENV"
+              echo "TEST_RUNNER_NX_COMPANION_UPDATE_TARGET=$update_target" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          exit 1
+      - name: Picker experiment 2 (temporary branch, deleted afterwards)
         env:
           TEST_RUNNER_FILES_FIXTURE: "1"
         run: |
           set +e
           UI="NewexplorerUITests/LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch"
-          build() {
-            xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
-              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-              -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
-          }
+          T="NewexplorerTests/Build41Tests"
           run() {
             name="$1"; shift
             xcrun simctl uninstall "$SIMULATOR_ID" com.example.newexplorer || true
@@ -72,30 +88,18 @@ jobs:
               -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$name.xcresult" \
               -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO "$@" > "$name.log" 2>&1
             echo "== $name: exit $?"
-            xcrun xcresulttool get test-results summary --path "$name.xcresult" | python3 -c 'import json,sys; r=json.load(sys.stdin); print("passed", r["passedTests"], "failed", r["failedTests"], [f["testIdentifierString"] for f in r.get("testFailures", [])])'
+            xcrun xcresulttool get test-results summary --path "$name.xcresult" | python3 -c 'import json,sys; r=json.load(sys.stdin); print("passed", r["passedTests"], "failed", r["failedTests"], "skipped", r["skippedTests"], [f["testIdentifierString"] for f in r.get("testFailures", [])])'
           }
-          build
+          xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
-          run A-ui-only -only-testing:"$UI"
-          run B-transfers-then-ui -only-testing:NewexplorerTests/FileManagementTests/testTransferQueueCopiesInOrderAndRemovesPendingJob \
-            -only-testing:NewexplorerTests/BatchTwoTests/testTransfersTakeEachResultFromItsOwnFolder -only-testing:"$UI"
-          sed -i '' "s/INFOPLIST_KEY_CFBundleDisplayName='NewExplorer'/INFOPLIST_KEY_CFBundleDisplayName='Newexplorer'/" Scripts/generate_project.py
-          python3 Scripts/generate_project.py
-          build
-          run C-old-display-name -only-testing:"$UI"
-          git checkout -- Scripts/generate_project.py
-          python3 Scripts/generate_project.py
-          python3 - <<'PY'
-          import re
-          p = "App/Info.plist"
-          s = open(p).read()
-          s = re.sub(r"\s*<key>BGTaskSchedulerPermittedIdentifiers</key>\s*<array>.*?</array>", "", s, flags=re.S)
-          s = re.sub(r"\s*<key>UIBackgroundModes</key>\s*<array>.*?</array>", "", s, flags=re.S)
-          open(p, "w").write(s)
-          PY
-          grep -c BGTaskScheduler App/Info.plist || true
-          build
-          run D-no-background-keys -only-testing:"$UI"
+          run E-all-build41 -only-testing:"$T" -only-testing:"$UI"
+          run E1-usb -only-testing:"$T/testUSBPinOnlyInHeadersWebDAVSignInAndNewPinAfterTenDifferentWrongPins" -only-testing:"$UI"
+          run E2-bg-request -only-testing:"$T/testContinuedProcessingRequestIsMadeByNameOnIOS26" -only-testing:"$UI"
+          run E3-live-companion -only-testing:"$T/testLiveCompanionTakesOnlyNewerWindowsProgramsAndHasNoThumbnailsOffWindows" -only-testing:"$UI"
+          run E4-gcode -only-testing:"$T/testSlicedThreeMFPlatesPictureAndBambuSummary" -only-testing:"$T/testGCodeOverTenMegabytesOpensWithWholePreviewAndPartialCode" -only-testing:"$T/testGCodeStreamCutsOnlyAtLineEndsAndMatchesTheWholeTextParse" -only-testing:"$UI"
+          run E5-rest -only-testing:"$T/testBackgroundTransferHoldsOneSystemTaskAndStopActsLikeCancel" -only-testing:"$T/testRemoteThumbnailGateAsksAPCForAtMostThreeAtATime" -only-testing:"$T/testBundledCompanionIsCheckedLikeThePCChecksIt" -only-testing:"$UI"
+          run G-all-unit-then-ui -only-testing:NewexplorerTests -only-testing:"$UI"
           exit 0
       - name: Save experiment results
         if: always()
