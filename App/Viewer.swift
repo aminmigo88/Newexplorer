@@ -375,7 +375,8 @@ struct SharedFile: Identifiable {
     let url: URL
 }
 
-// Full-screen viewer: swipe for the next or previous file, Info, Edit, Share, and Send to the other pane.
+// Full-screen viewer: swipe for the next or previous file, swipe in from the left edge to go back to the folder,
+// Info, Edit, Share, and Send to the other pane.
 struct ViewerView: View {
     @StateObject private var model: ViewerModel
     @ObservedObject private var other: Pane
@@ -520,6 +521,7 @@ struct PagerView: UIViewControllerRepresentable {
         pager.dataSource = context.coordinator
         pager.delegate = context.coordinator
         pager.setViewControllers([context.coordinator.make(index, in: pager)], direction: .forward, animated: false)
+        context.coordinator.addBackSwipe(to: pager)
         return pager
     }
     func updateUIViewController(_ pager: UIPageViewController, context: Context) {
@@ -527,9 +529,39 @@ struct PagerView: UIViewControllerRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: PagerView
         init(_ parent: PagerView) { self.parent = parent }
+
+        // A swipe in from the left edge goes back to the folder (closes the viewer), like the system back swipe.
+        // Swipes that start anywhere else still move to the previous or next file.
+        func addBackSwipe(to pager: UIPageViewController) {
+            let swipe = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(backSwipe(_:)))
+            swipe.edges = .left
+            swipe.delegate = self
+            pager.view.addGestureRecognizer(swipe)
+        }
+        @objc func backSwipe(_ swipe: UIScreenEdgePanGestureRecognizer) {
+            guard swipe.state == .ended, let view = swipe.view else { return }
+            finishBackSwipe(distance: swipe.translation(in: view).x, speed: swipe.velocity(in: view).x, width: view.bounds.width)
+        }
+        func finishBackSwipe(distance: CGFloat, speed: CGFloat, width: CGFloat) {
+            if Self.closesOnBackSwipe(distance: distance, speed: speed, width: width) { parent.close() }
+        }
+        // Far enough (a third of the width, at most 120 points), or a quick flick that clearly moved inwards.
+        nonisolated static func closesOnBackSwipe(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
+            guard distance > 0, width > 0 else { return false }
+            return distance >= min(120, width / 3) || (speed >= 500 && distance >= 30)
+        }
+        // The page swipe, a zoomed photo or a 3D view under the finger waits until the edge swipe has failed,
+        // which happens at once for a touch that doesn't start at the left edge. Gestures outside the viewer
+        // (the system's own) never wait for it.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer is UIScreenEdgePanGestureRecognizer, let pagerView = gestureRecognizer.view,
+                  let otherView = otherGestureRecognizer.view else { return false }
+            return otherView.isDescendant(of: pagerView)
+        }
         func make(_ index: Int, in pager: UIPageViewController) -> PageController {
             let page = parent.page(index)
             page.count = parent.count

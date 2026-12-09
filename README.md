@@ -97,6 +97,7 @@ What you can do in each:
 - G-code of any size opens in the G-code preview. For a file over 10 MB the preview covers the whole print and the **Code** tab shows its first 2 MB.
 - For editable local text, config, G-code or HTML/SVG files up to 10 MB, tap the pencil button in the viewer (or long-press the row and choose **Edit text**) to edit and save atomically while preserving encoding and line endings.
 - Swipe left or right for the next or previous file in the list, in the order shown. In the 3D view, use the ‹ › buttons instead.
+- Swipe in from the left edge of the screen to go back to the folder, the same as **Close**.
 - **Send to** *(the other pane's address)* copies the item there in one tap, the same as Copy and Paste. **Share** opens the share sheet.
 - **ⓘ Info** shows the name, kind, size, dates, where the item is, and **SHA-256** and **MD5** checksums (calculated automatically up to 64 MB and on demand for larger files).
   - Photos add dimensions, camera, lens, focal length, aperture, shutter speed, ISO, date taken and location.
@@ -337,10 +338,11 @@ Notes:
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
   - subfolder search, reopening the exact folder, receiving files, file icons and interactive storage review
+  - the transfer queue: every queued copy reports exactly once (removed, stopped by iOS or finished), in queue order, and temporary-file cleanup waits for the queue; the viewer's left-edge back swipe
 - **UI tests** cover:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
-  - Photos folders, the viewer (swipe, Info, Send), Cut, long-press Info and archives
+  - Photos folders, the viewer (swipe, Info, Send, swipe back from the left edge), Cut, long-press Info and archives
 - Folder picking, navigation after selection and reopening a folder are blocking tests. The native single-file picker and Photos end-to-end tests also run. Their simulator results are reported separately and can be checked on the iPhone.
 
 ## Limits and known issues
@@ -361,6 +363,7 @@ Notes:
 - Queue additional transfers while browsing, close previews during transfers and defer incoming-file cleanup until queued work finishes.
 - Save to PC and PC uploads report receiver-measured progress on Windows and iPhone, sharing an explicit FIFO and cancellation controls. iPhone-initiated Fast Companion transfers mirror their meter to Windows over USB or LAN.
 - Transfer cancellation diagnostics distinguish user requests from system expiration; display speed in MB/s.
+- Swipe in from the left edge of a file or photo to go back to its folder; swipes elsewhere still move between files.
 
 ### 1.0.41 (build 41)
 

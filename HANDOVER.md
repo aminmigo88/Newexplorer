@@ -28,6 +28,31 @@
 - PC uploads enter the same Windows FIFO, snapshot their destination, report iPhone receiver bytes and support cancellation before committing the staged file.
 - Remaining verification: latest Swift and Windows CI, physical wired/wireless transfer tests, native desktop screenshot against approved mockup. No physical device testing has been performed here.
 
+#### Build 42 review and fixes (Claude, 9 Dec 2026, on `614a14a`)
+
+Failing runs reviewed: push [48297207342](https://github.com/aminmigo88/Newexplorer/actions/runs/48297207342) (168 passed, 3 failed, 1 expected failure) and PR [48297221427](https://github.com/aminmigo88/Newexplorer/actions/runs/48297221427); the failure sets of every Build 42 run since `85bda5a` match. Evidence comes from the runs' `SimulatorTests.xcresult` (issues with source lines and activities).
+
+Findings:
+- **Queue callback contract — confirmed (stale test, not an app defect).** Since `05429da` a queued job that is removed (`removeWaiting`, or `cancel(origin: .system)`) reports once, at once, with `cancelled = true`, `done = 0`, `finished = 0`; `BatchTwoTests.testQueuedTransferCanBeRemovedAndReportsCancellation` asserts it. `FileManagementTests.testTransferQueueCopiesInOrderAndRemovesPendingJob` still expected removed jobs to stay silent: `XCTAssertEqual(report.done, 1)` failed at line 136 when called from `removeWaiting` (line 142), then `["removed", "first"]` ≠ `["first", "last"]` at line 144. Every app caller needs that report: Paste puts the unfinished items back on the clipboard, the viewer clears "Queued/Sending", Save keeps the received files, Send to shows the status.
+- **SMB benchmark failure — same cause, not SMB.** The old queue test returned after two of three reports while "last" was still queued, and its `defer` deleted the source folder. The queued copy then failed (`done = 0`) inside `SMBTransferTests.testBenchmarkAndReportAverageSpeedThroughMockSMBBackend`, the first later test that let the main actor run: its activities show `closure #1 in FileManagementTests.testTransferQueueCopiesInOrderAndRemovesPendingJob()` (line 136), then "Test crashed with signal abrt" from the third `fulfill()`. Build 42 changes no SMB code; the test passed in Build 41.
+- **`testPhotoFoldersViewerSwipeInfoSendAndArchives`** (non-blocking since #10): fails at line 243 because pane B shows about four 58.7 pt rows and **Others** is the fifth, so it isn't in the accessibility tree until the list scrolls. Test-layout issue since the Build 40 rows; the app lists Others.
+- **`testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch`**: failed in the PR run in `showOnMyIPhone` (line 416: the Files picker never listed "Folder Test Source" after three taps on On My iPhone) and passed in the push run on the same commit. Same intermittent system-picker behaviour as Build 41; no Build 42 change touches it. Left unchanged.
+- **Companion review**: 28 Rust tests pass on Linux with `-D warnings` (`cargo test --locked`); the dashboard script parses (`node --check`) and every element id it uses exists; `transfer/status`, `phone-transfers`, `transfer`, `transfer/cancel` and the iPhone's `transfer-status`/`upload-status`/`upload-cancel` are behind the existing authentication. No defect found.
+
+Changes:
+- `FileManagementTests.testTransferQueueCopiesInOrderAndRemovesPendingJob` asserts the Build 42 contract exactly: the removed job reports first and at once (cancelled, nothing copied), the other two copy and report in queue order (`enforceOrder`), and the test waits for all three reports, so nothing outlives it. No assertion removed; the test is still blocking.
+- New `Build42Tests.testSystemStopReportsEachQueuedCopyOnceThenRunsIdleCleanup`: iOS stopping the work reports each queued copy once, in order, then the running one; `whenIdle` cleanup runs once, after the queue drains; nothing is copied.
+- Photos UI test scrolls pane B's list to reach a row (`reveal`) instead of expecting all five folders on screen. It stays in the workflow's non-blocking `reported` set, as before.
+- **Swipe back (Amine's request):** in the viewer, a swipe in from the left screen edge closes it and returns to the folder, like **Close**. `UIScreenEdgePanGestureRecognizer` on the pager; the page swipe and gestures inside the page wait for it to fail (immediately for touches that don't start at the edge); gestures outside the viewer don't. It closes after a third of the width (at most 120 pt) or a flick of at least 30 pt at 500 pt/s. Swipes that start elsewhere still page; the 3D view's lock on paging doesn't affect it. Covered by `Build42Tests.testViewerLeftEdgeSwipeGoesBackAndLeavesPagingToOtherSwipes` and a final UI step in the Photos test.
+- README: viewer gesture, Build 42 history and test coverage.
+
+Residual risks (not changed):
+- WebView2 keeps its user data next to `newexplorer-companion.exe`; from a read-only folder the window shows the WebView2 error dialog instead of the dashboard.
+- The iPhone's PC-transfer bar orders snapshots by `started`, which mixes the PC clock (Save to PC) and the iPhone clock (PC uploads); with clock skew the bar can keep showing the previous job for a few seconds (until it expires).
+- The left-edge swipe takes over drags that start in the first ~20 pt (as the system back swipe does): to pan a zoomed photo or turn a 3D model from there, start further in.
+
+Next checks on the iPhone 17 Pro Max (iOS 27.2.1, KravaSigner): open a photo, a PDF (Quick Look), a text file, a video and a 3D model; swipe in from the left edge → back in the same folder; swipe from the middle → next/previous file; pinch-zoom a photo and pan it; turn the 3D model. Then the Build 42 transfer checks above.
+
 ### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`)
 
 Approved by Amine ("Go, NewExplorer, include #5"). All nine items are implemented; CI and device checks are below.

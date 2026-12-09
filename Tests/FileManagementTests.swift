@@ -120,28 +120,53 @@ final class FileManagementTests: XCTestCase {
         XCTAssertEqual(ExtraTabs(defaults: defaults).entries.map(\.index), [second.index])
     }
 
+    // Every queued job reports exactly once (Build 42 contract): a removed job at once, as cancelled and
+    // without copying; the others in queue order, after copying. The test waits for all three reports
+    // before it returns, so no callback or queued copy outlives it and lands in a later test.
     @MainActor func testTransferQueueCopiesInOrderAndRemovesPendingJob() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let output = folder.appendingPathComponent("output")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let center = TransferCenter()
-        var copied: [String] = []
-        let complete = expectation(description: "Both transfers finished")
-        complete.expectedFulfillmentCount = 2
-        for name in ["first", "removed", "last"] {
+        let names = ["first", "removed", "last"]
+        var reports: [(name: String, report: TransferCenter.Report)] = []
+        var reported: [String: XCTestExpectation] = [:]
+        for name in names {
             let url = folder.appendingPathComponent(name)
             try Data(name.utf8).write(to: url)
+            let done = expectation(description: "\(name) reported")
+            reported[name] = done
             center.start([Incoming.entry(for: url)], from: .selectedFiles([FolderGrant(url)]), to: .folder(FolderGrant(output), output), move: false) { report in
-                XCTAssertEqual(report.done, 1)
-                copied.append(name)
-                complete.fulfill()
+                reports.append((name, report))
+                done.fulfill()
             }
         }
+        XCTAssertTrue(center.running)
         XCTAssertEqual(center.waiting.count, 2)
         center.removeWaiting(try XCTUnwrap(center.waiting.first).id)
-        await fulfillment(of: [complete], timeout: 10)
-        XCTAssertEqual(copied, ["first", "last"])
+        XCTAssertEqual(center.waiting.count, 1)
+        XCTAssertEqual(reports.map { $0.name }, ["removed"], "A removed job reports immediately, before any copy finishes")
+        let order = ["removed", "first", "last"].compactMap { reported[$0] }
+        XCTAssertEqual(order.count, 3)
+        await fulfillment(of: order, timeout: 10, enforceOrder: true)
+        XCTAssertEqual(reports.map { $0.name }, ["removed", "first", "last"])
+        let removed = try XCTUnwrap(reports.first(where: { $0.name == "removed" })?.report)
+        XCTAssertTrue(removed.cancelled)
+        XCTAssertEqual(removed.done, 0)
+        XCTAssertEqual(removed.finished, 0)
+        XCTAssertNil(removed.failure)
+        for name in ["first", "last"] {
+            let report = try XCTUnwrap(reports.first(where: { $0.name == name })?.report)
+            XCTAssertEqual(report.done, 1, name)
+            XCTAssertEqual(report.finished, 1, name)
+            XCTAssertFalse(report.cancelled, name)
+            XCTAssertFalse(report.stopped, name)
+            XCTAssertNil(report.failure, name)
+            XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent(name)), Data(name.utf8))
+        }
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathComponent("removed").path))
+        XCTAssertFalse(center.running)
+        XCTAssertTrue(center.waiting.isEmpty)
     }
 }
