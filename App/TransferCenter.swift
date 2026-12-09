@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import OSLog
 
 // Reference-counted idle-timer keeper so long transfers, speed tests, scans and archive work don't dim or lock the phone.
 @MainActor
@@ -104,7 +105,7 @@ struct TransferRate {
     }
 
     static func speedText(_ rate: Double) -> String {
-        String(format: "%.2f MB/s · %.1f Mbps", rate / 1_000_000, rate * 8 / 1_000_000)
+        String(format: "%.2f MB/s", rate / 1_000_000)
     }
 
     static func etaText(_ seconds: TimeInterval) -> String {
@@ -119,6 +120,8 @@ struct TransferRate {
 // Runs a copy or move in the background: progress, Cancel, and the question asked when a name already exists.
 @MainActor
 final class TransferCenter: ObservableObject {
+    private let logger = Logger(subsystem: "NewExplorer", category: "Transfer")
+    enum CancelOrigin: String { case user, system }
     struct Prompt: Identifiable {
         let id = UUID()
         let name: String
@@ -167,9 +170,14 @@ final class TransferCenter: ObservableObject {
         let id = UUID()
         let title: String
         let begin: () -> Void
+        let removed: () -> Void
     }
     @Published private(set) var waiting: [Waiting] = []
-    func removeWaiting(_ id: UUID) { waiting.removeAll { $0.id == id } }
+    func removeWaiting(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        let job = waiting.remove(at: index)
+        job.removed()
+    }
 
     private var items: [Entry] = []
     private var position = 0
@@ -183,9 +191,13 @@ final class TransferCenter: ObservableObject {
         guard !items.isEmpty else { return }
         if running {
             let title = (move ? "Move " : "Copy ") + items[0].name + " → " + destination.title
-            waiting.append(Waiting(title: title) { [weak self] in
+            waiting.append(Waiting(title: title, begin: { [weak self] in
                 self?.start(items, from: origin, homes: homes, to: destination, move: move, finished: finished)
-            })
+            }, removed: {
+                var report = Report()
+                report.cancelled = true
+                finished(report)
+            }))
             return
         }
         running = true
@@ -205,7 +217,7 @@ final class TransferCenter: ObservableObject {
         rate = TransferRate()
         let meter = self.meter
         // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
-        BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel() }
+        BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel(origin: .system) }
         Task {
             defer { ScreenWakeLock.shared.release(wakeToken) }
             var report = Report()
@@ -245,14 +257,16 @@ final class TransferCenter: ObservableObject {
                         total = max(meter.bytes, known - planned + (meter.bytes - before))
                     }
                 } catch is TransferStopped {
-                    report.stopped = true
+                    if meter.isCancelled { report.cancelled = true }
+                    else { report.stopped = true }
                     break
                 } catch {
                     if meter.isCancelled || error is CancellationError { report.cancelled = true }
                     else { report.failure = error.localizedDescription }
                     break
                 }
-                if meter.isCancelled {
+                // A successful final item is already committed; a late Stop must not relabel it.
+                if meter.isCancelled && report.finished < items.count {
                     report.cancelled = true
                     break
                 }
@@ -272,7 +286,15 @@ final class TransferCenter: ObservableObject {
         }
     }
 
-    func cancel() {
+    func cancel(origin: CancelOrigin = .user) {
+        guard running else { return }
+        logger.notice("Cancellation requested: \(origin.rawValue, privacy: .public)")
+        if origin == .system {
+            // Do not immediately start more background work after the OS stopped this job.
+            let pending = waiting
+            waiting.removeAll()
+            for job in pending { job.removed() }
+        }
         meter.cancel()
         choose(.stop, forAll: false)
     }

@@ -1078,7 +1078,7 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard !transfers.running, shareSpeed == nil, webdavSpeed == nil else { return }
+        guard shareSpeed == nil, webdavSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil

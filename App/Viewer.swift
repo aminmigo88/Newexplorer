@@ -382,6 +382,7 @@ struct ViewerView: View {
     @ObservedObject private var transfers: TransferCenter
     @Environment(\.dismiss) private var dismiss
     @State private var sent = Set<String>()
+    @State private var pendingSends = Set<String>()
     @State private var problem: String?
     @State private var showingInfo = false
     @State private var sharing: SharedFile?
@@ -401,13 +402,13 @@ struct ViewerView: View {
 
     var body: some View {
         NavigationStack {
-            PagerView(count: model.items.count, index: $model.index, page: model.page)
+            PagerView(count: model.items.count, index: $model.index, page: model.page, close: { dismiss() })
                 .id(model.revision)
                 .navigationTitle(entry.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") { dismiss() }.disabled(transfers.running).accessibilityIdentifier("viewer-close")
+                        Button("Close") { dismiss() }.accessibilityIdentifier("viewer-close")
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if let target = model.editableTarget(for: entry) {
@@ -446,24 +447,26 @@ struct ViewerView: View {
     }
 
     @ViewBuilder private var bottomBar: some View {
-        if showsSend || problem != nil {
+        if showsSend || problem != nil || transfers.running {
             VStack(spacing: 6) {
                 if let problem {
                     Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
                 }
                 if transfers.running {
                     TransferBar(center: transfers)
-                } else if showsSend {
+                }
+                if showsSend {
                     let done = sent.contains(entry.id)
+                    let pending = pendingSends.contains(entry.id)
                     Button(action: send) {
-                        Label((done ? "Sent to " : "Send to ") + other.location.addressText,
+                        Label((done ? "Sent to " : pending ? "Queued/Sending to " : "Send to ") + other.location.addressText,
                               systemImage: done ? "checkmark.circle.fill" : "paperplane.fill")
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(done || other.busy)
+                    .disabled(done || pending || other.busy)
                     .accessibilityIdentifier("viewer-send")
                 }
             }
@@ -474,12 +477,15 @@ struct ViewerView: View {
     }
 
     private func send() {
-        guard !transfers.running else { return }
         let current = entry
-        let (item, origin) = model.sendSource(for: current)
+        guard !pendingSends.contains(current.id), !sent.contains(current.id) else { return }
+        // Queue the durable original location, never a viewer-owned scratch file.
+        let item = current, origin = model.source
+        pendingSends.insert(current.id)
         let target = other
         problem = nil
         transfers.start([item], from: origin, to: target.location, move: false) { report in
+            pendingSends.remove(current.id)
             if report.done > 0 { sent.insert(current.id) }
             if let failure = report.failure { problem = failure }
             Task { await target.reload() }
@@ -503,6 +509,7 @@ struct PagerView: UIViewControllerRepresentable {
     let count: Int
     @Binding var index: Int
     let page: @MainActor (Int) -> PageController
+    var close: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIViewController(context: Context) -> UIPageViewController {
@@ -524,6 +531,7 @@ struct PagerView: UIViewControllerRepresentable {
         func make(_ index: Int, in pager: UIPageViewController) -> PageController {
             let page = parent.page(index)
             page.count = parent.count
+            page.close = { [weak self] in self?.parent.close() }
             page.step = { [weak self, weak pager] delta in
                 guard let self, let pager else { return }
                 self.go(delta, in: pager)
@@ -578,6 +586,7 @@ final class PageController: UIViewController {
     // How many files the viewer has, and how to move to a neighbour; set by the pager.
     var count = 1
     var step: ((Int) -> Void)?
+    var close: (() -> Void)?
     private let cancelWhenHidden: Bool
     private let load: () async -> PageContent
     private var task: Task<Void, Never>?
@@ -643,7 +652,9 @@ final class PageController: UIViewController {
         case let .gcode(doc, model, extras):
             embed(GCodePreviewController(document: doc, model: model, extras: extras))
         case let .image(image):
-            embed(ZoomImageController(image: image))
+            let imageController = ZoomImageController(image: image)
+            imageController.close = { [weak self] in self?.close?() }
+            embed(imageController)
         case let .drawing(drawing, folder):
             embed(DXFViewController(drawing: drawing, folder: folder))
         case let .scad(payload):
@@ -698,6 +709,7 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     private let imageView: UIImageView
     private var laidOutSize = CGSize.zero
+    var close: (() -> Void)?
 
     init(image: UIImage) {
         imageView = UIImageView(image: image)
@@ -720,6 +732,9 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
+        let outsideTap = UITapGestureRecognizer(target: self, action: #selector(closeIfOutside(_:)))
+        outsideTap.require(toFail: doubleTap)
+        scroll.addGestureRecognizer(outsideTap)
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -747,6 +762,10 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
         let x = max(0, (bounds.width - content.width) / 2)
         let y = max(0, (bounds.height - content.height) / 2)
         scroll.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+    }
+    @objc private func closeIfOutside(_ gesture: UITapGestureRecognizer) {
+        guard !imageView.bounds.contains(gesture.location(in: imageView)) else { return }
+        close?()
     }
     @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
         if scroll.zoomScale > 1 {
