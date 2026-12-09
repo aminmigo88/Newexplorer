@@ -855,6 +855,21 @@ final class WebDAVSession: @unchecked Sendable {
         return comps.url!
     }
 
+    var supportsTransferStatus: Bool {
+        guard capabilities.isCompanion, let version = capabilities.companionVersion else { return false }
+        return version.compare("1.0.42", options: .numeric) != .orderedAscending
+    }
+
+    func publishTransferStatus(_ query: [URLQueryItem]) async {
+        guard supportsTransferStatus else { return }
+        let url = companionAPIURL("transfer/status", queryItems: query)
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let encodedURL = components.url else { return }
+        let req = makeRequest(url: encodedURL, method: "POST", timeout: 2)
+        _ = try? await sendData(req)
+    }
+
     private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method

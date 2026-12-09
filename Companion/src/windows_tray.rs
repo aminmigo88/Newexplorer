@@ -1,4 +1,4 @@
-//! Native Windows system tray icon, browser launcher, and console detacher (zero crates).
+//! Native Windows system tray icon, desktop window launcher, and console detacher .
 //! On non-Windows platforms, compiles as lightweight no-op stubs.
 
 use std::sync::atomic::AtomicBool;
@@ -42,7 +42,6 @@ mod win {
     const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_BOTTOMALIGN: u32 = 0x0020;
     const TPM_LEFTALIGN: u32 = 0x0000;
-    const SW_SHOWNORMAL: i32 = 1;
 
     const IDI_APPLICATION: *const u16 = 32512 as *const u16;
 
@@ -110,6 +109,7 @@ mod win {
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn FindWindowW(class_name: *const u16, title: *const u16) -> Hwnd;
         fn CreateWindowExW(
             ex_style: u32,
             class_name: *const u16,
@@ -151,14 +151,6 @@ mod win {
     #[link(name = "shell32")]
     extern "system" {
         fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
-        fn ShellExecuteW(
-            hwnd: Hwnd,
-            operation: *const u16,
-            file: *const u16,
-            parameters: *const u16,
-            directory: *const u16,
-            show_cmd: i32,
-        ) -> isize;
     }
 
     struct TrayContext {
@@ -195,18 +187,21 @@ mod win {
         }
     }
 
-    pub fn open_browser(url: &str) {
-        let op = to_wide("open");
-        let target = to_wide(url);
-        unsafe {
-            ShellExecuteW(
-                0,
-                op.as_ptr(),
-                target.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            );
+    pub fn open_dashboard(url: &str) {
+        crate::desktop_window::show(url);
+    }
+
+    // The first process owns the native window and USB server. A second launch
+    // asks its tray message loop to show the existing window.
+    pub fn show_existing_dashboard() {
+        let class = to_wide("NewExplorerCompanionTrayClass");
+        for _ in 0..20 {
+            let hwnd = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+            if hwnd != 0 {
+                unsafe { PostMessageW(hwnd, WM_COMMAND, CMD_OPEN, 0); }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 
@@ -220,12 +215,12 @@ mod win {
             WM_TRAYICON => {
                 if lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK {
                     if let Some(ctx) = TRAY_CTX.get() {
-                        open_browser(&ctx.ui_url);
+                        open_dashboard(&ctx.ui_url);
                     }
                 } else if lp == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu != 0 {
-                        let open_txt = to_wide("Open NewExplorer (Browser)");
+                        let open_txt = to_wide("Open NewExplorer");
                         let auto_txt = to_wide("Start automatically with Windows");
                         let quit_txt = to_wide("Quit NewExplorer Companion");
                         AppendMenuW(menu, MF_STRING, CMD_OPEN, open_txt.as_ptr());
@@ -259,7 +254,7 @@ mod win {
                 let cmd = wp & 0xFFFF;
                 if let Some(ctx) = TRAY_CTX.get() {
                     match cmd {
-                        CMD_OPEN => open_browser(&ctx.ui_url),
+                        CMD_OPEN => open_dashboard(&ctx.ui_url),
                         CMD_AUTOSTART => {
                             let next = !is_autostart_enabled();
                             let _ = set_autostart_enabled(next);
@@ -369,7 +364,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{detach_console_if_owned, open_browser, request_exit, run_tray_loop};
+pub use win::{detach_console_if_owned, open_dashboard, request_exit, run_tray_loop, show_existing_dashboard};
 
 #[cfg(not(windows))]
 pub fn request_exit() {}
@@ -378,7 +373,10 @@ pub fn request_exit() {}
 pub fn detach_console_if_owned() {}
 
 #[cfg(not(windows))]
-pub fn open_browser(_url: &str) {}
+pub fn open_dashboard(_url: &str) {}
+
+#[cfg(not(windows))]
+pub fn show_existing_dashboard() {}
 
 #[cfg(not(windows))]
 pub fn run_tray_loop(_ui_url: String, shutdown: Arc<AtomicBool>) {

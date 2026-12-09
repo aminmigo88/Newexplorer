@@ -242,10 +242,9 @@ struct SaveToView: View {
                 Section {
                     ForEach(choices) { choice in
                         Button { save(choice.location) } label: { Label(choice.title, systemImage: choice.symbol) }
-                            .disabled(transfers.running)
                     }
                 } header: { Text("Save to") } footer: {
-                    if transfers.running { Text("Waiting for the current copy to finish…") }
+                    if transfers.running { Text("This copy will join the queue.") }
                 }
             }
             .navigationTitle(urls.count == 1 ? "Open or save file" : "Open or save \(urls.count) files")

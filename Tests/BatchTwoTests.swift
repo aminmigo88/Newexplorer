@@ -152,6 +152,35 @@ final class BatchTwoTests: XCTestCase {
         XCTAssertFalse(Files.fm.fileExists(atPath: two.appendingPathComponent("b.txt").path))
     }
 
+    @MainActor func testQueuedTransferCanBeRemovedAndReportsCancellation() async throws {
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        let target = base.appendingPathComponent("Target")
+        try Files.fm.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data("hello".utf8).write(to: base.appendingPathComponent("a.txt"))
+        try Data("world".utf8).write(to: base.appendingPathComponent("b.txt"))
+        let a = Entry(id: "a.txt", name: "a.txt", isFolder: false, bytes: 5, date: nil)
+        let b = Entry(id: "b.txt", name: "b.txt", isFolder: false, bytes: 5, date: nil)
+        let center = TransferCenter()
+        let done = expectation(description: "first copy completes")
+        center.start([a], from: .local(base), to: .local(target), move: false) { report in
+            XCTAssertEqual(report.done, 1)
+            XCTAssertFalse(report.cancelled)
+            done.fulfill()
+        }
+        var removed: TransferCenter.Report?
+        center.start([b], from: .local(base), to: .local(target), move: false) { removed = $0 }
+        let waiting = try XCTUnwrap(center.waiting.first)
+        center.removeWaiting(waiting.id)
+        XCTAssertTrue(center.waiting.isEmpty)
+        XCTAssertEqual(removed?.cancelled, true)
+        XCTAssertEqual(removed?.finished, 0)
+        await fulfillment(of: [done], timeout: 20)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("a.txt")), Data("hello".utf8))
+        XCTAssertFalse(Files.fm.fileExists(atPath: target.appendingPathComponent("b.txt").path))
+        XCTAssertEqual(TransferRate.speedText(1_000_000), "1.00 MB/s")
+    }
+
     @MainActor func testPaneReopensTheExactFolderAfterARelaunch() async throws {
         let base = URL(fileURLWithPath: "/tmp/spot")
         XCTAssertEqual(PaneSpot.path(from: base, to: base.appendingPathComponent("a/b")), ["a", "b"])

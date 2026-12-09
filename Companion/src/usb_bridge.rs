@@ -18,9 +18,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{
     is_autostart_enabled, list_pc_roots, list_pc_subdirs, set_autostart_enabled,
@@ -31,7 +31,7 @@ use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
 };
-use crate::server::COMPANION_VERSION;
+use crate::server::{SharedPhoneTransfers, COMPANION_VERSION};
 use crate::usbmux::{
     connect_device_port, list_usb_devices, UsbError, UsbStream, UsbTransport,
     DEFAULT_IPHONE_USB_PORT, DEFAULT_REVERSE_USB_PORT,
@@ -63,6 +63,7 @@ impl Default for UsbStatusSnapshot {
 }
 
 pub struct UsbBridgeConfig {
+    pub phone_transfers: SharedPhoneTransfers,
     pub transport: UsbTransport,
     pub local_dav_addr: SocketAddr,
     pub reverse_token: String,
@@ -84,6 +85,73 @@ struct UiSession {
     secret: String,
     port: u16,
     pin: RwLock<Option<String>>,
+    save: Mutex<Option<Arc<Mutex<SaveProgress>>>>,
+}
+
+// Only explicit Save to PC jobs enter this meter; preview/range reads do not.
+struct SaveProgress {
+    id: String,
+    started_ms: u128,
+    name: String,
+    index: usize,
+    count: usize,
+    bytes: u64,
+    total: Option<u64>,
+    item_start: Instant,
+    state: &'static str,
+    cancel: bool,
+}
+
+impl SaveProgress {
+    fn active(&self) -> bool { matches!(self.state, "preparing" | "copying") }
+    fn speed(&self) -> u64 {
+        let seconds = self.item_start.elapsed().as_secs_f64();
+        if seconds < 0.25 { 0 } else { (self.bytes as f64 / seconds) as u64 }
+    }
+    fn json(&self) -> String {
+        format!("{{\"id\":{},\"name\":{},\"index\":{},\"count\":{},\"bytes\":{},\"total\":{},\"speed\":{},\"state\":{},\"cancel_requested\":{}}}",
+            json_escape(&self.id), json_escape(&self.name), self.index, self.count,
+            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+            self.speed(), json_escape(self.state), self.cancel)
+    }
+    fn report_target(&self) -> String {
+        format!("/_nx_usb/transfer-status?id={}&started={}&name={}&index={}&count={}&bytes={}&total={}&speed={}&state={}",
+            self.id, self.started_ms, encode_query_component(&self.name), self.index, self.count,
+            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_default(), self.speed(), self.state)
+    }
+}
+
+// A guard makes every early error path terminal, including socket and disk failures.
+struct SaveRun(Arc<Mutex<SaveProgress>>);
+impl Drop for SaveRun {
+    fn drop(&mut self) {
+        let mut p = self.0.lock().unwrap();
+        if p.active() { p.state = if p.cancel { "cancelled" } else { "failed" }; }
+    }
+}
+
+// A separate connection reports the receiver's real byte count to the phone.
+// Never block the data-transfer thread on UI telemetry; older phones may return 404.
+fn report_save_progress(cfg: Arc<UsbBridgeConfig>, device: u32, pin: String, progress: Arc<Mutex<SaveProgress>>) {
+    loop {
+        let (target, active) = {
+            let p = progress.lock().unwrap();
+            (p.report_target(), p.active())
+        };
+        let result = (|| -> io::Result<u16> {
+            let mut stream = connect_device_port(&cfg.transport, device, DEFAULT_IPHONE_USB_PORT)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            write!(stream, "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            stream.flush()?;
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line)?;
+            Ok(line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502))
+        })();
+        if matches!(result, Ok(401 | 404)) || !active { return; }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 const UI_COOKIE: &str = "nx_ui";
@@ -105,6 +173,7 @@ impl UsbBridge {
             secret: generate_hex_id()?,
             port: ui_addr.port(),
             pin: RwLock::new(None),
+            save: Mutex::new(None),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let status = Arc::new(RwLock::new(UsbStatusSnapshot::default()));
@@ -795,9 +864,37 @@ fn handle_ui_connection(
             *ui.pin.write().unwrap() = None;
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
         }
+        ("GET", "/_nx_ui/phone-transfers") => {
+            let _ = read_small_body(&mut reader, &head);
+            let body = cfg.phone_transfers.lock().unwrap().json();
+            write_resp(&mut writer, 200, "OK", "application/json", body.as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("GET", "/_nx_ui/transfer") => {
+            let _ = read_small_body(&mut reader, &head);
+            let body = ui.save.lock().unwrap().as_ref()
+                .map(|p| p.lock().unwrap().json())
+                .unwrap_or_else(|| "{\"state\":\"idle\"}".into());
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("POST", "/_nx_ui/transfer/cancel") => {
+            let _ = read_small_body(&mut reader, &head);
+            let mut accepted = false;
+            if let Some(p) = ui.save.lock().unwrap().as_ref() {
+                let mut p = p.lock().unwrap();
+                if p.active() && head.query.get("id") == Some(&p.id) {
+                    p.cancel = true;
+                    accepted = true;
+                }
+            }
+            if accepted {
+                write_resp(&mut writer, 200, "OK", "application/json", b"{\"ok\":true}", &[])
+            } else {
+                write_resp(&mut writer, 409, "Conflict", "text/plain", b"That transfer is no longer active.", &[])
+            }
+        }
         ("POST", "/_nx_ui/save-from-iphone") => {
             let pin = session_pin(&ui, &head);
-            handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status, &pin)
+            handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status, &pin, &ui)
         }
         ("POST", "/_nx_ui/download-zip") => {
             let pin = session_pin(&ui, &head);
@@ -1160,6 +1257,7 @@ fn handle_save_from_iphone(
     cfg: &Arc<UsbBridgeConfig>,
     status: &Arc<RwLock<UsbStatusSnapshot>>,
     pin: &str,
+    ui: &UiSession,
 ) -> io::Result<()> {
     let body = read_small_body(reader, head)?;
     let Some(device_id) = current_connected_device(status) else {
@@ -1196,11 +1294,41 @@ fn handle_save_from_iphone(
         }
     };
 
+    let progress = Arc::new(Mutex::new(SaveProgress {
+        id: generate_hex_id()?,
+        started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+        name: items[0].safe_filename(), index: 1, count: items.len(), bytes: 0,
+        total: None, item_start: Instant::now(), state: "preparing", cancel: false,
+    }));
+    {
+        let mut slot = ui.save.lock().unwrap();
+        if slot.as_ref().is_some_and(|p| p.lock().unwrap().active()) {
+            return write_resp(writer, 409, "Conflict", "text/plain", b"Another Save to PC job is active.", &[]);
+        }
+        *slot = Some(progress.clone());
+    }
+    let _run = SaveRun(progress.clone());
+    let telemetry_cfg = cfg.clone();
+    let telemetry_pin = pin.to_owned();
+    let telemetry_progress = progress.clone();
+    thread::spawn(move || report_save_progress(telemetry_cfg, device_id, telemetry_pin, telemetry_progress));
     let dest_dir = cfg.shared_root.read().unwrap().clone();
     let mut saved_count = 0usize;
     let mut total_bytes = 0u64;
 
-    for item in &items {
+    for (index, item) in items.iter().enumerate() {
+        {
+            let mut p = progress.lock().unwrap();
+            if p.cancel {
+                return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
+            }
+            p.name = item.safe_filename();
+            p.index = index + 1;
+            p.bytes = 0;
+            p.total = None;
+            p.item_start = Instant::now();
+            p.state = "preparing";
+        }
         let target = item.iphone_download_target();
         let (mut upstream, expected_len) = match open_iphone_get(cfg, device_id, pin, &target) {
             Ok(pair) => pair,
@@ -1215,6 +1343,12 @@ fn handle_save_from_iphone(
                 );
             }
         };
+        {
+            let mut p = progress.lock().unwrap();
+            p.total = expected_len;
+            p.item_start = Instant::now();
+            p.state = "copying";
+        }
         let stage_id = generate_hex_id().unwrap_or_else(|_| "tmp".into());
         let stage_path = dest_dir.join(format!(".NX-usb-save-{stage_id}"));
         let mut out_file = match File::create(&stage_path) {
@@ -1235,6 +1369,7 @@ fn handle_save_from_iphone(
         let mut buf = vec![0u8; SPLICE_BUF];
         let copy_res: io::Result<()> = (|| {
             loop {
+                if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
                 let to_read = match expected_len {
                     Some(exp) => {
                         let rem = exp.saturating_sub(written);
@@ -1251,14 +1386,19 @@ fn handle_save_from_iphone(
                 }
                 out_file.write_all(&buf[..n])?;
                 written += n as u64;
+                progress.lock().unwrap().bytes = written;
             }
             out_file.sync_all()?;
+            if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
             Ok(())
         })();
         drop(out_file);
 
         if let Err(e) = copy_res {
             let _ = fs::remove_file(&stage_path);
+            if progress.lock().unwrap().cancel {
+                return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
+            }
             return write_resp(
                 writer,
                 502,
@@ -1298,6 +1438,7 @@ fn handle_save_from_iphone(
         total_bytes += written;
     }
 
+    progress.lock().unwrap().state = "done";
     let json = format!(
         "{{\"ok\":true,\"saved\":{},\"bytes\":{},\"destination\":{}}}",
         saved_count,
@@ -1621,7 +1762,9 @@ mod tests {
         // 1. Start local Companion WebDAV server.
         let shared_root = Arc::new(RwLock::new(dir.clone()));
         let bridge_root = shared_root.clone();
+        let phone_transfers: SharedPhoneTransfers = Default::default();
         let dav_cfg = ServerConfig {
+            phone_transfers: phone_transfers.clone(),
             root: shared_root.clone(),
             hostname: "TEST-WIN-PC".to_string(),
             auth: AuthMode::Token("REVTOK".to_string()),
@@ -1712,6 +1855,7 @@ mod tests {
         let bridge = UsbBridge::start(
             "127.0.0.1:0",
             UsbBridgeConfig {
+                phone_transfers,
                 transport: UsbTransport::Loopback {
                     host: "127.0.0.1".to_string(),
                     iphone_port: mock_iphone_port,

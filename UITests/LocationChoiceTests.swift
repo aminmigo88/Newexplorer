@@ -237,20 +237,21 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(allow.exists, alert.debugDescription)
         allow.tap()
 
-        // Photos opens to its folders.
+        // Photos opens to its folders. Pane B shows about four rows, so Others is reached by scrolling.
         XCTAssertTrue(location("B", is: "Photos", in: app).waitForExistence(timeout: 10), app.debugDescription)
         for folder in ["All", "Pictures", "Videos", "Screenshots", "Others"] {
-            XCTAssertTrue(app.buttons["item-B-" + folder].waitForExistence(timeout: 15), app.debugDescription)
+            XCTAssertTrue(reveal("item-B-" + folder, below: paneB, in: app), app.debugDescription)
         }
         let photos = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-B-"))
         // The fixture images have no camera data, so they are in Others and not in Pictures.
+        XCTAssertTrue(reveal("item-B-Pictures", below: paneB, in: app, towardsEnd: false), app.debugDescription)
         app.buttons["item-B-Pictures"].tap()
         XCTAssertTrue(location("B", is: "Pictures", in: app).waitForExistence(timeout: 10), app.debugDescription)
         let emptyPictures = app.staticTexts["No photos or videos are available to NewExplorer."]
         _ = photos.firstMatch.waitForExistence(timeout: 10) || emptyPictures.waitForExistence(timeout: 2)
         let inPictures = Set(photos.allElementsBoundByIndex.map(\.identifier))
         app.buttons.matching(NSPredicate(format: "label == %@", "Parent folder")).element(boundBy: 1).tap()
-        XCTAssertTrue(app.buttons["item-B-Others"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(reveal("item-B-Others", below: paneB, in: app), app.debugDescription)
         app.buttons["item-B-Others"].tap()
         XCTAssertTrue(location("B", is: "Others", in: app).waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(photos.element(boundBy: 1).waitForExistence(timeout: 45), app.debugDescription)
@@ -334,6 +335,46 @@ final class LocationChoiceTests: XCTestCase {
         app.buttons["select-mode-A"].tap()
         XCTAssertFalse(app.buttons["Select \(name)"].exists)
         XCTAssertFalse(copyOne.exists)
+
+        // A swipe in from the left edge closes the viewer and leaves pane A in the file's folder.
+        step("Swipe back from the viewer")
+        openViewer(copied, in: app)
+        XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 15), app.debugDescription)
+        swipeBack(in: app)
+        XCTAssertTrue(waitUntilGone(app.buttons["viewer-close"], timeout: 10), app.debugDescription)
+        XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(copied.waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    // Lists show only the rows in view: scrolls the list under a pane's header until the row appears,
+    // towards the end of the list or back towards its top.
+    private func reveal(_ identifier: String, below header: XCUIElement, in app: XCUIApplication,
+                        towardsEnd: Bool = true, timeout: TimeInterval = 15) -> Bool {
+        let row = app.buttons[identifier]
+        let deadline = Date().addingTimeInterval(timeout)
+        var scrolls = 0
+        repeat {
+            if row.waitForExistence(timeout: 2) { return true }
+            let list = app.collectionViews.allElementsBoundByIndex.first { $0.frame.minY >= header.frame.maxY }
+            if scrolls < 4, let list {
+                XCTContext.runActivity(named: "Scrolling to \(identifier)") { _ in }
+                if towardsEnd { list.swipeUp() } else { list.swipeDown() }
+                scrolls += 1
+            }
+        } while Date() < deadline
+        return row.exists
+    }
+
+    // Drags from the very left edge of the screen towards the middle, like the system back swipe.
+    private func swipeBack(in app: XCUIApplication) {
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 2, dy: 0))
+        edge.press(forDuration: 0.05, thenDragTo: edge.withOffset(CGVector(dx: 260, dy: 0)))
+    }
+
+    private func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while element.exists && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
+        return !element.exists
     }
 
     private func location(_ pane: String, is title: String, in app: XCUIApplication) -> XCUIElement {

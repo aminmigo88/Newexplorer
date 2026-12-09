@@ -1,13 +1,13 @@
-//! NewExplorer Companion v1.0.41 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.42 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
-//!   - Runs quietly in the Windows System Tray and opens http://127.0.0.1:8089 in your browser.
+//!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
 //!   - Direction 1 (Laptop -> iPhone over USB): browse, search, preview, save & ZIP iPhone Photos
 //!     and Files with no MTP/DCIM mess.
 //!   - Direction 2 (iPhone -> Laptop over USB): automatically shares your chosen Windows folder
 //!     back into NewExplorer's two-pane UI over the same USB-C cable (4-stream parallel speed,
 //!     even with Wi-Fi off).
-//!   - One-click "Start automatically with Windows" toggle in both the tray menu and browser UI.
+//!   - One-click "Start automatically with Windows" toggle in both the tray menu and desktop UI.
 //!
 //! Advanced CLI flags (`--root`, `--port`, `--token`, `--ready-file`, `--usb-loopback-host`)
 //! remain supported for headless servers and automated testing.
@@ -22,6 +22,8 @@ mod thumbs;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
+#[cfg(windows)]
+mod desktop_window;
 
 use std::env;
 use std::fs;
@@ -44,14 +46,14 @@ fn print_help() {
     println!(
         "NewExplorer Companion v{COMPANION_VERSION} — Zero-CLI Wired USB + WebDAV Fast Companion\n\n\
          ZERO-CLI USAGE (Windows):\n\
-           Double-click newexplorer-companion.exe (opens browser + System Tray icon).\n\n\
+           Double-click newexplorer-companion.exe (opens desktop window + System Tray icon).\n\n\
          CLI / ADVANCED OPTIONS:\n\
            --root <DIR>               Folder to share (default: saved config / Downloads)\n\
            --bind <IP>                LAN WebDAV listen address (default: 0.0.0.0)\n\
            --port <PORT>              LAN WebDAV listen port (default: 8088; use 0 for auto)\n\
            --ui-port <PORT>           Localhost USB Dashboard port (default: 8089)\n\
-           --background               Start silently in tray without opening a browser window\n\
-           --no-browser               Do not launch the browser window\n\
+           --background               Start silently in tray without opening a desktop window\n\
+           --no-browser               Do not launch the desktop window (legacy flag)\n\
            --no-usb                   Run LAN WebDAV server only (headless CLI mode)\n\
            --token <SECRET>           Access token (default: persistent random token)\n\
            --user <NAME>              Enable HTTP Basic auth username (requires --password)\n\
@@ -275,10 +277,10 @@ fn main() {
     let chosen_ui_port = ui_port.unwrap_or(app_cfg.ui_port);
 
     // Zero-CLI single-instance check: if already running in the Windows System Tray,
-    // double-clicking the .exe simply opens the Dashboard in the browser and exits cleanly.
+    // double-clicking the .exe simply opens the desktop dashboard and exits cleanly.
     if gui_tray_mode && is_existing_instance_running(chosen_ui_port) {
         if !background && !no_browser {
-            windows_tray::open_browser(&format!("http://127.0.0.1:{chosen_ui_port}"));
+            windows_tray::show_existing_dashboard();
         }
         return;
     }
@@ -328,7 +330,9 @@ fn main() {
         }),
         None => SelfUpdateTarget::production(),
     };
+    let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let dav_cfg = ServerConfig {
+        phone_transfers: phone_transfers.clone(),
         root: shared_root.clone(),
         hostname: hostname.clone(),
         auth: auth.clone(),
@@ -391,6 +395,7 @@ fn main() {
         };
         let ui_bind = format!("127.0.0.1:{chosen_ui_port}");
         let bridge_cfg = UsbBridgeConfig {
+            phone_transfers: phone_transfers.clone(),
             transport,
             local_dav_addr: local_dav_connect,
             reverse_token: reverse_token.clone(),
@@ -446,7 +451,7 @@ fn main() {
         if let Some(ref b) = usb_bridge {
             let ui_url = format!("http://127.0.0.1:{}", b.ui_addr().port());
             if !background && !no_browser {
-                windows_tray::open_browser(&ui_url);
+                windows_tray::open_dashboard(&ui_url);
             }
             let bridge_stop = b.shutdown_handle();
             windows_tray::run_tray_loop(ui_url, bridge_stop.clone());

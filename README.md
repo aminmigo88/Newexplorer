@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.41 (build 41)** · iPhone with iOS 17 or later · SwiftUI
+**Version 1.0.42 (build 42)** · iPhone with iOS 17 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -35,7 +35,7 @@ A two-pane file explorer for iPhone. Browse two places at once and copy or move 
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
 | SFTP server | A remote SSH/SFTP server browsed directly inside either pane (Password or SSH private key auth, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials). |
 | WebDAV / Companion | Any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) or the portable zero-dependency Rust Windows `newexplorer-companion.exe` with auto-detected 4-stream parallel transfers, instant server-side search, folder measurement and server-side SHA-256. |
-| Wired USB-C (`USB Cable Mode`) | Bidirectional USB-C transfer with Windows via Apple `usbmuxd` — browse/search/save iPhone Photos (by real albums) & Files from a zero-CLI Windows browser dashboard, AND browse your Windows shared folder inside NewExplorer on iPhone over USB with Wi-Fi off. |
+| Wired USB-C (`USB Cable Mode`) | Bidirectional USB-C transfer with Windows via Apple `usbmuxd` — browse/search/save iPhone Photos (by real albums) & Files from a zero-CLI Windows desktop companion, AND browse your Windows shared folder inside NewExplorer on iPhone over USB with Wi-Fi off. |
 | Archive | A ZIP, 7z (including password-protected), RAR, TAR, TGZ or ISO file opened read-only like a folder. |
 
 What you can do in each:
@@ -97,6 +97,7 @@ What you can do in each:
 - G-code of any size opens in the G-code preview. For a file over 10 MB the preview covers the whole print and the **Code** tab shows its first 2 MB.
 - For editable local text, config, G-code or HTML/SVG files up to 10 MB, tap the pencil button in the viewer (or long-press the row and choose **Edit text**) to edit and save atomically while preserving encoding and line endings.
 - Swipe left or right for the next or previous file in the list, in the order shown. In the 3D view, use the ‹ › buttons instead.
+- Swipe in from the left edge of the screen to go back to the folder, the same as **Close**.
 - **Send to** *(the other pane's address)* copies the item there in one tap, the same as Copy and Paste. **Share** opens the share sheet.
 - **ⓘ Info** shows the name, kind, size, dates, where the item is, and **SHA-256** and **MD5** checksums (calculated automatically up to 64 MB and on demand for larger files).
   - Photos add dimensions, camera, lens, focal length, aperture, shutter speed, ISO, date taken and location.
@@ -182,12 +183,12 @@ What you can do in each:
 
 ### Wired USB-C Mode (Both Directions, Zero-CLI on Windows)
 
-- **No CMD/PowerShell needed:** Double-click `newexplorer-companion.exe` on Windows. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle) and automatically opens `http://127.0.0.1:8089` in your browser. Requires only Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
-- **Direction 1 — Browse iPhone Photos & Files from Windows over USB:** Plug in a USB-C cable, tap the USB Cable icon in NewExplorer (or **Location menu → Connect via USB Cable**), and enter the 6-digit pairing PIN in your Windows browser. Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others** and custom albums) with thumbnails, search, video playback, optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP** — plus browse, search, upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders (or mount via WebDAV at `http://127.0.0.1:8089/iphone/dav/`).
-- **Direction 2 — Browse Windows PC from NewExplorer on iPhone over USB (Wi-Fi off):** Choose your shared Windows folder inside the browser dashboard's visual folder picker (persisted across reboots). In NewExplorer's **USB Cable Mode** sheet, tap **Open `<PC>` in Pane A / B** to browse and transfer files at full USB-C speed using the 4-stream parallel Fast Companion engine with Wi-Fi turned off.
+- **No CMD/PowerShell needed:** Double-click `newexplorer-companion.exe` on Windows. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle) and automatically opens a standalone WebView2 desktop window. Requires Microsoft Edge WebView2 Runtime and Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
+- **Direction 1 — Browse iPhone Photos & Files from Windows over USB:** Plug in a USB-C cable, tap the USB Cable icon in NewExplorer (or **Location menu → Connect via USB Cable**), and enter the 6-digit pairing PIN in the Windows companion. Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others** and custom albums) with thumbnails, search, video playback, optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP** — plus browse, search, upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders (or mount via WebDAV at `http://127.0.0.1:8089/iphone/dav/`).
+- **Direction 2 — Browse Windows PC from NewExplorer on iPhone over USB (Wi-Fi off):** Choose your shared Windows folder inside the desktop companion's visual folder picker (persisted across reboots). In NewExplorer's **USB Cable Mode** sheet, tap **Open `<PC>` in Pane A / B** to browse and transfer files at full USB-C speed using the 4-stream parallel Fast Companion engine with Wi-Fi turned off.
 - **Security:** NewExplorer's USB server binds strictly to `127.0.0.1` (unreachable from Wi-Fi), requires explicit **USB Cable Mode** + the 6-digit pairing PIN, and keeps the screen awake automatically while active.
 - **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
-- **Dashboard:** the browser dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
+- **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
 - **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
 
 ### Archives
@@ -285,7 +286,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **NewExplorer-v1.0.41-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.41-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **NewExplorer-v1.0.42-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.42-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -337,10 +338,11 @@ Notes:
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D
   - STEP, IGES and OpenSCAD: STEP/IGES reading, parametric `.scad` B-Rep evaluation, Customizer overrides, and `.step`/`.stp`/`.stl` round-trip export
   - subfolder search, reopening the exact folder, receiving files, file icons and interactive storage review
+  - the transfer queue: every queued copy reports exactly once (removed, stopped by iOS or finished), in queue order, and temporary-file cleanup waits for the queue; the viewer's left-edge back swipe
 - **UI tests** cover:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
-  - Photos folders, the viewer (swipe, Info, Send), Cut, long-press Info and archives
+  - Photos folders, the viewer (swipe, Info, Send, swipe back from the left edge), Cut, long-press Info and archives
 - Folder picking, navigation after selection and reopening a folder are blocking tests. The native single-file picker and Photos end-to-end tests also run. Their simulator results are reported separately and can be checked on the iPhone.
 
 ## Limits and known issues
@@ -354,6 +356,14 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.42 (build 42) — development candidate
+
+- Native Windows WebView2 companion with compact teal workspace; the tray keeps the service running when the window is hidden.
+- Queue additional transfers while browsing, close previews during transfers and defer incoming-file cleanup until queued work finishes.
+- Save to PC and PC uploads report receiver-measured progress on Windows and iPhone, sharing an explicit FIFO and cancellation controls. iPhone-initiated Fast Companion transfers mirror their meter to Windows over USB or LAN.
+- Transfer cancellation diagnostics distinguish user requests from system expiration; display speed in MB/s.
+- Swipe in from the left edge of a file or photo to go back to its folder; swipes elsewhere still move between files.
 
 ### 1.0.41 (build 41)
 

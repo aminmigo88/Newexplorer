@@ -786,6 +786,7 @@ struct ExplorerView: View {
                         pane(second, label: "B")
                     }.disabled(working)
                 }
+                if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 if bgOps.running { BackgroundOpBar(center: bgOps) }
                 if transfers.running { TransferBar(center: transfers) }
                 else if let status = transferStatus {
@@ -873,7 +874,7 @@ struct ExplorerView: View {
         }
         .fullScreenCover(item: $incomingPreview, onDismiss: {
             if let discarded = incomingPreviewDiscard {
-                Incoming.discard(discarded)
+                transfers.whenIdle { Incoming.discard(discarded) }
                 incomingPreviewDiscard = nil
             }
         }) { preview in
@@ -1078,7 +1079,7 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard !transfers.running, shareSpeed == nil, webdavSpeed == nil else { return }
+        guard shareSpeed == nil, webdavSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil

@@ -406,6 +406,64 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   .pin-row { flex-wrap: wrap; }
   .file-table th, .file-table td { padding: 7px 4px; overflow-wrap: anywhere; }
 }
+
+/* Build 42 desktop design: native window chrome, compact one-level workspace,
+   neutral Windows surfaces and teal selection. All existing API bindings remain. */
+:root {
+  --accent: #0d9488; --accent-hover: #0f766e; --accent-soft: rgba(13,148,136,.13);
+  --surface: #fff; --surface2: #f5f6f8; --bg: #f5f6f8;
+  --text: #1e293b; --muted: #64748b; --border: rgba(15,23,42,.10);
+  --radius: 8px; --on-accent: #fff;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --surface: #202427; --surface2: #292e31; --bg: #181c20; --text: #f1f5f9;
+    --muted: #a5b4c4; --border: rgba(226,232,240,.14); --accent: #5eead4;
+    --accent-hover: #99f6e4; --accent-soft: rgba(13,148,136,.24); --on-accent: #102a29; }
+}
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+header { height: auto; min-height: 46px; padding: 6px 12px; flex-direction: row;
+  flex-wrap: wrap; align-items: center; gap: 8px; background: var(--surface2);
+  border: 0; border-bottom: 1px solid var(--border); flex-shrink: 0; overflow: visible; }
+.brand { font-size: 13px; padding: 0; letter-spacing: 0; }
+.brand-dot { width: 8px; height: 8px; }
+.status-pill { order: 0; margin: 0; font-size: 11px; padding: 3px 8px; }
+.tabs { margin: 0 0 0 auto; flex-direction: row; flex-wrap: wrap; gap: 3px; }
+.tab { border-color: transparent; font-size: 12px; padding: 6px 9px; border-radius: 5px; }
+main { flex: 1; min-height: 0; overflow: hidden; background: var(--surface); }
+.workspace { height: 100%; min-height: 0; }
+aside { width: 210px; padding: 9px; background: var(--surface2); }
+.side-item { border-radius: 5px; padding: 7px 9px; }
+.content { padding: 14px 16px; min-height: 0; }
+.toolbar { gap: 6px; margin-bottom: 10px; }
+button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-size: 12px; }
+.file-table { border: 0; border-radius: 0; table-layout: fixed; }
+.file-table th, .file-table td { padding: 8px 9px; }
+.file-table td:nth-child(2) { overflow-wrap: anywhere; }
+.file-link { max-width: 100%; overflow-wrap: anywhere; }
+.file-table td:nth-child(3) { white-space: nowrap; }
+.file-table td:last-child { overflow-wrap: anywhere; }
+.settings-grid { overflow: auto; width: 100%; }
+.center-card { margin: 32px auto; max-height: 100%; overflow: auto; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9px; }
+@media (max-width:760px) {
+  aside { width:100%; max-height: 135px; }
+  header { padding: 7px; }
+  .tabs { margin-left: 0; }
+  .file-table { table-layout: auto; }
+}
+
+
+#transferFooter { flex-shrink:0; background:var(--surface2); border-top:1px solid var(--border); padding:8px 14px; }
+#transferLine { display:flex; align-items:center; gap:9px; font-size:12px; min-width:0; }
+#transferName { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#transferMetrics { font-variant-numeric:tabular-nums; color:var(--muted); }
+#transferProgress { width:100%; height:5px; border:0; accent-color:var(--accent); }
+#transferQueue { max-height:110px; overflow:auto; margin-bottom:6px; }
+.queue-row { display:flex; gap:8px; align-items:center; font-size:12px; padding:4px 0; }
+.queue-row span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 </style>
 </head>
 <body>
@@ -570,6 +628,17 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
     </div>
   </div>
 </main>
+<div id="phoneTransferFooter" class="hidden" style="padding:8px 14px;background:var(--surface2);border-top:1px solid var(--border);flex-shrink:0" aria-label="iPhone-initiated transfers"></div>
+<footer id="transferFooter" class="hidden" aria-label="Transfer queue">
+  <div id="transferQueue" class="hidden"></div>
+  <div id="transferLine">
+    <strong id="transferName"></strong>
+    <span id="transferMetrics"></span>
+    <button id="transferQueueBtn">Queue (0)</button>
+    <button id="transferCancelBtn" disabled>Cancel</button>
+  </div>
+  <progress id="transferProgress" max="100"></progress>
+</footer>
 
 <!-- Lightbox Preview -->
 <div id="lightboxModal" class="modal-bg">
@@ -1155,39 +1224,142 @@ function updateFileSelectionUI() {
   $('fileZipBtn').classList.toggle('hidden', n === 0);
 }
 
-async function uploadFilesToIphone(fileList) {
+function uploadFilesToIphone(fileList) {
   if (!fileList || !fileList.length) return;
-  let done = 0;
-  for (const file of fileList) {
-    toast(`Uploading ${file.name} (${done + 1}/${fileList.length})…`, 60000);
-    const dest = state.filePath === '/' ? '/' + file.name : state.filePath + '/' + file.name;
-    const res = await apiIphone(`/_nx_usb/files/upload?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(dest)}&overwrite=1`, {
-      method: 'PUT',
-      body: file,
-    });
-    if (!res.ok) {
-      toast('Upload failed for ' + file.name + ': ' + await res.text());
-      return;
-    }
-    done++;
-  }
-  toast(`Uploaded ${done} file(s) to iPhone over USB!`);
-  await loadFiles(state.filePath);
+  // Snapshot the destination when queued; navigation must not change it.
+  saveQueue.push({kind:'upload', items:Array.from(fileList), root:state.activeRoot, path:state.filePath});
+  renderTransfer();
+  void runSaveQueue();
 }
 
-async function saveItemsToPc(items) {
-  if (!items.length) return;
-  toast(`Copying ${items.length} item(s) directly to your Windows folder over USB…`, 60000);
-  const res = await uiFetch('/_nx_ui/save-from-iphone', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items }),
-  });
-  const txt = await res.text();
-  if (!res.ok) { toast('Save to PC failed: ' + txt, 5000); return; }
-  const data = JSON.parse(txt);
-  toast(`Saved ${data.saved} item(s) to ${data.destination}`, 5000);
+// A real FIFO of Save-to-PC jobs. Browsing and preview remain available.
+const saveQueue = [];
+let activeSave = null;
+let activeUploadId = null;
+let stopUploadBatch = false;
+let saveSnapshot = null;
+let queueExpanded = false;
+let pollingTransfer = false;
+function renderTransfer() {
+  const p = saveSnapshot;
+  const running = p && ['preparing','copying'].includes(p.state);
+  $('transferFooter').classList.toggle('hidden', !activeSave && !saveQueue.length && !running);
+  $('transferName').textContent = running ? (p.name + (p.count > 1 ? ' (' + p.index + '/' + p.count + ')' : '')) : activeSave ? 'Preparing ' + activeSave.items[0].name : 'Save to PC';
+  $('transferName').title = $('transferName').textContent;
+  const known = running && p.total !== null && p.total > 0;
+  const percent = known ? Math.min(100, 100 * p.bytes / p.total) : null;
+  $('transferMetrics').textContent = running
+    ? (p.direction === 'PC to iPhone' ? 'PC → iPhone · ' : 'iPhone → PC · ') + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
+    : 'Preparing…';
+  if (known) $('transferProgress').value = percent; else $('transferProgress').removeAttribute('value');
+  $('transferCancelBtn').disabled = !running || p.cancel_requested;
+  $('transferCancelBtn').textContent = running && p.cancel_requested ? 'Cancelling…' : 'Cancel';
+  $('transferQueueBtn').textContent = 'Queue (' + saveQueue.length + ')';
+  $('transferQueue').classList.toggle('hidden', !queueExpanded);
+  $('transferQueue').replaceChildren();
+  for (const job of saveQueue) {
+    const row = document.createElement('div'); row.className = 'queue-row';
+    const label = document.createElement('span'); label.textContent = job.items[0].name + (job.items.length > 1 ? ' +' + (job.items.length - 1) : '') + ' · Queued'; row.append(label);
+    const remove = document.createElement('button'); remove.textContent = 'Remove';
+    remove.onclick = () => { const i = saveQueue.indexOf(job); if (i >= 0) saveQueue.splice(i, 1); renderTransfer(); };
+    row.append(remove); $('transferQueue').append(row);
+  }
+  $('pickFolderBtn').disabled = !!activeSave || !!saveQueue.length || !!running;
+  $('folderSelectBtn').disabled = $('pickFolderBtn').disabled;
 }
+async function pollTransfer() {
+  if (pollingTransfer) return;
+  pollingTransfer = true;
+  try {
+    const currentUpload = activeUploadId;
+    const res = currentUpload ? await apiIphone('/_nx_usb/upload-status?job=' + encodeURIComponent(currentUpload), {cache:'no-store'}) : await uiFetch('/_nx_ui/transfer', {cache:'no-store'});
+    if (res.ok) { const snapshot = await res.json(); if (currentUpload === activeUploadId) { saveSnapshot = snapshot; renderTransfer(); } }
+    const phone = await uiFetch('/_nx_ui/phone-transfers', {cache:'no-store'});
+    if (phone.ok) {
+      const snapshots = await phone.json();
+      const footer = $('phoneTransferFooter');
+      footer.classList.toggle('hidden', !snapshots.length);
+      footer.replaceChildren();
+      for (const p of snapshots) {
+        const row = document.createElement('div');
+        const label = document.createElement('div');
+        const known = p.total !== null && p.total > 0;
+        const percent = known ? Math.min(100, 100*p.bytes/p.total) : 0;
+        label.textContent = p.direction + ' · ' + p.name + ' (' + p.index + '/' + p.count + ') · ' + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + Math.floor(percent) + '%' : '') + ' · ' + (p.speed/1e6).toFixed(2) + ' MB/s · ' + p.state;
+        label.style.cssText = 'font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        label.title = label.textContent;
+        const bar = document.createElement('progress');
+        bar.max = 100; if (known) bar.value = percent;
+        bar.style.cssText = 'width:100%;height:5px;accent-color:var(--accent)';
+        row.append(label,bar); footer.append(row);
+      }
+    }
+  } catch (_) { /* A transient status failure must not cancel the copy. */ }
+  finally { pollingTransfer = false; }
+}
+function saveItemsToPc(items) {
+  if (!items.length) return;
+  saveQueue.push({kind:'save', items: items.map(item => ({...item}))});
+  renderTransfer();
+  void runSaveQueue();
+}
+async function runSaveQueue() {
+  if (activeSave || !saveQueue.length) return;
+  activeSave = saveQueue.shift();
+  saveSnapshot = null;
+  renderTransfer();
+  try {
+    if (activeSave.kind === 'upload') {
+      const job = activeSave;
+      stopUploadBatch = false;
+      let done = 0;
+      for (const file of job.items) {
+        if (stopUploadBatch) break;
+        activeUploadId = crypto.randomUUID();
+        saveSnapshot = null;
+        renderTransfer();
+        const dest = job.path === '/' ? '/' + file.name : job.path + '/' + file.name;
+        const res = await apiIphone('/_nx_usb/files/upload?root=' + encodeURIComponent(job.root) + '&path=' + encodeURIComponent(dest) + '&overwrite=1&job=' + encodeURIComponent(activeUploadId) + '&index=' + (done+1) + '&count=' + job.items.length, {method:'PUT', body:file});
+        if (!res.ok) throw new Error(await res.text());
+        done++;
+      }
+      toast('Uploaded ' + done + '/' + job.items.length + ' file(s).');
+      if (state.activeRoot === job.root && state.filePath === job.path) await loadFiles(job.path);
+      return;
+    }
+    const res = await uiFetch('/_nx_ui/save-from-iphone', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({items:activeSave.items}),
+    });
+    const txt = await res.text();
+    if (!res.ok) toast('Save to PC: ' + txt, 5000);
+    else {
+      const data = JSON.parse(txt);
+      toast('Saved ' + data.saved + ' item(s) to ' + data.destination, 5000);
+    }
+  } catch (error) { toast('Transfer: ' + error.message, 5000); }
+  finally {
+    activeUploadId = null;
+    stopUploadBatch = false;
+    activeSave = null;
+    saveSnapshot = null;
+    renderTransfer();
+    void runSaveQueue();
+  }
+}
+$('transferQueueBtn').onclick = () => { queueExpanded = !queueExpanded; renderTransfer(); };
+$('transferCancelBtn').onclick = async () => {
+  const id = saveSnapshot?.id;
+  if (!id) return;
+  $('transferCancelBtn').disabled = true;
+  try {
+    const res = activeUploadId ? await apiIphone('/_nx_usb/upload-cancel?job=' + encodeURIComponent(activeUploadId), {method:'POST'}) : await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
+    if (res.ok && activeUploadId) stopUploadBatch = true;
+    if (!res.ok) toast(await res.text());
+  } catch (error) { toast(error.message); }
+  await pollTransfer();
+};
+setInterval(pollTransfer, 500);
 
 async function downloadZip(items) {
   if (!items.length) return;
@@ -1334,6 +1506,9 @@ $('fileZipBtn').onclick = () => {
 $('lbPrevBtn').onclick = () => openLightbox(state.lightboxIdx - 1);
 $('lbNextBtn').onclick = () => openLightbox(state.lightboxIdx + 1);
 $('lbCloseBtn').onclick = closeLightbox;
+$('lightboxModal').addEventListener('click', event => {
+  if (event.target === $('lightboxModal')) closeLightbox();
+});
 document.onkeydown = e => {
   if ($('lightboxModal').classList.contains('open')) {
     if (e.key === 'Escape') closeLightbox();

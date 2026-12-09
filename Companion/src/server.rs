@@ -5,9 +5,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashMap;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::crypto::{base64_decode, constant_time_eq, generate_hex_id, Sha256};
 use crate::fs_ops::{
@@ -40,8 +41,48 @@ pub enum AuthMode {
     Anonymous,
 }
 
+/// Small, expiring registry of authenticated phone-initiated transfer snapshots.
+#[derive(Default)]
+pub struct PhoneTransfers {
+    entries: HashMap<String, (Instant, bool, String)>,
+}
+pub type SharedPhoneTransfers = Arc<Mutex<PhoneTransfers>>;
+
+impl PhoneTransfers {
+    fn prune(&mut self) {
+        self.entries.retain(|_, (time, active, _)| time.elapsed() < Duration::from_secs(if *active { 10 } else { 4 }));
+    }
+    pub fn json(&mut self) -> String {
+        self.prune();
+        let mut entries: Vec<_> = self.entries.values().collect();
+        entries.sort_by_key(|(time, _, _)| *time);
+        format!("[{}]", entries.iter().map(|(_, _, json)| json.as_str()).collect::<Vec<_>>().join(","))
+    }
+    fn update(&mut self, query: &HashMap<String, String>) -> bool {
+        let Some(id) = query.get("id").filter(|s| !s.is_empty() && s.len() <= 128) else { return false; };
+        let Some(name) = query.get("name") else { return false; };
+        let Some(direction) = query.get("direction").filter(|s| matches!(s.as_str(), "PC to PC" | "iPhone to PC" | "PC to iPhone")) else { return false; };
+        let Some(state) = query.get("state").filter(|s| matches!(s.as_str(), "preparing" | "copying" | "paused" | "done" | "cancelled" | "failed")) else { return false; };
+        let number = |key: &str| query.get(key).and_then(|s| s.parse::<u64>().ok());
+        let (Some(index), Some(count), Some(bytes)) = (number("index"), number("count"), number("bytes")) else { return false; };
+        if index == 0 || count < index { return false; }
+        let Some(speed) = query.get("speed").and_then(|s| s.parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0) else { return false; };
+        let total = number("total").map(|n| n.to_string()).unwrap_or_else(|| "null".into());
+        let safe_name: String = name.chars().take(512).collect();
+        let active = matches!(state.as_str(), "preparing" | "copying" | "paused");
+        let json = format!("{{\"id\":{},\"name\":{},\"direction\":{},\"state\":{},\"index\":{index},\"count\":{count},\"bytes\":{bytes},\"total\":{total},\"speed\":{speed}}}", json_escape(id), json_escape(&safe_name), json_escape(direction), json_escape(state));
+        self.prune();
+        if self.entries.len() >= 16 && !self.entries.contains_key(id) {
+            if let Some(old) = self.entries.iter().min_by_key(|(_, (time, _, _))| *time).map(|(k, _)| k.clone()) { self.entries.remove(&old); }
+        }
+        self.entries.insert(id.clone(), (Instant::now(), active, json));
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerConfig {
+    pub phone_transfers: SharedPhoneTransfers,
     pub root: Arc<RwLock<PathBuf>>,
     pub hostname: String,
     pub auth: AuthMode,
@@ -474,6 +515,14 @@ fn handle_fast_api(
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     let sub = &head.path["/_nx/v1/".len()..];
+
+    if head.method == "POST" && sub == "transfer/status" {
+        let _ = read_small_body(reader, head);
+        let ok = config.phone_transfers.lock().unwrap().update(&head.query);
+        write_simple_response(writer, if ok { 200 } else { 400 }, if ok { "OK" } else { "Bad Request" },
+            "application/json", if ok { b"{}" } else { b"{\"error\":\"invalid transfer status\"}" }, keep_alive, &[])?;
+        return Ok((keep_alive, 0));
+    }
 
     if head.method == "GET" && sub == "caps" {
         let _ = read_small_body(reader, head);
@@ -1459,6 +1508,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
+            phone_transfers: Default::default(),
             root: Arc::new(RwLock::new(dir.clone())),
             hostname: "test-pc".to_string(),
             auth,
