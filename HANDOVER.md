@@ -30,9 +30,11 @@ Decisions:
 - The IPA carries the CI-built Windows Companion (`newexplorer-companion.exe` at the app root); `package_ipa.py` checks PE x64, the `NewExplorerCompanion/<app version>` marker and `SHA256.txt`. The phone offers the update only over USB and only when the PC's version is older; the PC re-checks everything.
 - Visible name "NewExplorer" (display name, alerts, speed reports, README); keychain services, queue labels, targets, scheme and module keep "Newexplorer" so saved passwords and builds keep working.
 
-Evidence so far:
-- Companion: 28 Rust tests pass on Linux (`RUSTFLAGS="-D warnings"`), Windows target check clean. First CI runs failed one test on macOS and Windows (shared-root comparison against a non-canonical temp path); fixed in `916749e`.
-- iPhone: not yet compiled at the time of writing; see the CI run for the commit after `916749e`.
+Evidence (simulator, package validation; no device results yet):
+- Companion: 28 Rust tests pass on Linux, macOS and Windows CI (`RUSTFLAGS="-D warnings"`). The first CI runs failed one test on macOS/Windows (shared root compared with a non-canonical temp path); fixed in `916749e`.
+- iPhone simulator (iOS 26.2, iPhone 17 Pro, Xcode 16.4): run 48190005553 attempt 3 on `2003549` — 169 passed, 1 expected failure (`testSystemFilesPickerDeliversSingleFile`, known simulator picker drop), 1 known non-blocking failure (`testPhotoFoldersViewerSwipeInfoSendAndArchives`, also failing in Build 40). All 9 `Build41Tests` pass (USB PIN rules, background task state, continued-processing request created by name on iOS 26.2, PC thumbnail gate, sliced 3MF, streamed and >10 MB G-code, Companion checks, live update over loopback).
+- `testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch` failed in attempts 1–2 (system picker kept "Open" without delivering the On My iPhone root). On a temporary branch it passed 13 of 13 times: alone, after the transfer tests, after all Build 41 tests, after the whole unit suite, in two full UI-suite runs, and with the old display name or without the new Info.plist keys. Attempt 3 passed it as well. Treated as a simulator flake; recheck if it comes back. The temporary branch `tmp/b41-picker-check` could not be deleted from this environment (the proxy refuses branch deletion); delete it on GitHub.
+- Package: `NewExplorer-v1.0.41-unsigned.ipa` (18,939,994 bytes, SHA-256 matches `SHA256.txt`): version 1.0.41 / 41, display name NewExplorer, bundle ID from `BUNDLE_ID`, `BGTaskSchedulerPermittedIdentifiers` = `<bundle ID>.transfer.*`, `UIBackgroundModes` = processing, `newexplorer-companion.exe` inside identical to the Windows artifact (694,272 bytes, PE x64, marker `NewExplorerCompanion/1.0.41`).
 
 Open issues / next checks (iPhone 17 Pro Max, iOS 27.2.1, KravaSigner):
 1. Install the 1.0.41 IPA; replace the PC Companion by hand one last time with the 1.0.41 artifact.
