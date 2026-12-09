@@ -406,6 +406,55 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   .pin-row { flex-wrap: wrap; }
   .file-table th, .file-table td { padding: 7px 4px; overflow-wrap: anywhere; }
 }
+
+/* Build 42 desktop design: native window chrome, compact one-level workspace,
+   neutral Windows surfaces and teal selection. All existing API bindings remain. */
+:root {
+  --accent: #0d9488; --accent-hover: #0f766e; --accent-soft: rgba(13,148,136,.13);
+  --surface: #fff; --surface2: #f5f6f8; --bg: #f5f6f8;
+  --text: #1e293b; --muted: #64748b; --border: rgba(15,23,42,.10);
+  --radius: 8px; --on-accent: #fff;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --surface: #202427; --surface2: #292e31; --bg: #181c20; --text: #f1f5f9;
+    --muted: #a5b4c4; --border: rgba(226,232,240,.14); --accent: #5eead4;
+    --accent-hover: #99f6e4; --accent-soft: rgba(13,148,136,.24); --on-accent: #102a29; }
+}
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+header { height: auto; min-height: 46px; padding: 6px 12px; flex-direction: row;
+  flex-wrap: wrap; align-items: center; gap: 8px; background: var(--surface2);
+  border: 0; border-bottom: 1px solid var(--border); flex-shrink: 0; overflow: visible; }
+.brand { font-size: 13px; padding: 0; letter-spacing: 0; }
+.brand-dot { width: 8px; height: 8px; }
+.status-pill { order: 0; margin: 0; font-size: 11px; padding: 3px 8px; }
+.tabs { margin: 0 0 0 auto; flex-direction: row; flex-wrap: wrap; gap: 3px; }
+.tab { border-color: transparent; font-size: 12px; padding: 6px 9px; border-radius: 5px; }
+main { flex: 1; min-height: 0; overflow: hidden; background: var(--surface); }
+.workspace { height: 100%; min-height: 0; }
+aside { width: 210px; padding: 9px; background: var(--surface2); }
+.side-item { border-radius: 5px; padding: 7px 9px; }
+.content { padding: 14px 16px; min-height: 0; }
+.toolbar { gap: 6px; margin-bottom: 10px; }
+button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-size: 12px; }
+.file-table { border: 0; border-radius: 0; table-layout: fixed; }
+.file-table th, .file-table td { padding: 8px 9px; }
+.file-table td:nth-child(2) { overflow-wrap: anywhere; }
+.file-link { max-width: 100%; overflow-wrap: anywhere; }
+.file-table td:nth-child(3) { white-space: nowrap; }
+.file-table td:last-child { overflow-wrap: anywhere; }
+.settings-grid { overflow: auto; width: 100%; }
+.center-card { margin: 32px auto; max-height: 100%; overflow: auto; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9px; }
+@media (max-width:760px) {
+  aside { width:100%; max-height: 135px; }
+  header { padding: 7px; }
+  .tabs { margin-left: 0; }
+  .file-table { table-layout: auto; }
+}
+
 </style>
 </head>
 <body>
@@ -1334,6 +1383,9 @@ $('fileZipBtn').onclick = () => {
 $('lbPrevBtn').onclick = () => openLightbox(state.lightboxIdx - 1);
 $('lbNextBtn').onclick = () => openLightbox(state.lightboxIdx + 1);
 $('lbCloseBtn').onclick = closeLightbox;
+$('lightboxModal').addEventListener('click', event => {
+  if (event.target === $('lightboxModal')) closeLightbox();
+});
 document.onkeydown = e => {
   if ($('lightboxModal').classList.contains('open')) {
     if (e.key === 'Escape') closeLightbox();
