@@ -330,7 +330,9 @@ fn main() {
         }),
         None => SelfUpdateTarget::production(),
     };
+    let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let dav_cfg = ServerConfig {
+        phone_transfers: phone_transfers.clone(),
         root: shared_root.clone(),
         hostname: hostname.clone(),
         auth: auth.clone(),
@@ -393,6 +395,7 @@ fn main() {
         };
         let ui_bind = format!("127.0.0.1:{chosen_ui_port}");
         let bridge_cfg = UsbBridgeConfig {
+            phone_transfers: phone_transfers.clone(),
             transport,
             local_dav_addr: local_dav_connect,
             reverse_token: reverse_token.clone(),

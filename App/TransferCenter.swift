@@ -118,6 +118,59 @@ struct TransferRate {
 }
 
 // Runs a copy or move in the background: progress, Cancel, and the question asked when a name already exists.
+// Coalesce meter updates instead of allowing slow telemetry requests to queue up.
+// Never let a disconnected desktop interrupt or delay a file transfer.
+@MainActor
+private final class CompanionProgressReporter {
+    private let id = UUID().uuidString
+    private let peers: [(WebDAVSession, String)]
+    private var pending: [URLQueryItem]?
+    private var sending = false
+    private var lastSent: TimeInterval = 0
+
+    init(origin: Location, homes: [String: Location], destination: Location) {
+        var found: [(WebDAVSession, String)] = []
+        func add(_ location: Location, direction: String) {
+            guard case let .webdav(session, _) = location, session.supportsTransferStatus else { return }
+            if let i = found.firstIndex(where: { $0.0 === session }) {
+                if found[i].1 != direction { found[i].1 = "PC to PC" }
+            } else { found.append((session, direction)) }
+        }
+        add(destination, direction: "iPhone to PC")
+        add(origin, direction: "PC to iPhone")
+        for home in homes.values { add(home, direction: "PC to iPhone") }
+        peers = found
+    }
+
+    func submit(name: String, index: Int, count: Int, bytes: Int64, total: Int64?, speed: Double?, state: String, force: Bool = false) {
+        guard !peers.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastSent >= 0.6 else { return }
+        lastSent = now
+        let values: [(String, String)] = [
+            ("id", id), ("name", String(name.prefix(512))), ("index", String(index)), ("count", String(count)),
+            ("bytes", String(max(0, bytes))), ("total", total.map { String(max(0, $0)) } ?? ""),
+            ("speed", String(max(0, min(speed ?? 0, 1e12)))), ("state", state)
+        ]
+        pending = values.map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard !sending else { return }
+        sending = true
+        Task {
+            while let next = pending {
+                pending = nil
+                let targets = peers
+                await withTaskGroup(of: Void.self) { group in
+                    for (session, direction) in targets {
+                        let query = next + [URLQueryItem(name: "direction", value: direction)]
+                        group.addTask { await session.publishTransferStatus(query) }
+                    }
+                }
+            }
+            sending = false
+        }
+    }
+}
+
 @MainActor
 final class TransferCenter: ObservableObject {
     private let logger = Logger(subsystem: "NewExplorer", category: "Transfer")
@@ -191,6 +244,7 @@ final class TransferCenter: ObservableObject {
     private var total: Int64?
     private var rate = TransferRate()
     private var verb = ""
+    private var companionProgress: CompanionProgressReporter?
 
     // homes gives the folder of items found by a search inside subfolders; other items come from origin.
     func start(_ items: [Entry], from origin: Location, homes: [String: Location] = [:], to destination: Location, move: Bool,
@@ -223,6 +277,8 @@ final class TransferCenter: ObservableObject {
         timing = "Calculating size…"
         rate = TransferRate()
         let meter = self.meter
+        companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
+        companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
         // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
         BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel(origin: .system) }
         Task {
@@ -283,6 +339,9 @@ final class TransferCenter: ObservableObject {
             report.bytes = meter.transferredBytes
             report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt - pausedDuration, 0)
             prompt = nil
+            let terminal = report.cancelled || report.stopped ? "cancelled" : report.failure == nil ? "done" : "failed"
+            companionProgress?.submit(name: items[min(position, items.count - 1)].name, index: position + 1, count: items.count, bytes: meter.bytes, total: total, speed: nil, state: terminal, force: true)
+            companionProgress = nil
             running = false
             timing = ""
             finished(report)
@@ -371,6 +430,7 @@ final class TransferCenter: ObservableObject {
             fraction = items.count > 1 ? Double(position) / Double(items.count) : nil
             detail = bytes > 0 ? size(bytes) : ""
         }
+        companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil ? "paused" : "copying")
         BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
                                          fraction: fraction)
     }

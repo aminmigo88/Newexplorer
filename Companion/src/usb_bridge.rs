@@ -31,7 +31,7 @@ use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
 };
-use crate::server::COMPANION_VERSION;
+use crate::server::{SharedPhoneTransfers, COMPANION_VERSION};
 use crate::usbmux::{
     connect_device_port, list_usb_devices, UsbError, UsbStream, UsbTransport,
     DEFAULT_IPHONE_USB_PORT, DEFAULT_REVERSE_USB_PORT,
@@ -63,6 +63,7 @@ impl Default for UsbStatusSnapshot {
 }
 
 pub struct UsbBridgeConfig {
+    pub phone_transfers: SharedPhoneTransfers,
     pub transport: UsbTransport,
     pub local_dav_addr: SocketAddr,
     pub reverse_token: String,
@@ -862,6 +863,11 @@ fn handle_ui_connection(
             let _ = read_small_body(&mut reader, &head);
             *ui.pin.write().unwrap() = None;
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
+        }
+        ("GET", "/_nx_ui/phone-transfers") => {
+            let _ = read_small_body(&mut reader, &head);
+            let body = cfg.phone_transfers.lock().unwrap().json();
+            write_resp(&mut writer, 200, "OK", "application/json", body.as_bytes(), &[("Cache-Control", "no-store")])
         }
         ("GET", "/_nx_ui/transfer") => {
             let _ = read_small_body(&mut reader, &head);
@@ -1756,7 +1762,9 @@ mod tests {
         // 1. Start local Companion WebDAV server.
         let shared_root = Arc::new(RwLock::new(dir.clone()));
         let bridge_root = shared_root.clone();
+        let phone_transfers: SharedPhoneTransfers = Default::default();
         let dav_cfg = ServerConfig {
+            phone_transfers: phone_transfers.clone(),
             root: shared_root.clone(),
             hostname: "TEST-WIN-PC".to_string(),
             auth: AuthMode::Token("REVTOK".to_string()),
@@ -1847,6 +1855,7 @@ mod tests {
         let bridge = UsbBridge::start(
             "127.0.0.1:0",
             UsbBridgeConfig {
+                phone_transfers,
                 transport: UsbTransport::Loopback {
                     host: "127.0.0.1".to_string(),
                     iphone_port: mock_iphone_port,

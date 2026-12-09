@@ -216,6 +216,9 @@ jobs:
           )
           Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
           Get-Content "output-companion/SHA256.txt"
+      - name: Record resolved Cargo lockfile for reproducibility
+        shell: pwsh
+        run: Get-Content Companion/Cargo.lock | ForEach-Object { Write-Output "NXLOCK:$_" }
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build42-companion'
         with:
