@@ -74,13 +74,11 @@ jobs:
             sleep 0.25
           done
           exit 1
-      - name: Picker experiment 2 (temporary branch, deleted afterwards)
+      - name: Picker experiment 3 (temporary branch, deleted afterwards)
         env:
           TEST_RUNNER_FILES_FIXTURE: "1"
         run: |
           set +e
-          UI="NewexplorerUITests/LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch"
-          T="NewexplorerTests/Build41Tests"
           run() {
             name="$1"; shift
             xcrun simctl uninstall "$SIMULATOR_ID" com.example.newexplorer || true
@@ -90,16 +88,23 @@ jobs:
             echo "== $name: exit $?"
             xcrun xcresulttool get test-results summary --path "$name.xcresult" | python3 -c 'import json,sys; r=json.load(sys.stdin); print("passed", r["passedTests"], "failed", r["failedTests"], "skipped", r["skippedTests"], [f["testIdentifierString"] for f in r.get("testFailures", [])])'
           }
-          xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          build() {
+            xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          }
+          build
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
-          run E-all-build41 -only-testing:"$T" -only-testing:"$UI"
-          run E1-usb -only-testing:"$T/testUSBPinOnlyInHeadersWebDAVSignInAndNewPinAfterTenDifferentWrongPins" -only-testing:"$UI"
-          run E2-bg-request -only-testing:"$T/testContinuedProcessingRequestIsMadeByNameOnIOS26" -only-testing:"$UI"
-          run E3-live-companion -only-testing:"$T/testLiveCompanionTakesOnlyNewerWindowsProgramsAndHasNoThumbnailsOffWindows" -only-testing:"$UI"
-          run E4-gcode -only-testing:"$T/testSlicedThreeMFPlatesPictureAndBambuSummary" -only-testing:"$T/testGCodeOverTenMegabytesOpensWithWholePreviewAndPartialCode" -only-testing:"$T/testGCodeStreamCutsOnlyAtLineEndsAndMatchesTheWholeTextParse" -only-testing:"$UI"
-          run E5-rest -only-testing:"$T/testBackgroundTransferHoldsOneSystemTaskAndStopActsLikeCancel" -only-testing:"$T/testRemoteThumbnailGateAsksAPCForAtMostThreeAtATime" -only-testing:"$T/testBundledCompanionIsCheckedLikeThePCChecksIt" -only-testing:"$UI"
-          run G-all-unit-then-ui -only-testing:NewexplorerTests -only-testing:"$UI"
+          run H1-ui-suite -only-testing:NewexplorerUITests
+          run H2-ui-suite-again -only-testing:NewexplorerUITests
+          run H4-empty-then-picker -only-testing:NewexplorerUITests/LocationChoiceTests/testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand \
+            -only-testing:NewexplorerUITests/LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch
+          sed -i '' "s/INFOPLIST_KEY_CFBundleDisplayName='NewExplorer'/INFOPLIST_KEY_CFBundleDisplayName='Newexplorer'/" Scripts/generate_project.py
+          sed -i '' 's/item-A-NewExplorer/item-A-Newexplorer/g; s/available to NewExplorer\./available to Newexplorer./' UITests/LocationChoiceTests.swift
+          python3 Scripts/generate_project.py
+          build
+          run H3-old-name-ui-suite -only-testing:NewexplorerUITests
+          run H5-old-name-empty-then-picker -only-testing:NewexplorerUITests/LocationChoiceTests/testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand \
+            -only-testing:NewexplorerUITests/LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch
           exit 0
       - name: Save experiment results
         if: always()
