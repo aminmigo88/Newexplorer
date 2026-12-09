@@ -173,6 +173,13 @@ final class TransferCenter: ObservableObject {
         let removed: () -> Void
     }
     @Published private(set) var waiting: [Waiting] = []
+    private var idleActions: [@MainActor () -> Void] = []
+
+    /// Defer temporary source cleanup until the active transfer and its queue drain.
+    func whenIdle(_ action: @escaping @MainActor () -> Void) {
+        if running || !waiting.isEmpty { idleActions.append(action) }
+        else { action() }
+    }
     func removeWaiting(_ id: UUID) {
         guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
         let job = waiting.remove(at: index)
@@ -282,6 +289,9 @@ final class TransferCenter: ObservableObject {
             if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
             if !running {
                 BackgroundTransfer.shared.end(success: report.failure == nil && !report.cancelled && !report.stopped)
+                let actions = idleActions
+                idleActions.removeAll()
+                actions.forEach { $0() }
             }
         }
     }

@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.41 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.42 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -7,7 +7,7 @@
 //!   - Direction 2 (iPhone -> Laptop over USB): automatically shares your chosen Windows folder
 //!     back into NewExplorer's two-pane UI over the same USB-C cable (4-stream parallel speed,
 //!     even with Wi-Fi off).
-//!   - One-click "Start automatically with Windows" toggle in both the tray menu and browser UI.
+//!   - One-click "Start automatically with Windows" toggle in both the tray menu and desktop UI.
 //!
 //! Advanced CLI flags (`--root`, `--port`, `--token`, `--ready-file`, `--usb-loopback-host`)
 //! remain supported for headless servers and automated testing.

@@ -874,7 +874,7 @@ struct ExplorerView: View {
         }
         .fullScreenCover(item: $incomingPreview, onDismiss: {
             if let discarded = incomingPreviewDiscard {
-                Incoming.discard(discarded)
+                transfers.whenIdle { Incoming.discard(discarded) }
                 incomingPreviewDiscard = nil
             }
         }) { preview in
