@@ -786,6 +786,7 @@ struct ExplorerView: View {
                         pane(second, label: "B")
                     }.disabled(working)
                 }
+                if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 if bgOps.running { BackgroundOpBar(center: bgOps) }
                 if transfers.running { TransferBar(center: transfers) }
                 else if let status = transferStatus {

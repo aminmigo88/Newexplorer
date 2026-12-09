@@ -455,6 +455,15 @@ button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-
   .file-table { table-layout: auto; }
 }
 
+
+#transferFooter { flex-shrink:0; background:var(--surface2); border-top:1px solid var(--border); padding:8px 14px; }
+#transferLine { display:flex; align-items:center; gap:9px; font-size:12px; min-width:0; }
+#transferName { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#transferMetrics { font-variant-numeric:tabular-nums; color:var(--muted); }
+#transferProgress { width:100%; height:5px; border:0; accent-color:var(--accent); }
+#transferQueue { max-height:110px; overflow:auto; margin-bottom:6px; }
+.queue-row { display:flex; gap:8px; align-items:center; font-size:12px; padding:4px 0; }
+.queue-row span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 </style>
 </head>
 <body>
@@ -619,6 +628,16 @@ button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-
     </div>
   </div>
 </main>
+<footer id="transferFooter" class="hidden" aria-label="Transfer queue">
+  <div id="transferQueue" class="hidden"></div>
+  <div id="transferLine">
+    <strong id="transferName"></strong>
+    <span id="transferMetrics"></span>
+    <button id="transferQueueBtn">Queue (0)</button>
+    <button id="transferCancelBtn" disabled>Cancel</button>
+  </div>
+  <progress id="transferProgress" max="100"></progress>
+</footer>
 
 <!-- Lightbox Preview -->
 <div id="lightboxModal" class="modal-bg">
@@ -1224,19 +1243,90 @@ async function uploadFilesToIphone(fileList) {
   await loadFiles(state.filePath);
 }
 
-async function saveItemsToPc(items) {
-  if (!items.length) return;
-  toast(`Copying ${items.length} item(s) directly to your Windows folder over USB…`, 60000);
-  const res = await uiFetch('/_nx_ui/save-from-iphone', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items }),
-  });
-  const txt = await res.text();
-  if (!res.ok) { toast('Save to PC failed: ' + txt, 5000); return; }
-  const data = JSON.parse(txt);
-  toast(`Saved ${data.saved} item(s) to ${data.destination}`, 5000);
+// A real FIFO of Save-to-PC jobs. Browsing and preview remain available.
+const saveQueue = [];
+let activeSave = null;
+let saveSnapshot = null;
+let queueExpanded = false;
+let pollingTransfer = false;
+function renderTransfer() {
+  const p = saveSnapshot;
+  const running = p && ['preparing','copying'].includes(p.state);
+  $('transferFooter').classList.toggle('hidden', !activeSave && !saveQueue.length && !running);
+  $('transferName').textContent = running ? (p.name + (p.count > 1 ? ' (' + p.index + '/' + p.count + ')' : '')) : activeSave ? 'Preparing ' + activeSave.items[0].name : 'Save to PC';
+  $('transferName').title = $('transferName').textContent;
+  const known = running && p.total !== null && p.total > 0;
+  const percent = known ? Math.min(100, 100 * p.bytes / p.total) : null;
+  $('transferMetrics').textContent = running
+    ? 'iPhone → PC · ' + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
+    : 'Preparing…';
+  if (known) $('transferProgress').value = percent; else $('transferProgress').removeAttribute('value');
+  $('transferCancelBtn').disabled = !running || p.cancel_requested;
+  $('transferCancelBtn').textContent = running && p.cancel_requested ? 'Cancelling…' : 'Cancel';
+  $('transferQueueBtn').textContent = 'Queue (' + saveQueue.length + ')';
+  $('transferQueue').classList.toggle('hidden', !queueExpanded);
+  $('transferQueue').replaceChildren();
+  for (const job of saveQueue) {
+    const row = document.createElement('div'); row.className = 'queue-row';
+    const label = document.createElement('span'); label.textContent = job.items[0].name + (job.items.length > 1 ? ' +' + (job.items.length - 1) : '') + ' · Queued'; row.append(label);
+    const remove = document.createElement('button'); remove.textContent = 'Remove';
+    remove.onclick = () => { const i = saveQueue.indexOf(job); if (i >= 0) saveQueue.splice(i, 1); renderTransfer(); };
+    row.append(remove); $('transferQueue').append(row);
+  }
+  $('pickFolderBtn').disabled = !!activeSave || !!saveQueue.length || !!running;
+  $('folderSelectBtn').disabled = $('pickFolderBtn').disabled;
 }
+async function pollTransfer() {
+  if (pollingTransfer) return;
+  pollingTransfer = true;
+  try {
+    const res = await uiFetch('/_nx_ui/transfer', {cache:'no-store'});
+    if (res.ok) { saveSnapshot = await res.json(); renderTransfer(); }
+  } catch (_) { /* A transient status failure must not cancel the copy. */ }
+  finally { pollingTransfer = false; }
+}
+function saveItemsToPc(items) {
+  if (!items.length) return;
+  saveQueue.push({items: items.map(item => ({...item}))});
+  renderTransfer();
+  void runSaveQueue();
+}
+async function runSaveQueue() {
+  if (activeSave || !saveQueue.length) return;
+  activeSave = saveQueue.shift();
+  saveSnapshot = null;
+  renderTransfer();
+  try {
+    const res = await uiFetch('/_nx_ui/save-from-iphone', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({items:activeSave.items}),
+    });
+    const txt = await res.text();
+    if (!res.ok) toast('Save to PC: ' + txt, 5000);
+    else {
+      const data = JSON.parse(txt);
+      toast('Saved ' + data.saved + ' item(s) to ' + data.destination, 5000);
+    }
+  } catch (error) { toast('Save to PC connection failed: ' + error.message, 5000); }
+  finally {
+    activeSave = null;
+    saveSnapshot = null;
+    renderTransfer();
+    void runSaveQueue();
+  }
+}
+$('transferQueueBtn').onclick = () => { queueExpanded = !queueExpanded; renderTransfer(); };
+$('transferCancelBtn').onclick = async () => {
+  const id = saveSnapshot?.id;
+  if (!id) return;
+  $('transferCancelBtn').disabled = true;
+  try {
+    const res = await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
+    if (!res.ok) toast(await res.text());
+  } catch (error) { toast(error.message); }
+  await pollTransfer();
+};
+setInterval(pollTransfer, 500);
 
 async function downloadZip(items) {
   if (!items.length) return;

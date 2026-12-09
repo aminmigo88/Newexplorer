@@ -566,6 +566,65 @@ private struct ParsedHTTPRequest {
     }
 }
 
+// Receiver-reported USB Save to PC progress; bytes are written on the PC,
+ // not estimated from preview reads or the phone's socket send buffer.
+struct USBPCTransferSnapshot: Sendable, Equatable {
+    let id: String
+    let started: UInt64
+    let name: String
+    let index: Int
+    let count: Int
+    let bytes: Int64
+    let total: Int64?
+    let speed: Int64
+    let state: String
+
+    var active: Bool { state == "preparing" || state == "copying" }
+    var fraction: Double? {
+        guard let total, total > 0 else { return nil }
+        return min(1, max(0, Double(bytes) / Double(total)))
+    }
+
+    init?(query: [String: String]) {
+        guard let id = query["id"], !id.isEmpty, id.count <= 128,
+              let started = query["started"].flatMap(UInt64.init),
+              let index = query["index"].flatMap(Int.init),
+              let count = query["count"].flatMap(Int.init), index > 0, index <= count,
+              let bytes = query["bytes"].flatMap(Int64.init), bytes >= 0,
+              let speed = query["speed"].flatMap(Int64.init), speed >= 0,
+              let state = query["state"], ["preparing", "copying", "done", "failed", "cancelled"].contains(state)
+        else { return nil }
+        self.id = id
+        self.started = started
+        self.name = String((query["name"] ?? "File").prefix(512))
+        self.index = index
+        self.count = count
+        self.bytes = bytes
+        self.total = query["total"].flatMap(Int64.init).flatMap { $0 >= 0 ? $0 : nil }
+        self.speed = speed
+        self.state = state
+    }
+}
+
+struct USBPCTransferBar: View {
+    let snapshot: USBPCTransferSnapshot
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Save to PC · " + snapshot.name).font(.caption.weight(.semibold)).lineLimit(1)
+            if let fraction = snapshot.fraction { ProgressView(value: fraction).tint(.teal) }
+            else if snapshot.active { ProgressView().controlSize(.small) }
+            let bytes = ByteCountFormatter.string(fromByteCount: snapshot.bytes, countStyle: .file)
+            let total = snapshot.total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
+            let percent = snapshot.fraction.map { String(format: " · %.0f%%", $0 * 100) } ?? ""
+            let speed = String(format: " · %.2f MB/s", Double(snapshot.speed) / 1_000_000)
+            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (snapshot.active ? speed : " · " + snapshot.state.capitalized))
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .accessibilityIdentifier("usb-pc-transfer")
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     /// After this many different wrong PINs the iPhone makes a new PIN (the same wrong PIN sent again counts once).
     static let maxDifferentWrongPins = 10
@@ -578,17 +637,20 @@ private final class USBHTTPServer: @unchecked Sendable {
     private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
     private let onActivity: @Sendable () -> Void
     private let onPinRotated: @Sendable (String) -> Void
+    private let onTransferStatus: @Sendable (USBPCTransferSnapshot) -> Void
 
     private(set) var port: UInt16 = 0
 
     init(pin: String,
          paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
          onActivity: @escaping @Sendable () -> Void,
-         onPinRotated: @escaping @Sendable (String) -> Void) {
+         onPinRotated: @escaping @Sendable (String) -> Void,
+         onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void) {
         self.pin = pin
         self.paneProvider = paneProvider
         self.onActivity = onActivity
         self.onPinRotated = onPinRotated
+        self.onTransferStatus = onTransferStatus
     }
 
     func updatePin(_ newPin: String) {
@@ -717,6 +779,13 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 4. Structured USB REST API (`/_nx_usb/...`).
         switch (req.method, req.path) {
+        case ("POST", "/_nx_usb/transfer-status"):
+            guard let snapshot = USBPCTransferSnapshot(query: req.query) else {
+                sendText(fd: fd, status: 400, reason: "Bad Request", body: "Invalid transfer snapshot.")
+                return
+            }
+            onTransferStatus(snapshot)
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
         case ("GET", "/_nx_usb/roots"):
             handleRoots(fd: fd)
         case ("GET", "/_nx_usb/photos/albums"):
@@ -1957,6 +2026,8 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var peerCanSelfUpdate = false
     @Published private(set) var companionUpdateBusy = false
     @Published private(set) var companionUpdateMessage: String?
+    @Published private(set) var pcTransfer: USBPCTransferSnapshot?
+    private var pcTransferExpiry: Task<Void, Never>?
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
@@ -1994,6 +2065,19 @@ final class USBBridgeService: ObservableObject {
                 guard let self, self.generation == gen else { return }
                 self.pairingPin = newPin
                 self.pinRotatedAfterWrongTries = true
+            }
+        }, onTransferStatus: { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                // A late terminal report from the previous queue item must not replace a newer job.
+                if let current = self.pcTransfer, current.started > snapshot.started { return }
+                self.pcTransfer = snapshot
+                self.pcTransferExpiry?.cancel()
+                self.pcTransferExpiry = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: snapshot.active ? 8_000_000_000 : 3_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.pcTransfer = nil
+                }
             }
         })
 
@@ -2054,6 +2138,9 @@ final class USBBridgeService: ObservableObject {
         peerCompanionVersion = nil
         peerCanSelfUpdate = false
         companionUpdateMessage = nil
+        pcTransferExpiry?.cancel()
+        pcTransferExpiry = nil
+        pcTransfer = nil
     }
 
     func regeneratePin() {
@@ -2185,6 +2272,9 @@ struct USBModeSheet: View {
                     }
                 }
 
+                if let snapshot = bridge.pcTransfer {
+                    Section("PC transfer") { USBPCTransferBar(snapshot: snapshot) }
+                }
                 if bridge.isRunning {
                     Section("1. Browse iPhone from Windows PC") {
                         HStack {

@@ -380,6 +380,7 @@ struct ViewerView: View {
     @StateObject private var model: ViewerModel
     @ObservedObject private var other: Pane
     @ObservedObject private var transfers: TransferCenter
+    @ObservedObject private var usbBridge = USBBridgeService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var sent = Set<String>()
     @State private var pendingSends = Set<String>()
@@ -447,11 +448,12 @@ struct ViewerView: View {
     }
 
     @ViewBuilder private var bottomBar: some View {
-        if showsSend || problem != nil || transfers.running {
+        if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil {
             VStack(spacing: 6) {
                 if let problem {
                     Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
                 }
+                if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 if transfers.running {
                     TransferBar(center: transfers)
                 }
