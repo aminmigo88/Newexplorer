@@ -1224,29 +1224,19 @@ function updateFileSelectionUI() {
   $('fileZipBtn').classList.toggle('hidden', n === 0);
 }
 
-async function uploadFilesToIphone(fileList) {
+function uploadFilesToIphone(fileList) {
   if (!fileList || !fileList.length) return;
-  let done = 0;
-  for (const file of fileList) {
-    toast(`Uploading ${file.name} (${done + 1}/${fileList.length})…`, 60000);
-    const dest = state.filePath === '/' ? '/' + file.name : state.filePath + '/' + file.name;
-    const res = await apiIphone(`/_nx_usb/files/upload?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(dest)}&overwrite=1`, {
-      method: 'PUT',
-      body: file,
-    });
-    if (!res.ok) {
-      toast('Upload failed for ' + file.name + ': ' + await res.text());
-      return;
-    }
-    done++;
-  }
-  toast(`Uploaded ${done} file(s) to iPhone over USB!`);
-  await loadFiles(state.filePath);
+  // Snapshot the destination when queued; navigation must not change it.
+  saveQueue.push({kind:'upload', items:Array.from(fileList), root:state.activeRoot, path:state.filePath});
+  renderTransfer();
+  void runSaveQueue();
 }
 
 // A real FIFO of Save-to-PC jobs. Browsing and preview remain available.
 const saveQueue = [];
 let activeSave = null;
+let activeUploadId = null;
+let stopUploadBatch = false;
 let saveSnapshot = null;
 let queueExpanded = false;
 let pollingTransfer = false;
@@ -1259,7 +1249,7 @@ function renderTransfer() {
   const known = running && p.total !== null && p.total > 0;
   const percent = known ? Math.min(100, 100 * p.bytes / p.total) : null;
   $('transferMetrics').textContent = running
-    ? 'iPhone → PC · ' + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
+    ? (p.direction === 'PC to iPhone' ? 'PC → iPhone · ' : 'iPhone → PC · ') + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
     : 'Preparing…';
   if (known) $('transferProgress').value = percent; else $('transferProgress').removeAttribute('value');
   $('transferCancelBtn').disabled = !running || p.cancel_requested;
@@ -1281,8 +1271,9 @@ async function pollTransfer() {
   if (pollingTransfer) return;
   pollingTransfer = true;
   try {
-    const res = await uiFetch('/_nx_ui/transfer', {cache:'no-store'});
-    if (res.ok) { saveSnapshot = await res.json(); renderTransfer(); }
+    const currentUpload = activeUploadId;
+    const res = currentUpload ? await apiIphone('/_nx_usb/upload-status?job=' + encodeURIComponent(currentUpload), {cache:'no-store'}) : await uiFetch('/_nx_ui/transfer', {cache:'no-store'});
+    if (res.ok) { const snapshot = await res.json(); if (currentUpload === activeUploadId) { saveSnapshot = snapshot; renderTransfer(); } }
     const phone = await uiFetch('/_nx_ui/phone-transfers', {cache:'no-store'});
     if (phone.ok) {
       const snapshots = await phone.json();
@@ -1308,7 +1299,7 @@ async function pollTransfer() {
 }
 function saveItemsToPc(items) {
   if (!items.length) return;
-  saveQueue.push({items: items.map(item => ({...item}))});
+  saveQueue.push({kind:'save', items: items.map(item => ({...item}))});
   renderTransfer();
   void runSaveQueue();
 }
@@ -1318,6 +1309,24 @@ async function runSaveQueue() {
   saveSnapshot = null;
   renderTransfer();
   try {
+    if (activeSave.kind === 'upload') {
+      const job = activeSave;
+      stopUploadBatch = false;
+      let done = 0;
+      for (const file of job.items) {
+        if (stopUploadBatch) break;
+        activeUploadId = crypto.randomUUID();
+        saveSnapshot = null;
+        renderTransfer();
+        const dest = job.path === '/' ? '/' + file.name : job.path + '/' + file.name;
+        const res = await apiIphone('/_nx_usb/files/upload?root=' + encodeURIComponent(job.root) + '&path=' + encodeURIComponent(dest) + '&overwrite=1&job=' + encodeURIComponent(activeUploadId) + '&index=' + (done+1) + '&count=' + job.items.length, {method:'PUT', body:file});
+        if (!res.ok) throw new Error(await res.text());
+        done++;
+      }
+      toast('Uploaded ' + done + '/' + job.items.length + ' file(s).');
+      if (state.activeRoot === job.root && state.filePath === job.path) await loadFiles(job.path);
+      return;
+    }
     const res = await uiFetch('/_nx_ui/save-from-iphone', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({items:activeSave.items}),
@@ -1328,8 +1337,10 @@ async function runSaveQueue() {
       const data = JSON.parse(txt);
       toast('Saved ' + data.saved + ' item(s) to ' + data.destination, 5000);
     }
-  } catch (error) { toast('Save to PC connection failed: ' + error.message, 5000); }
+  } catch (error) { toast('Transfer: ' + error.message, 5000); }
   finally {
+    activeUploadId = null;
+    stopUploadBatch = false;
     activeSave = null;
     saveSnapshot = null;
     renderTransfer();
@@ -1342,7 +1353,8 @@ $('transferCancelBtn').onclick = async () => {
   if (!id) return;
   $('transferCancelBtn').disabled = true;
   try {
-    const res = await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
+    const res = activeUploadId ? await apiIphone('/_nx_usb/upload-cancel?job=' + encodeURIComponent(activeUploadId), {method:'POST'}) : await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
+    if (res.ok && activeUploadId) stopUploadBatch = true;
     if (!res.ok) toast(await res.text());
   } catch (error) { toast(error.message); }
   await pollTransfer();

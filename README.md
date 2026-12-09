@@ -359,7 +359,7 @@ Notes:
 
 - Native Windows WebView2 companion with compact teal workspace; the tray keeps the service running when the window is hidden.
 - Queue additional transfers while browsing, close previews during transfers and defer incoming-file cleanup until queued work finishes.
-- Save to PC reports receiver-measured progress on Windows and iPhone, with an explicit queue and cancellation control.
+- Save to PC and PC uploads report receiver-measured progress on Windows and iPhone, sharing an explicit FIFO and cancellation controls. iPhone-initiated Fast Companion transfers mirror their meter to Windows over USB or LAN.
 - Transfer cancellation diagnostics distinguish user requests from system expiration; display speed in MB/s.
 
 ### 1.0.41 (build 41)

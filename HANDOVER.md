@@ -24,7 +24,9 @@
 - `85bda5a`: native WebView2/Tao Windows window, tray integration, offline compact teal dashboard preserving existing handlers. Windows CI passed on that commit; visual/device verification outstanding.
 - `2a372fe`: Windows Save to PC FIFO queue, byte progress from PC writes, cancellation cleanup and authenticated status forwarding to iPhone.
 - Release metadata and artifact workflow updated to 1.0.42; incoming temporary source deletion deferred until the transfer queue drains. Cargo.lock must be regenerated for added dependencies. Build 42 is not approved for merging or installation until checks finish.
-- Remaining verification: latest Swift and Windows CI, physical wired/wireless transfer tests, native desktop screenshot against approved mockup, and progress coverage for phone-initiated transfers and PC uploads. No physical device testing has been performed here.
+- `a72f2ea`: phone-initiated Fast Companion progress telemetry (USB/LAN), authenticated bounded/expiring registry, Windows progress rows.
+- PC uploads enter the same Windows FIFO, snapshot their destination, report iPhone receiver bytes and support cancellation before committing the staged file.
+- Remaining verification: latest Swift and Windows CI, physical wired/wireless transfer tests, native desktop screenshot against approved mockup. No physical device testing has been performed here.
 
 ### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`)
 
