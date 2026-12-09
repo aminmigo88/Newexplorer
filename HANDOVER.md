@@ -27,10 +27,11 @@
 - `a72f2ea`: phone-initiated Fast Companion progress telemetry (USB/LAN), authenticated bounded/expiring registry, Windows progress rows.
 - PC uploads enter the same Windows FIFO, snapshot their destination, report iPhone receiver bytes and support cancellation before committing the staged file.
 - Remaining verification: latest Swift and Windows CI, physical wired/wireless transfer tests, native desktop screenshot against approved mockup. No physical device testing has been performed here.
+- `f15d8d0` (review below): Swift and Windows CI pass on push and PR runs. Still open: physical wired/wireless transfer tests, the swipe-back check on the iPhone, and the desktop screenshot against the approved mockup. Merging stays Amine's decision after those checks.
 
 #### Build 42 review and fixes (Claude, 9 Dec 2026, on `614a14a`)
 
-Failing runs reviewed: push [48297207342](https://github.com/aminmigo88/Newexplorer/actions/runs/48297207342) (168 passed, 3 failed, 1 expected failure) and PR [48297221427](https://github.com/aminmigo88/Newexplorer/actions/runs/48297221427); the failure sets of every Build 42 run since `85bda5a` match. Evidence comes from the runs' `SimulatorTests.xcresult` (issues with source lines and activities).
+Failing runs reviewed: push [48297207342](https://github.com/aminmigo88/Newexplorer/actions/runs/48297207342) (168 passed, 3 failed, 1 expected failure) and PR [48297221427](https://github.com/aminmigo88/Newexplorer/actions/runs/48297221427); every Build 42 run since `85bda5a` failed the queue and SMB tests the same way. Evidence comes from the runs' `SimulatorTests.xcresult` (issues with source lines and activities).
 
 Findings:
 - **Queue callback contract — confirmed (stale test, not an app defect).** Since `05429da` a queued job that is removed (`removeWaiting`, or `cancel(origin: .system)`) reports once, at once, with `cancelled = true`, `done = 0`, `finished = 0`; `BatchTwoTests.testQueuedTransferCanBeRemovedAndReportsCancellation` asserts it. `FileManagementTests.testTransferQueueCopiesInOrderAndRemovesPendingJob` still expected removed jobs to stay silent: `XCTAssertEqual(report.done, 1)` failed at line 136 when called from `removeWaiting` (line 142), then `["removed", "first"]` ≠ `["first", "last"]` at line 144. Every app caller needs that report: Paste puts the unfinished items back on the clipboard, the viewer clears "Queued/Sending", Save keeps the received files, Send to shows the status.
@@ -45,6 +46,13 @@ Changes:
 - Photos UI test scrolls pane B's list to reach a row (`reveal`) instead of expecting all five folders on screen. It stays in the workflow's non-blocking `reported` set, as before.
 - **Swipe back (Amine's request):** in the viewer, a swipe in from the left screen edge closes it and returns to the folder, like **Close**. `UIScreenEdgePanGestureRecognizer` on the pager; the page swipe and gestures inside the page wait for it to fail (immediately for touches that don't start at the edge); gestures outside the viewer don't. It closes after a third of the width (at most 120 pt) or a flick of at least 30 pt at 500 pt/s. Swipes that start elsewhere still page; the 3D view's lock on paging doesn't affect it. Covered by `Build42Tests.testViewerLeftEdgeSwipeGoesBackAndLeavesPagingToOtherSwipes` and a final UI step in the Photos test.
 - README: viewer gesture, Build 42 history and test coverage.
+
+Evidence for `f15d8d0` (simulator iOS 26.2, iPhone 17 Pro, Xcode 16.4; package validation; no device results yet):
+- Push run [48317571673](https://github.com/aminmigo88/Newexplorer/actions/runs/48317571673): **success**, 174/174 passed, 0 failed, 0 skipped, 0 expected failures. Both `Build42Tests`, the queue test, `testQueuedTransferCanBeRemovedAndReportsCancellation` and the SMB benchmark pass. `testPhotoFoldersViewerSwipeInfoSendAndArchives` passed end to end for the first time since Build 40: it scrolled pane B to Others, paged left and right in the viewer, and the left-edge swipe closed the viewer back to App files. The folder picker test and `testSystemFilesPickerDeliversSingleFile` (delivered, no expected failure) passed too.
+- PR run [48317589326](https://github.com/aminmigo88/Newexplorer/actions/runs/48317589326): **success**, 173 passed, 1 non-blocking failure: the Photos test at line 257 — Photos ▸ Others kept its loading spinner for 45 s (Pictures showed no rows either), the known simulator Photos hang behind its non-blocking status. It did not reach the swipe steps.
+- Companion: 28/28 Rust tests on macOS and Windows in both runs (and on Linux locally); Windows build passed.
+- Package: `NewExplorer-v1.0.42-unsigned.ipa` 19,177,819 bytes, SHA-256 `f934b7d5…4d75` matches `SHA256.txt`; version 1.0.42 / 42, display name NewExplorer; `newexplorer-companion.exe` inside is identical to the Windows artifact (1,134,080 bytes, SHA-256 `1a1ed51f…70e9`, marker `NewExplorerCompanion/1.0.42`).
+- Photos UI test: still non-blocking (it hung in one of the two runs). Make it blocking only after it passes in several consecutive runs.
 
 Residual risks (not changed):
 - WebView2 keeps its user data next to `newexplorer-companion.exe`; from a read-only folder the window shows the WebView2 error dialog instead of the dashboard.
