@@ -11,3 +11,5 @@ output/
 Vendor/
 RustSMB/target/
 Companion/target/
+__pycache__/
+*.pyc

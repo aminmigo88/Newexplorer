@@ -97,7 +97,7 @@ final class Share {
     // instead of after the SMB library's 60-second wait.
     static func checkAnswering(_ host: String) async throws {
         guard await LocalNetwork.isOpen(host, port: 445, timeout: 5) else {
-            throw ExplorerError("The computer isn’t answering. Check that it’s on, awake and on the same Wi-Fi, and that Local Network is allowed for Newexplorer in Settings.")
+            throw ExplorerError("The computer isn’t answering. Check that it’s on, awake and on the same Wi-Fi, and that Local Network is allowed for NewExplorer in Settings.")
         }
     }
     // The shared folders a computer offers to this account, without the hidden ones that end in $.

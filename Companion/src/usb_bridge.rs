@@ -26,7 +26,7 @@ use crate::config::{
     is_autostart_enabled, list_pc_roots, list_pc_subdirs, set_autostart_enabled,
     strip_verbatim_prefix, AppConfig,
 };
-use crate::crypto::{base64_encode, generate_hex_id, Crc32};
+use crate::crypto::{base64_encode, constant_time_eq, generate_hex_id, Crc32};
 use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
@@ -72,7 +72,21 @@ pub struct UsbBridgeConfig {
     pub app_config: Arc<RwLock<AppConfig>>,
     pub lan_url: String,
     pub lan_token: String,
+    /// "Share over Wi-Fi", shared with the Fast Companion server (see `ServerConfig::lan_enabled`).
+    pub lan_enabled: Arc<AtomicBool>,
 }
+
+/// The dashboard's own session. Only pages served by this Companion get the secret cookie, so other
+/// websites open in the browser can't use the dashboard's API (no CSRF), and requests for any other
+/// host name are refused (no DNS rebinding). The iPhone PIN typed in the dashboard stays here, so it
+/// never appears in links, browser history or the browser's storage.
+struct UiSession {
+    secret: String,
+    port: u16,
+    pin: RwLock<Option<String>>,
+}
+
+const UI_COOKIE: &str = "nx_ui";
 
 pub struct UsbBridge {
     ui_addr: SocketAddr,
@@ -87,6 +101,11 @@ impl UsbBridge {
     pub fn start(ui_bind: &str, cfg: UsbBridgeConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(ui_bind)?;
         let ui_addr = listener.local_addr()?;
+        let ui = Arc::new(UiSession {
+            secret: generate_hex_id()?,
+            port: ui_addr.port(),
+            pin: RwLock::new(None),
+        });
         let shutdown = Arc::new(AtomicBool::new(false));
         let status = Arc::new(RwLock::new(UsbStatusSnapshot::default()));
         let reverse_ready = Arc::new(AtomicUsize::new(0));
@@ -115,6 +134,7 @@ impl UsbBridge {
             let st_s = status.clone();
             let ready_s = reverse_ready.clone();
             let stop_s = shutdown.clone();
+            let ui_s = ui.clone();
             thread::spawn(move || {
                 let _ = listener.set_nonblocking(false);
                 for incoming in listener.incoming() {
@@ -125,8 +145,9 @@ impl UsbBridge {
                         let cfg_c = cfg_s.clone();
                         let st_c = st_s.clone();
                         let ready_c = ready_s.clone();
+                        let ui_c = ui_s.clone();
                         thread::spawn(move || {
-                            let _ = handle_ui_connection(stream, cfg_c, st_c, ready_c);
+                            let _ = handle_ui_connection(stream, cfg_c, st_c, ready_c, ui_c);
                         });
                     }
                 }
@@ -469,11 +490,59 @@ fn splice_usb_and_tcp(mut usb_r: UsbStream, mut tcp_w: TcpStream) {
 
 // MARK: - Localhost Dashboard & Streaming HTTP/WebDAV Proxy Server
 
+fn has_session_cookie(head: &HttpRequestHead, secret: &str) -> bool {
+    head.header("cookie")
+        .map(|cookies| {
+            cookies.split(';').any(|part| {
+                part.trim()
+                    .strip_prefix(UI_COOKIE)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(|value| constant_time_eq(value.trim().as_bytes(), secret.as_bytes()))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Who may use the dashboard. The page itself, the health probe and the WebDAV mount (which signs
+/// in to the iPhone with the PIN) need no cookie; everything else needs this Companion's cookie.
+fn ui_request_allowed(head: &HttpRequestHead, ui: &UiSession) -> Result<(), &'static str> {
+    let own = |value: &str, scheme: &str| {
+        let v = value.trim().to_ascii_lowercase();
+        v == format!("{scheme}127.0.0.1:{}", ui.port) || v == format!("{scheme}localhost:{}", ui.port)
+    };
+    if !head.header("host").map(|h| own(h, "")).unwrap_or(false) {
+        return Err("This dashboard only answers at http://127.0.0.1 on this PC.");
+    }
+    if let Some(origin) = head.header("origin") {
+        if !own(origin, "http://") {
+            return Err("Requests from other websites are not allowed.");
+        }
+    }
+    let page = head.method == "GET" && (head.path == "/" || head.path == "/index.html");
+    let cross_site = head
+        .header("sec-fetch-site")
+        .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false);
+    if cross_site && !page {
+        return Err("Requests from other websites are not allowed.");
+    }
+    let open = page
+        || (head.method == "GET" && head.path == "/_nx_ui/health")
+        || head.path.starts_with("/iphone/dav");
+    if open || has_session_cookie(head, &ui.secret) {
+        Ok(())
+    } else {
+        Err("Open NewExplorer Companion from its tray icon to use the dashboard.")
+    }
+}
+
 fn handle_ui_connection(
     stream: TcpStream,
     cfg: Arc<UsbBridgeConfig>,
     status: Arc<RwLock<UsbStatusSnapshot>>,
     reverse_ready: Arc<AtomicUsize>,
+    ui: Arc<UiSession>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
@@ -486,28 +555,45 @@ fn handle_ui_connection(
         return Ok(());
     };
 
+    if let Err(message) = ui_request_allowed(&head, &ui) {
+        if head.content_length().unwrap_or(0) <= crate::protocol::MAX_SMALL_BODY_BYTES as u64 {
+            let _ = read_small_body(&mut reader, &head);
+        }
+        return write_resp(
+            &mut writer,
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            message.as_bytes(),
+            &[],
+        );
+    }
+
     // 1. Streaming proxy to iPhone USB HTTP/WebDAV Server (`127.0.0.1:27889`).
     if head.path.starts_with("/api/iphone/") || head.path == "/api/iphone" {
         let suffix = head.path.strip_prefix("/api/iphone").unwrap_or("/");
         let target_path = if suffix.is_empty() { "/" } else { suffix };
-        return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false);
+        let pin = ui.pin.read().unwrap().clone();
+        return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false, pin.as_deref());
     }
     if head.path.starts_with("/iphone/dav") {
+        // WebDAV apps sign in to the iPhone themselves (any user name, the PIN as password).
         let suffix = head.path.strip_prefix("/iphone").unwrap_or("/dav/");
-        return proxy_to_iphone(&head, suffix, &mut reader, &mut writer, &cfg, &status, true);
+        return proxy_to_iphone(&head, suffix, &mut reader, &mut writer, &cfg, &status, true, None);
     }
 
     // 2. Local Companion Dashboard & Control Endpoints.
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             let _ = read_small_body(&mut reader, &head);
+            let cookie = format!("{UI_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", ui.secret);
             write_resp(
                 &mut writer,
                 200,
                 "OK",
                 "text/html; charset=utf-8",
                 WEB_UI_HTML.as_bytes(),
-                &[("Cache-Control", "no-store")],
+                &[("Cache-Control", "no-store"), ("Set-Cookie", cookie.as_str())],
             )
         }
         ("GET", "/_nx_ui/health") => {
@@ -531,7 +617,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{}}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_enabled\":{},\"pin_set\":{}}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -548,7 +634,9 @@ fn handle_ui_connection(
                 json_escape(&root),
                 if is_autostart_enabled() { "true" } else { "false" },
                 json_escape(&cfg.lan_url),
-                json_escape(&cfg.lan_token)
+                json_escape(&cfg.lan_token),
+                if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
+                if ui.pin.read().unwrap().is_some() { "true" } else { "false" }
             );
             write_resp(
                 &mut writer,
@@ -646,6 +734,14 @@ fn handle_ui_connection(
                     }
                 }
             }
+            if let Some(JsonVal::Bool(share)) = obj.get("lan_enabled") {
+                cfg.lan_enabled.store(*share, Ordering::SeqCst);
+                let mut app = cfg.app_config.write().unwrap();
+                app.lan_enabled = *share;
+                if let Some(ref p) = cfg.config_path {
+                    let _ = app.save(p);
+                }
+            }
             if let Some(JsonVal::Bool(enable)) = obj.get("autostart") {
                 if let Err(e) = set_autostart_enabled(*enable) {
                     return write_resp(
@@ -667,11 +763,45 @@ fn handle_ui_connection(
                 &[],
             )
         }
+        ("POST", "/_nx_ui/pin") => {
+            let body = read_small_body(&mut reader, &head)?;
+            let typed = parse_flat_json_object(&String::from_utf8_lossy(&body))
+                .and_then(|m| match m.get("pin") {
+                    Some(JsonVal::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let pin: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
+            if pin.is_empty() || pin.len() > 32 || !pin.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return write_resp(&mut writer, 400, "Bad Request", "text/plain; charset=utf-8", b"Enter the PIN shown on your iPhone.", &[]);
+            }
+            let Some(device_id) = current_connected_device(&status) else {
+                return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"iPhone USB Cable Mode is not connected.", &[]);
+            };
+            match open_iphone_get(&cfg, device_id, &pin, "/_nx_usb/roots") {
+                Ok(_) => {
+                    *ui.pin.write().unwrap() = Some(pin);
+                    write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
+                }
+                Err(e) if e.contains("HTTP 401") => {
+                    *ui.pin.write().unwrap() = None;
+                    write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
+                }
+                Err(e) => write_resp(&mut writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[]),
+            }
+        }
+        ("DELETE", "/_nx_ui/pin") => {
+            let _ = read_small_body(&mut reader, &head);
+            *ui.pin.write().unwrap() = None;
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
+        }
         ("POST", "/_nx_ui/save-from-iphone") => {
-            handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status)
+            let pin = session_pin(&ui, &head);
+            handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status, &pin)
         }
         ("POST", "/_nx_ui/download-zip") => {
-            handle_download_zip(&head, &mut reader, &mut writer, &cfg, &status)
+            let pin = session_pin(&ui, &head);
+            handle_download_zip(&head, &mut reader, &mut writer, &cfg, &status, &pin)
         }
         _ => {
             let _ = read_small_body(&mut reader, &head);
@@ -685,6 +815,16 @@ fn handle_ui_connection(
             )
         }
     }
+}
+
+/// The PIN the dashboard unlocked with, or one sent by a script on this PC.
+fn session_pin(ui: &UiSession, head: &HttpRequestHead) -> String {
+    ui.pin
+        .read()
+        .unwrap()
+        .clone()
+        .or_else(|| head.header("x-nx-pin").map(|p| p.trim().to_string()))
+        .unwrap_or_default()
 }
 
 fn current_connected_device(status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<u32> {
@@ -705,6 +845,7 @@ fn proxy_to_iphone(
     cfg: &Arc<UsbBridgeConfig>,
     status: &Arc<RwLock<UsbStatusSnapshot>>,
     rewrite_dav_dest: bool,
+    pin_override: Option<&str>,
 ) -> io::Result<()> {
     let Some(device_id) = current_connected_device(status) else {
         let _ = read_small_body(client_reader, head);
@@ -759,7 +900,17 @@ fn proxy_to_iphone(
         "destination",
         "accept",
     ];
+    if let Some(pin) = pin_override {
+        req_hdr.push_str(&format!("X-NX-Pin: {pin}\r\n"));
+    }
+    if rewrite_dav_dest {
+        // WebDAV apps reach the iPhone at /iphone/dav/, so its links must start there too.
+        req_hdr.push_str("X-NX-DAV-Base: /iphone\r\n");
+    }
     for name in forward_headers {
+        if pin_override.is_some() && (name == "x-nx-pin" || name == "authorization") {
+            continue;
+        }
         if let Some(val) = head.header(name) {
             let final_val = if rewrite_dav_dest && name == "destination" {
                 val.replace("/iphone/dav", "/dav")
@@ -1008,6 +1159,7 @@ fn handle_save_from_iphone(
     writer: &mut TcpStream,
     cfg: &Arc<UsbBridgeConfig>,
     status: &Arc<RwLock<UsbStatusSnapshot>>,
+    pin: &str,
 ) -> io::Result<()> {
     let body = read_small_body(reader, head)?;
     let Some(device_id) = current_connected_device(status) else {
@@ -1020,7 +1172,6 @@ fn handle_save_from_iphone(
             &[],
         );
     };
-    let pin = head.header("x-nx-pin").unwrap_or("");
     let items = match parse_pull_items(&String::from_utf8_lossy(&body)) {
         Ok(list) if !list.is_empty() => list,
         Ok(_) => {
@@ -1171,6 +1322,7 @@ fn handle_download_zip(
     writer: &mut TcpStream,
     cfg: &Arc<UsbBridgeConfig>,
     status: &Arc<RwLock<UsbStatusSnapshot>>,
+    pin: &str,
 ) -> io::Result<()> {
     let body = read_small_body(reader, head)?;
     let Some(device_id) = current_connected_device(status) else {
@@ -1183,7 +1335,6 @@ fn handle_download_zip(
             &[],
         );
     };
-    let pin = head.header("x-nx-pin").unwrap_or("");
     let items = match parse_pull_items(&String::from_utf8_lossy(&body)) {
         Ok(list) if !list.is_empty() => list,
         _ => {
@@ -1450,6 +1601,17 @@ mod tests {
         }
     }
 
+    /// GET with an explicit Host header; returns the raw response head and body as text.
+    fn raw_ui_get(addr: SocketAddr, host: &str, target: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
     #[test]
     fn usb_bridge_proxy_save_to_pc_zip_and_reverse_tunnel_work_end_to_end() {
         let dir = std::env::temp_dir().join(format!("nx-usb-test-{}", generate_hex_id().unwrap()));
@@ -1458,12 +1620,16 @@ mod tests {
 
         // 1. Start local Companion WebDAV server.
         let shared_root = Arc::new(RwLock::new(dir.clone()));
+        let bridge_root = shared_root.clone();
         let dav_cfg = ServerConfig {
             root: shared_root.clone(),
             hostname: "TEST-WIN-PC".to_string(),
             auth: AuthMode::Token("REVTOK".to_string()),
             fast_extensions: true,
             max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -1500,8 +1666,14 @@ mod tests {
                                     b"{\"app\":\"NewExplorer\",\"version\":\"1.0.39\",\"requires_pin\":true}",
                                     &[],
                                 );
-                            } else if head.header("x-nx-pin") != Some("654321") {
+                            } else if head.header("x-nx-pin") != Some("654321")
+                                && head.header("authorization") != Some("Basic dXNlcjo2NTQzMjE=")
+                            {
                                 let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"Bad PIN", &[]);
+                            } else if head.path.starts_with("/dav") {
+                                // Echo the link prefix the Companion asked for.
+                                let base = head.header("x-nx-dav-base").unwrap_or("").to_string();
+                                let _ = write_resp(&mut s, 207, "Multi-Status", "application/xml", base.as_bytes(), &[]);
                             } else if head.path == "/_nx_usb/files/download" {
                                 let _ = write_resp(
                                     &mut s,
@@ -1529,6 +1701,7 @@ mod tests {
         let mock_rev_port = mock_rev_listener.local_addr().unwrap().port();
 
         // 4. Launch UsbBridge pointing at both loopback ports!
+        let lan_switch = Arc::new(AtomicBool::new(true));
         let app_cfg = Arc::new(RwLock::new(AppConfig {
             shared_root: dir.clone(),
             lan_enabled: true,
@@ -1552,6 +1725,7 @@ mod tests {
                 app_config: app_cfg,
                 lan_url: format!("http://127.0.0.1:{}", dav_addr.port()),
                 lan_token: "REVTOK".to_string(),
+                lan_enabled: lan_switch.clone(),
             },
         )
         .unwrap();
@@ -1628,33 +1802,94 @@ mod tests {
         let mut eof_probe = [0u8; 1];
         assert_eq!(reader2.read(&mut eof_probe).unwrap(), 0);
 
-        // Verify /api/iphone proxy enforces PIN & streams bytes cleanly.
-        let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[("X-NX-Pin", "000000")], b"");
+        // The dashboard only works for its own pages: no cookie, a foreign host name or another
+        // website's origin are refused before anything happens.
+        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/");
+        assert!(page.starts_with("HTTP/1.1 200"));
+        let cookie = page
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .map(|v| v.split(';').next().unwrap().to_string())
+            .expect("dashboard sets its session cookie");
+        assert!(page.contains("HttpOnly") && page.contains("SameSite=Strict"));
+        let session = ("Cookie", cookie.as_str());
+        let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[], b"");
+        assert_eq!(code, 403, "status (which holds the LAN token) needs the dashboard cookie");
+        // The WebDAV server stores the canonical root (/private/var on macOS, \\?\C:\ on Windows), so compare
+        // with what it holds before the attempt.
+        let root_before = bridge_root.read().unwrap().clone();
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/config", &[("Content-Type", "text/plain")], br#"{"shared_root":"/"}"#);
+        assert_eq!(code, 403, "another website can't change the shared folder");
+        assert_eq!(*bridge_root.read().unwrap(), root_before);
+        let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session, ("Origin", "https://evil.example")], b"");
+        assert_eq!(code, 403);
+        let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session, ("Sec-Fetch-Site", "cross-site")], b"");
+        assert_eq!(code, 403);
+        let rebound = raw_ui_get(ui_addr, &format!("evil.example:{}", ui_addr.port()), "/_nx_ui/status");
+        assert!(rebound.starts_with("HTTP/1.1 403"), "DNS rebinding (foreign Host) is refused");
+        let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/browse-pc", &[], b"");
+        assert_eq!(code, 403);
+
+        // The PIN is checked with the iPhone, kept by the Companion and added to proxied requests.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], br#"{"pin":"000 000"}"#);
         assert_eq!(code, 401);
-        let (code, data) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[("X-NX-Pin", "654321")], b"");
+        let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
+        assert_eq!(code, 401);
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], br#"{"pin":"654 321"}"#);
+        assert_eq!(code, 200);
+        let (code, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert_eq!(code, 200);
+        assert!(String::from_utf8_lossy(&st_body).contains("\"pin_set\":true"));
+        let (code, data) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
         assert_eq!(code, 200);
         assert_eq!(data, sample_payload);
+        // The WebDAV mount never borrows the dashboard's PIN.
+        let (code, _) = http_call(ui_addr, "PROPFIND", "/iphone/dav/app_files/", &[session], b"");
+        assert_eq!(code, 401);
+        // WebDAV apps sign in with any user name and the PIN as password, and get links under /iphone/dav/.
+        let (code, base) = http_call(
+            ui_addr,
+            "PROPFIND",
+            "/iphone/dav/app_files/",
+            &[("Authorization", "Basic dXNlcjo2NTQzMjE="), ("X-NX-DAV-Base", "/evil")],
+            b"",
+        );
+        assert_eq!(code, 207);
+        assert_eq!(String::from_utf8_lossy(&base), "/iphone");
 
         // Verify /_nx_ui/save-from-iphone pulls file directly to PC disk & preserves existing files.
         let pull_json = br#"{"items":[{"kind":"file","root":"app_files","path":"/a.bin","name":"pulled.bin"}]}"#;
-        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[("X-NX-Pin", "654321")], pull_json);
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[session], pull_json);
         assert_eq!(code, 200);
         assert_eq!(fs::read(dir.join("pulled.bin")).unwrap(), sample_payload);
         // Pulling again must auto-rename to pulled (1).bin without clobbering!
-        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[("X-NX-Pin", "654321")], pull_json);
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[session], pull_json);
         assert_eq!(code, 200);
         assert_eq!(fs::read(dir.join("pulled (1).bin")).unwrap(), sample_payload);
 
         // Verify /_nx_ui/download-zip streams a valid PKZIP containing pulled.bin!
-        let (code, zip_bytes) = http_call(ui_addr, "POST", "/_nx_ui/download-zip", &[("X-NX-Pin", "654321")], pull_json);
+        let (code, zip_bytes) = http_call(ui_addr, "POST", "/_nx_ui/download-zip", &[session], pull_json);
         assert_eq!(code, 200);
         assert!(zip_bytes.starts_with(&0x0403_4b50u32.to_le_bytes()));
         assert!(zip_bytes.windows(10).any(|w| w == b"pulled.bin"));
         assert!(zip_bytes.len() > sample_payload.len());
 
+        // Locking forgets the PIN.
+        let (code, _) = http_call(ui_addr, "DELETE", "/_nx_ui/pin", &[session], b"");
+        assert_eq!(code, 200);
+        let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
+        assert_eq!(code, 401);
+
+        // "Share over Wi-Fi" is a real switch, saved and shared with the file server.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/config", &[session, ("Content-Type", "application/json")], br#"{"lan_enabled":false}"#);
+        assert_eq!(code, 200);
+        assert!(!lan_switch.load(Ordering::SeqCst));
+        let (_, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&st_body).contains("\"lan_enabled\":false"));
+
         // Verify /_nx_ui/health and /_nx_ui/status.
         assert!(is_existing_instance_running(ui_addr.port()));
-        let (code, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[], b"");
+        let (code, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&st_body).contains("\"usb_state\":\"connected\""));
         let _ = bridge.reverse_ready_count();

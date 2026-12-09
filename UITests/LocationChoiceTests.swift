@@ -91,7 +91,7 @@ final class LocationChoiceTests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Done"])).firstMatch
-        let addedFolder = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "item-A-", "item-A-Newexplorer")).firstMatch
+        let addedFolder = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "item-A-", "item-A-NewExplorer")).firstMatch
 
         // Opening the top of On My iPhone turns pane A into the combined On My iPhone list.
         let rootPicker = app.buttons["choose-folder-A"]
@@ -102,7 +102,7 @@ final class LocationChoiceTests: XCTestCase {
         XCTContext.runActivity(named: "Local root offers Open") { _ in }
         open(confirm, until: app.buttons["place-add-A"], in: app)
         XCTAssertEqual(app.buttons["Pane A location"].value as? String, "On My iPhone")
-        XCTAssertTrue(app.buttons["item-A-Newexplorer"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["item-A-NewExplorer"].waitForExistence(timeout: 5), app.debugDescription)
 
         // The top level does not include other apps' folders; add the fixture app's folder.
         app.buttons["place-add-A"].tap()
@@ -246,7 +246,7 @@ final class LocationChoiceTests: XCTestCase {
         // The fixture images have no camera data, so they are in Others and not in Pictures.
         app.buttons["item-B-Pictures"].tap()
         XCTAssertTrue(location("B", is: "Pictures", in: app).waitForExistence(timeout: 10), app.debugDescription)
-        let emptyPictures = app.staticTexts["No photos or videos are available to Newexplorer."]
+        let emptyPictures = app.staticTexts["No photos or videos are available to NewExplorer."]
         _ = photos.firstMatch.waitForExistence(timeout: 10) || emptyPictures.waitForExistence(timeout: 2)
         let inPictures = Set(photos.allElementsBoundByIndex.map(\.identifier))
         app.buttons.matching(NSPredicate(format: "label == %@", "Parent folder")).element(boundBy: 1).tap()

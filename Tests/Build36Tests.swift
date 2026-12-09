@@ -303,7 +303,7 @@ final class Build36Tests: XCTestCase {
             lanResult: "",
             version: "0.19.36"
         )
-        XCTAssertTrue(report.contains("Newexplorer v0.19.36 SMB Speed Report"))
+        XCTAssertTrue(report.contains("NewExplorer v0.19.36 SMB Speed Report"))
         XCTAssertTrue(report.contains("Engine: Rust (smb2)"))
     }
 }

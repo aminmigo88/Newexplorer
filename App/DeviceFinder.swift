@@ -45,7 +45,7 @@ final class DeviceFinder: ObservableObject {
         browser = nil
         running = false
         if devices.isEmpty {
-            note = "Nothing found. Check that the iPhone and the computer are on the same Wi-Fi, that file sharing is on, and that Local Network is allowed for Newexplorer in Settings."
+            note = "Nothing found. Check that the iPhone and the computer are on the same Wi-Fi, that file sharing is on, and that Local Network is allowed for NewExplorer in Settings."
         }
     }
     private func add(_ device: FoundDevice) {

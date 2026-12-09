@@ -2,6 +2,8 @@ name: iPhone simulator
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+  # The tests job reads the companion-windows job's artifact to put the Windows Companion in the IPA.
+  actions: read
 jobs:
   tests:
     runs-on: macos-15
@@ -69,18 +71,22 @@ jobs:
           cargo build --release --manifest-path Companion/Cargo.toml
           mkdir -p "$RUNNER_TEMP/newexplorer-webdav"
           token="nx-sim-companion-token-37"
+          # Updates sent by the tests replace this file, never the running Companion.
+          update_target="$RUNNER_TEMP/companion-update-target.exe"
           Companion/target/release/newexplorer-companion \
             --root "$RUNNER_TEMP/newexplorer-webdav" \
             --bind 127.0.0.1 \
             --port 0 \
             --token "$token" \
             --ready-file "$RUNNER_TEMP/newexplorer-webdav.ready" \
+            --self-update-test-target "$update_target" \
             > "$RUNNER_TEMP/webdav.log" 2>&1 &
           for attempt in {1..40}; do
             if [ -f "$RUNNER_TEMP/newexplorer-webdav.ready" ]; then
               port=$(cut -d= -f2 "$RUNNER_TEMP/newexplorer-webdav.ready")
               echo "TEST_RUNNER_NX_WEBDAV_PORT=$port" >> "$GITHUB_ENV"
               echo "TEST_RUNNER_NX_WEBDAV_TOKEN=$token" >> "$GITHUB_ENV"
+              echo "TEST_RUNNER_NX_COMPANION_UPDATE_TARGET=$update_target" >> "$GITHUB_ENV"
               exit 0
             fi
             sleep 0.25
@@ -138,7 +144,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build40-ui'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -151,15 +157,36 @@ jobs:
           xcodebuild -quiet build -project Newexplorer.xcodeproj -scheme Newexplorer \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
+      - name: Wait for the Windows Companion
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The companion-windows job runs alongside this one and is normally done long before this step.
+          for attempt in $(seq 1 60); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
+                | grep -qx "newexplorer-companion-v1.0.41-windows-x86_64"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::The Windows Companion artifact did not appear; check the companion-windows job."
+          exit 1
+      - name: Get the Windows Companion
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
+        uses: actions/download-artifact@v4
+        with:
+          name: newexplorer-companion-v1.0.41-windows-x86_64
+          path: build/companion
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build40-ui'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build40-ui'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
         with:
-          name: Newexplorer-v1.0.40-unsigned
+          name: NewExplorer-v1.0.41-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
@@ -190,9 +217,9 @@ jobs:
           Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
           Get-Content "output-companion/SHA256.txt"
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build40-ui'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build41'
         with:
-          name: newexplorer-companion-v1.0.40-windows-x86_64
+          name: newexplorer-companion-v1.0.41-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt

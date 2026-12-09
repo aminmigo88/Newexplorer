@@ -17,6 +17,34 @@
 
 ## Current work
 
+### Build 41 (1.0.41) · fixes and approved enhancements (`dev/build41`, from `dev/build40-ui`)
+
+Approved by Amine ("Go, NewExplorer, include #5"). All nine items are implemented; CI and device checks are below.
+
+Decisions:
+- BGContinuedProcessingTask is created by name (`NSClassFromString` + `alloc`/`initWithIdentifier:title:subtitle:` IMPs) because CI builds with Xcode 16.4 / iOS 18.5 SDK; moving CI to Xcode 26 would also bring the Liquid Glass look, which wasn't approved. Requests are made only when Info.plist permits `<bundle ID>.transfer.*` (a re-signed IPA with another bundle ID just loses the system banner); every iOS version also gets a `beginBackgroundTask` grace period.
+- Wrong PINs are counted as *different* wrong values (a stale client repeating one old PIN counts once), so the dashboard's in-flight requests after a manual "new PIN" can't trigger a second change.
+- WebDAV over USB: besides Basic sign-in, the iPhone writes its links under `/iphone/dav/` when the Companion sends `X-NX-DAV-Base: /iphone`; without that, WebDAV apps lose their way after the first listing.
+- G-code: one parser fed line by line (`GCodeParser`); files over 10 MB and plate G-code inside `.gcode.3mf` are streamed (cut only at CR/LF bytes). The preview keeps up to 2,000,000 moves (was 250,000) so whole multi-hour prints fit; the Code tab shows the first 2 MB of a file over 10 MB. Bambu header lines (BambuStudio, total estimated time, total layer number, total filament length/weight) are read.
+- `.3mf` thumbnails use the slicer's picture (`Metadata/plate_1.png`, `thumbnail.png`, `plate_1_small.png`, other `plate_N.png`, MakerWorld `Auxiliaries/.thumbnails`) at any size; `pick_N.png`/`top_N.png` are never used; the mesh fallback keeps the 30 MB limit.
+- The IPA carries the CI-built Windows Companion (`newexplorer-companion.exe` at the app root); `package_ipa.py` checks PE x64, the `NewExplorerCompanion/<app version>` marker and `SHA256.txt`. The phone offers the update only over USB and only when the PC's version is older; the PC re-checks everything.
+- Visible name "NewExplorer" (display name, alerts, speed reports, README); keychain services, queue labels, targets, scheme and module keep "Newexplorer" so saved passwords and builds keep working.
+
+Evidence (simulator, package validation; no device results yet):
+- Companion: 28 Rust tests pass on Linux, macOS and Windows CI (`RUSTFLAGS="-D warnings"`). The first CI runs failed one test on macOS/Windows (shared root compared with a non-canonical temp path); fixed in `916749e`.
+- iPhone simulator (iOS 26.2, iPhone 17 Pro, Xcode 16.4): run 48190005553 attempt 3 on `2003549` — 169 passed, 1 expected failure (`testSystemFilesPickerDeliversSingleFile`, known simulator picker drop), 1 known non-blocking failure (`testPhotoFoldersViewerSwipeInfoSendAndArchives`, also failing in Build 40). All 9 `Build41Tests` pass (USB PIN rules, background task state, continued-processing request created by name on iOS 26.2, PC thumbnail gate, sliced 3MF, streamed and >10 MB G-code, Companion checks, live update over loopback).
+- `testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch` failed in attempts 1–2 (system picker kept "Open" without delivering the On My iPhone root). On a temporary branch it passed 13 of 13 times: alone, after the transfer tests, after all Build 41 tests, after the whole unit suite, in two full UI-suite runs, and with the old display name or without the new Info.plist keys. Attempt 3 passed it as well. Treated as a simulator flake; recheck if it comes back. The temporary branch `tmp/b41-picker-check` could not be deleted from this environment (the proxy refuses branch deletion); delete it on GitHub.
+- Package: `NewExplorer-v1.0.41-unsigned.ipa` (18,939,994 bytes, SHA-256 matches `SHA256.txt`): version 1.0.41 / 41, display name NewExplorer, bundle ID from `BUNDLE_ID`, `BGTaskSchedulerPermittedIdentifiers` = `<bundle ID>.transfer.*`, `UIBackgroundModes` = processing, `newexplorer-companion.exe` inside identical to the Windows artifact (694,272 bytes, PE x64, marker `NewExplorerCompanion/1.0.41`).
+
+Open issues / next checks (iPhone 17 Pro Max, iOS 27.2.1, KravaSigner):
+1. Install the 1.0.41 IPA; replace the PC Companion by hand one last time with the 1.0.41 artifact.
+2. USB: wrong PIN 10 different times in the dashboard → new PIN + orange notice; WinSCP/rclone WebDAV at `http://127.0.0.1:8089/iphone/dav/` with the PIN as password lists and opens folders.
+3. Dashboard: "Share over Wi-Fi" off → phone can't reach the PC over Wi-Fi, USB still works.
+4. Start a big copy, go to the Home Screen: the system progress shows and the copy finishes; Stop there cancels it.
+5. Companion folder with photos/videos/PDFs on the PC: thumbnails appear.
+6. Bambu `.3mf` and `.gcode.3mf` thumbnails; open a multi-plate `.gcode.3mf`, switch plates; open a G-code file over 10 MB.
+7. Later Companion update: with a newer IPA, USB Cable Mode → Update PC Companion.
+
 ### Build 40 (1.0.40) · Seaglass and Silverline (`dev/build40-ui`, Draft [PR #37](https://github.com/aminmigo88/Newexplorer/pull/37))
 
 Approved visual update on `dev/build40-ui` from Build 39 `59bb797`. Preserves pane identity, action handlers, transfer status, USB pairing, tray entry points and browser element IDs.

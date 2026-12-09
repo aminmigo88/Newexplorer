@@ -131,6 +131,10 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsSearch: Bool = false
     var supportsMeasure: Bool = false
     var supportsSHA256: Bool = false
+    /// The PC sends its own thumbnails (NewExplorer Companion on Windows, `/_nx/v1/thumb`).
+    var supportsThumbnails: Bool = false
+    /// The PC Companion takes a newer version of itself over the USB cable (`/_nx/v1/companion/update`).
+    var supportsSelfUpdate: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -649,6 +653,12 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
 
 // MARK: - Companion JSON Models
 
+private struct CompanionUpdateReplyJSON: Decodable {
+    let ok: Bool?
+    let version: String?
+    let restarting: Bool?
+}
+
 private struct CompanionCapsJSON: Decodable {
     let protocolVersion: Int?
     let version: String?
@@ -1086,6 +1096,8 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsSearch = set.contains("search")
             caps.supportsMeasure = set.contains("measure")
             caps.supportsSHA256 = set.contains("sha256")
+            caps.supportsThumbnails = set.contains("thumbnail")
+            caps.supportsSelfUpdate = set.contains("self-update")
             caps.maxStreams = 4
 
             // Query /_nx/v1/caps for exact stream count, chunk size, hostname, and root name.
@@ -1105,6 +1117,10 @@ final class WebDAVSession: @unchecked Sendable {
                     if let r = parsed.root_name, !r.isEmpty { caps.rootName = r }
                     if let ms = parsed.max_streams { caps.maxStreams = max(1, min(ms, 8)) }
                     if let cs = parsed.chunk_size { caps.chunkSize = max(256 * 1024, min(cs, 16 * 1024 * 1024)) }
+                    if let features = parsed.features.map({ Set($0.map { $0.lowercased() }) }) {
+                        caps.supportsThumbnails = caps.supportsThumbnails || features.contains("thumbnail")
+                        caps.supportsSelfUpdate = caps.supportsSelfUpdate || features.contains("self-update")
+                    }
                 }
             }
         } else {
@@ -1227,6 +1243,35 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
         let decoded = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
         return decoded.sha256
+    }
+
+    /// The thumbnail the PC shows for a file (NewExplorer Companion on Windows), as a small JPEG.
+    /// nil when the PC has none for it.
+    func thumbnail(atPath path: String, pixels: Int) async throws -> Data? {
+        guard WebDAVSettings.currentMode() == .auto, capabilities.supportsThumbnails else { return nil }
+        let url = companionAPIURL("thumb", queryItems: [
+            URLQueryItem(name: "path", value: companionPath(Self.normalizePath(path))),
+            URLQueryItem(name: "px", value: String(max(16, min(pixels, 512)))),
+        ])
+        let (data, http) = try await sendData(makeRequest(url: url, method: "GET", timeout: 20))
+        if http.statusCode == 404 { return nil }
+        try Self.checkHTTP(http, data: data)
+        return data.isEmpty ? nil : data
+    }
+
+    /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
+    /// Windows program, version, never older) before it replaces itself and restarts.
+    /// Returns true when the PC said it restarts by itself.
+    func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
+        let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
+        var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 120)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(version, forHTTPHeaderField: "X-Companion-Version")
+        req.setValue(digest, forHTTPHeaderField: "X-Content-SHA256")
+        let (data, http) = try await sendUploadChunk(req, body: exe)
+        guard http.statusCode == 202 else { throw Self.httpError(for: http, data: data) }
+        let reply = try? JSONDecoder().decode(CompanionUpdateReplyJSON.self, from: data)
+        return reply?.restarting ?? true
     }
 
     func measure(atPath path: String) async throws -> Files.Measure {
@@ -2254,7 +2299,7 @@ struct WebDAVSpeedSheet: View {
                                             version: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) -> String {
         var lines: [String] = []
         let ver = (version?.isEmpty == false) ? " v\(version!)" : ""
-        lines.append("Newexplorer\(ver) WebDAV Speed Report")
+        lines.append("NewExplorer\(ver) WebDAV Speed Report")
         lines.append("Server: \(serverName)\(folder) (\(sizeMiB) MiB)")
         lines.append("Capabilities: \(capabilities.summaryText)")
         if let result {

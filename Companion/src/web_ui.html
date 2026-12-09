@@ -501,6 +501,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
       </table>
       <div style="margin-top:14px;" class="muted">
         Windows WebDAV over USB URL: <span class="code-box" id="usbDavUrl">http://127.0.0.1:8089/iphone/dav/</span>
+        <div id="usbDavHint" style="margin-top:6px;">For WebDAV apps such as WinSCP: any user name, and the PIN shown on your iPhone as the password.</div>
       </div>
     </div>
   </div>
@@ -542,6 +543,16 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
     <div class="card">
       <h3>Optional Wi-Fi / LAN Fast Companion</h3>
       <p class="muted">Use this when unplugged on Wi-Fi via <strong>Location Menu → Connect to WebDAV / Companion</strong>.</p>
+      <div class="kv">
+        <div>
+          <div style="font-weight:600;">Share over Wi-Fi</div>
+          <div class="muted">When off, the shared folder is only reachable over the USB cable. Turn it off on public Wi-Fi: Wi-Fi traffic isn't encrypted.</div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="cfgLanEnabled" type="checkbox" style="width:18px;height:18px;">
+          <span id="cfgLanEnabledLabel">On</span>
+        </label>
+      </div>
       <div class="kv">
         <div>
           <div class="muted">LAN URL</div>
@@ -604,7 +615,6 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 const state = {
   tab: 'photos',
   status: null,
-  pin: sessionStorage.getItem('nx_usb_pin') || '',
   unlocked: false,
   albums: [],
   activeAlbum: 'all',
@@ -625,6 +635,25 @@ const state = {
 };
 
 const $ = id => document.getElementById(id);
+// Earlier versions kept the PIN in the browser; the Companion keeps it now.
+try { sessionStorage.removeItem('nx_usb_pin'); } catch (e) {}
+
+// After the Companion restarts (for example after an update) this page's session cookie is stale:
+// reload once to get a fresh one.
+function reloadForNewSession() {
+  try {
+    const last = Number(sessionStorage.getItem('nx_ui_reload') || 0);
+    if (Date.now() - last < 15000) return;
+    sessionStorage.setItem('nx_ui_reload', String(Date.now()));
+  } catch (e) {}
+  location.reload();
+}
+
+async function uiFetch(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (res.status === 403) reloadForNewSession();
+  return res;
+}
 function toast(msg, ms = 3200) {
   const el = $('toast');
   el.textContent = msg;
@@ -650,11 +679,11 @@ function fmtDur(sec) {
 }
 
 async function apiIphone(path, opts = {}) {
-  const headers = Object.assign({}, opts.headers || {});
-  if (state.pin) headers['X-NX-Pin'] = state.pin;
-  const res = await fetch('/api/iphone' + path, Object.assign({}, opts, { headers }));
+  // The Companion adds the PIN it was unlocked with; it never travels in links.
+  const res = await uiFetch('/api/iphone' + path, opts);
   if (res.status === 401) {
     state.unlocked = false;
+    try { await uiFetch('/_nx_ui/pin', { method: 'DELETE' }); } catch (e) {}
     renderVisibility();
     throw new Error('Invalid or expired pairing PIN');
   }
@@ -663,13 +692,14 @@ async function apiIphone(path, opts = {}) {
 
 async function pollStatus() {
   try {
-    const res = await fetch('/_nx_ui/status');
+    const res = await uiFetch('/_nx_ui/status');
+    if (!res.ok) return;
     const st = await res.json();
     state.status = st;
     updateHeaderStatus(st);
     updateSettingsCard(st);
-    if (st.usb_state === 'connected' && state.pin && !state.unlocked) {
-      await tryUnlock(state.pin, true);
+    if (st.usb_state === 'connected' && st.pin_set && !state.unlocked) {
+      await openUnlocked(true);
     } else {
       renderVisibility();
     }
@@ -703,7 +733,10 @@ function updateSettingsCard(st) {
     : (st.usb_state === 'connected' ? 'Connecting…' : 'Waiting for iPhone USB Cable Mode');
   $('cfgAutostart').checked = !!st.autostart;
   $('cfgAutostartLabel').textContent = st.autostart ? 'On' : 'Off';
-  $('cfgLanUrl').textContent = st.lan_url || 'Disabled';
+  const shareWifi = st.lan_enabled !== false;
+  $('cfgLanEnabled').checked = shareWifi;
+  $('cfgLanEnabledLabel').textContent = shareWifi ? 'On' : 'Off';
+  $('cfgLanUrl').textContent = shareWifi ? (st.lan_url || 'Disabled') : 'Off — USB cable only';
   $('cfgLanToken').textContent = st.lan_token || '—';
   $('usbDavUrl').textContent = location.origin + '/iphone/dav/';
 }
@@ -752,13 +785,29 @@ async function tryUnlock(pin, silent = false) {
   if (!clean) return;
   $('pinError').textContent = '';
   try {
-    state.pin = clean;
+    const res = await uiFetch('/_nx_ui/pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: clean }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+  } catch (e) {
+    state.unlocked = false;
+    if (!silent) $('pinError').textContent = 'Wrong PIN or iPhone disconnected. After 10 wrong tries your iPhone shows a new PIN.';
+    renderVisibility();
+    return;
+  }
+  $('pinInput').value = '';
+  await openUnlocked(silent);
+}
+
+async function openUnlocked(silent = false) {
+  try {
     const res = await apiIphone('/_nx_usb/roots');
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     state.roots = data.roots || [];
     state.unlocked = true;
-    sessionStorage.setItem('nx_usb_pin', clean);
     renderVisibility();
     renderRootsSidebar();
     await loadAlbums();
@@ -851,7 +900,6 @@ async function loadPhotos(reset = true) {
 function renderPhotoGrid() {
   const grid = $('photoGrid');
   grid.innerHTML = '';
-  const pinQ = encodeURIComponent(state.pin);
   state.photos.forEach((item, idx) => {
     const card = document.createElement('div');
     card.className = 'photo-card' + (state.selectedPhotos.has(item.id) ? ' selected' : '');
@@ -861,7 +909,7 @@ function renderPhotoGrid() {
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.alt = item.name;
-    img.src = `/api/iphone/_nx_usb/photos/thumb?id=${encodeURIComponent(item.id)}&size=320&pin=${pinQ}`;
+    img.src = `/api/iphone/_nx_usb/photos/thumb?id=${encodeURIComponent(item.id)}&size=320`;
     wrap.appendChild(img);
 
     if (item.is_video) {
@@ -912,11 +960,10 @@ function openLightbox(idx) {
   if (idx < 0 || idx >= state.photos.length) return;
   state.lightboxIdx = idx;
   const item = state.photos[idx];
-  const pinQ = encodeURIComponent(state.pin);
   const fmt = $('photoFormat').value;
   const media = $('lightboxMedia');
   media.innerHTML = '';
-  const url = `/api/iphone/_nx_usb/photos/download?id=${encodeURIComponent(item.id)}&format=${item.is_video ? 'original' : 'jpeg'}&pin=${pinQ}`;
+  const url = `/api/iphone/_nx_usb/photos/download?id=${encodeURIComponent(item.id)}&format=${item.is_video ? 'original' : 'jpeg'}`;
   if (item.is_video) {
     const v = document.createElement('video');
     v.controls = true;
@@ -930,7 +977,7 @@ function openLightbox(idx) {
   }
   $('lightboxCaption').textContent = `${item.name} · ${fmtDate(item.date)}` + (item.width ? ` · ${item.width}×${item.height}` : '');
   $('lbDownloadBtn').onclick = () => {
-    const dl = `/api/iphone/_nx_usb/photos/download?id=${encodeURIComponent(item.id)}&format=${encodeURIComponent(fmt)}&download=1&pin=${pinQ}`;
+    const dl = `/api/iphone/_nx_usb/photos/download?id=${encodeURIComponent(item.id)}&format=${encodeURIComponent(fmt)}&download=1`;
     window.open(dl, '_blank');
   };
   $('lbSavePcBtn').onclick = () => saveItemsToPc([{ kind: 'photo', id: item.id, name: item.name, format: fmt }]);
@@ -1017,7 +1064,6 @@ function renderFileRows() {
   tbody.innerHTML = '';
   const selectableCount = state.files.filter(f => !f.is_dir).length;
   $('fileCheckAll').checked = selectableCount > 0 && state.selectedFiles.size === selectableCount;
-  const pinQ = encodeURIComponent(state.pin);
   if (state.files.length === 0) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
@@ -1052,7 +1098,7 @@ function renderFileRows() {
     link.textContent = (f.is_dir ? '📁 ' : '📄 ') + f.name + (f.note ? '  (' + f.note + ')' : '');
     link.onclick = () => {
       if (f.is_dir) loadFiles(itemPath);
-      else window.open(`/api/iphone/_nx_usb/files/download?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(itemPath)}&download=1&pin=${pinQ}`, '_blank');
+      else window.open(`/api/iphone/_nx_usb/files/download?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(itemPath)}&download=1`, '_blank');
     };
     tdName.appendChild(link);
     tr.appendChild(tdName);
@@ -1132,9 +1178,9 @@ async function uploadFilesToIphone(fileList) {
 async function saveItemsToPc(items) {
   if (!items.length) return;
   toast(`Copying ${items.length} item(s) directly to your Windows folder over USB…`, 60000);
-  const res = await fetch('/_nx_ui/save-from-iphone', {
+  const res = await uiFetch('/_nx_ui/save-from-iphone', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-NX-Pin': state.pin },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
   });
   const txt = await res.text();
@@ -1146,9 +1192,9 @@ async function saveItemsToPc(items) {
 async function downloadZip(items) {
   if (!items.length) return;
   toast(`Streaming ZIP of ${items.length} item(s)…`, 8000);
-  const res = await fetch('/_nx_ui/download-zip', {
+  const res = await uiFetch('/_nx_ui/download-zip', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-NX-Pin': state.pin },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
   });
   if (!res.ok) { toast('ZIP download failed: ' + await res.text()); return; }
@@ -1167,7 +1213,7 @@ async function openFolderPicker(startPath) {
 }
 async function browsePcFolder(path) {
   const q = path ? '?path=' + encodeURIComponent(path) : '';
-  const res = await fetch('/_nx_ui/browse-pc' + q);
+  const res = await uiFetch('/_nx_ui/browse-pc' + q);
   if (!res.ok) { toast('Could not browse folder'); return; }
   const data = await res.json();
   state.pickerPath = data.current || '';
@@ -1220,9 +1266,8 @@ $('photoSearch').onkeydown = e => { if (e.key === 'Enter') loadPhotos(true); };
 $('photoKind').onchange = () => loadPhotos(true);
 $('photoRefreshBtn').onclick = () => loadAlbums();
 $('photoLoadMoreBtn').onclick = () => loadPhotos(false);
-$('photoLockBtn').onclick = () => {
-  sessionStorage.removeItem('nx_usb_pin');
-  state.pin = '';
+$('photoLockBtn').onclick = async () => {
+  try { await uiFetch('/_nx_ui/pin', { method: 'DELETE' }); } catch (e) {}
   state.unlocked = false;
   $('pinInput').value = '';
   renderVisibility();
@@ -1303,7 +1348,7 @@ $('folderCancelBtn').onclick = () => $('folderModal').classList.remove('open');
 $('folderUpBtn').onclick = () => { if (state.pickerParent) browsePcFolder(state.pickerParent); };
 $('folderSelectBtn').onclick = async () => {
   if (!state.pickerPath) return;
-  const res = await fetch('/_nx_ui/config', {
+  const res = await uiFetch('/_nx_ui/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ shared_root: state.pickerPath }),
@@ -1317,7 +1362,7 @@ $('folderSelectBtn').onclick = async () => {
   }
 };
 $('cfgAutostart').onchange = async e => {
-  const res = await fetch('/_nx_ui/config', {
+  const res = await uiFetch('/_nx_ui/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ autostart: e.target.checked }),
@@ -1327,6 +1372,19 @@ $('cfgAutostart').onchange = async e => {
     await pollStatus();
   } else {
     toast('Could not update auto-start: ' + await res.text());
+  }
+};
+$('cfgLanEnabled').onchange = async e => {
+  const res = await uiFetch('/_nx_ui/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lan_enabled: e.target.checked }),
+  });
+  if (res.ok) {
+    toast(e.target.checked ? 'Sharing over Wi-Fi is on.' : 'Wi-Fi sharing is off. The USB cable still works.');
+    await pollStatus();
+  } else {
+    toast('Could not change Wi-Fi sharing: ' + await res.text());
   }
 };
 $('copyLanUrlBtn').onclick = () => { navigator.clipboard?.writeText($('cfgLanUrl').textContent); toast('LAN URL copied'); };

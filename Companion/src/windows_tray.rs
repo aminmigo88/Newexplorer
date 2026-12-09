@@ -10,7 +10,7 @@ mod win {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::OnceLock;
 
     use crate::config::{is_autostart_enabled, set_autostart_enabled};
@@ -145,6 +145,7 @@ mod win {
         fn DestroyMenu(menu: Hmenu) -> i32;
         fn GetCursorPos(pt: *mut Point) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -166,6 +167,17 @@ mod win {
     }
 
     static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
+    static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    /// Quit the tray loop from another thread (after a self-update started the new Companion).
+    pub fn request_exit() {
+        let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0);
+            }
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -308,6 +320,7 @@ mod win {
             if hwnd == 0 {
                 return;
             }
+            TRAY_HWND.store(hwnd, Ordering::SeqCst);
 
             let mut tip = [0u16; 128];
             let tip_wide = to_wide("NewExplorer Companion — USB & LAN Ready (click to open)");
@@ -350,12 +363,16 @@ mod win {
                 }
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            TRAY_HWND.store(0, Ordering::SeqCst);
         }
     }
 }
 
 #[cfg(windows)]
-pub use win::{detach_console_if_owned, open_browser, run_tray_loop};
+pub use win::{detach_console_if_owned, open_browser, request_exit, run_tray_loop};
+
+#[cfg(not(windows))]
+pub fn request_exit() {}
 
 #[cfg(not(windows))]
 pub fn detach_console_if_owned() {}

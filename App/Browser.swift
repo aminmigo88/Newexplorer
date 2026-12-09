@@ -879,7 +879,7 @@ struct ExplorerView: View {
         }) { preview in
             ViewerView(request: preview.request, other: currentActivePane, transfers: transfers)
         }
-        .alert("Newexplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+        .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
         .sheet(item: $reportSession) { session in
@@ -1454,6 +1454,11 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
+    // In a NewExplorer Companion folder on a PC, the PC makes the thumbnails.
+    private func remoteThumbnail(_ row: Entry) -> RemoteThumbnailSource? {
+        guard !row.isFolder, case let .webdav(session, folder) = base(row), session.capabilities.supportsThumbnails else { return nil }
+        return RemoteThumbnailSource(session: session, path: session.child(folder, row.name))
+    }
     private func open(_ location: Location, fromRowID: String? = nil) {
         Task { await pane.open(location, fromRowID: fromRowID) }
     }
@@ -1603,7 +1608,7 @@ struct PaneView: View {
         } else if !pane.rows.isEmpty {
             Button("Show hidden files") { pane.showHidden = true }
         } else if photoLocation {
-            Text("No photos or videos are available to Newexplorer.").foregroundStyle(.secondary)
+            Text("No photos or videos are available to NewExplorer.").foregroundStyle(.secondary)
             if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited { settingsButton }
         } else if currentPlace != nil {
             EmptyView()
@@ -1877,7 +1882,7 @@ struct PaneView: View {
                                 } label: {
                                     HStack {
                                         if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name) }
-                                        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row)) }
+                                        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row)) }
                                         VStack(alignment: .leading) {
                                             Text(row.name).foregroundStyle(.primary).lineLimit(2)
                                             if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }

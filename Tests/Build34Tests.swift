@@ -356,7 +356,7 @@ final class Build34Tests: XCTestCase {
             lanResult: "LAN upload 95.2 MB/s · download 102.4 MB/s",
             version: "0.18.34"
         )
-        XCTAssertTrue(text.contains("Newexplorer v0.18.34 SMB Speed Report"))
+        XCTAssertTrue(text.contains("NewExplorer v0.18.34 SMB Speed Report"))
         XCTAssertTrue(text.contains("Share: MSI/shared/ (32 MiB)"))
         XCTAssertTrue(text.contains("Engine: " + SMBEngine.pipelined.title))
         XCTAssertTrue(text.contains("iPhone → Windows:"))

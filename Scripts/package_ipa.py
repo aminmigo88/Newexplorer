@@ -9,8 +9,8 @@ import hashlib
 
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
-assert info["CFBundleShortVersionString"] == "1.0.40"
-assert info["CFBundleVersion"] == "40"
+assert info["CFBundleShortVersionString"] == "1.0.41"
+assert info["CFBundleVersion"] == "41"
 assert info["CFBundleShortVersionString"].endswith("." + info["CFBundleVersion"]), "IPA version must end with the build number"
 # The bundle ID set for this build: the BUNDLE_ID secret, or the placeholder when it isn't set.
 assert info["CFBundleIdentifier"] == (os.environ.get("BUNDLE_ID") or "com.example.newexplorer"), "The app doesn't have the bundle ID set for this build"
@@ -42,6 +42,24 @@ check_dependencies(smb)
 assert (app / "Assets.car").exists()
 for key in ["NSPhotoLibraryUsageDescription", "NSPhotoLibraryAddUsageDescription", "NSLocalNetworkUsageDescription"]:
     assert info[key]
+# Copies keep running outside the app (BGContinuedProcessingTask) only when this identifier is permitted.
+assert f"{info['CFBundleIdentifier']}.transfer.*" in info["BGTaskSchedulerPermittedIdentifiers"]
+
+# The Windows NewExplorer Companion built by the companion-windows job travels inside the IPA, so the phone
+# can update an older Companion over the USB cable. It must be a 64-bit Windows program of this exact version.
+companion = Path("build/companion/newexplorer-companion.exe")
+assert companion.exists(), "The Windows Companion from the companion-windows job is missing"
+exe = companion.read_bytes()
+pe = int.from_bytes(exe[0x3C:0x40], "little")
+assert exe[:2] == b"MZ" and exe[pe:pe + 4] == b"PE\0\0" and int.from_bytes(exe[pe + 4:pe + 6], "little") == 0x8664, \
+    "The Companion is not a 64-bit Windows program"
+marker = f"NewExplorerCompanion/{info['CFBundleShortVersionString']}".encode()
+found = exe.find(marker)
+assert found >= 0 and exe[found + len(marker):found + len(marker) + 1] not in b"0123456789.", \
+    "The Companion's version doesn't match the app"
+sums = Path("build/companion/SHA256.txt")
+if sums.exists():
+    assert sums.read_text().split()[0] == hashlib.sha256(exe).hexdigest(), "The Companion doesn't match its SHA256.txt"
 output = Path("output")
 output.mkdir(exist_ok=True)
 payload = output / "Payload"
@@ -50,11 +68,13 @@ copy = payload / app.name
 shutil.copytree(app, copy, dirs_exist_ok=True)
 for signature in list(copy.rglob("_CodeSignature")):
     shutil.rmtree(signature)
-ipa = output / f"Newexplorer-v{info['CFBundleShortVersionString']}-unsigned.ipa"
+shutil.copyfile(companion, copy / companion.name)
+ipa = output / f"NewExplorer-v{info['CFBundleShortVersionString']}-unsigned.ipa"
 subprocess.run(["ditto", "-c", "-k", "--keepParent", str(payload), str(ipa)], check=True)
 with zipfile.ZipFile(ipa) as archive:
     assert archive.testzip() is None
     assert "Payload/Newexplorer.app/Newexplorer" in archive.namelist()
+    assert archive.read("Payload/Newexplorer.app/newexplorer-companion.exe") == exe
 digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
 (output / "SHA256.txt").write_text(f"{digest}  {ipa.name}\n")
 print(ipa, ipa.stat().st_size, "bytes")

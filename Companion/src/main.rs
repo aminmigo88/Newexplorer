@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.40 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.41 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens http://127.0.0.1:8089 in your browser.
@@ -16,7 +16,9 @@ mod config;
 mod crypto;
 mod fs_ops;
 mod protocol;
+mod self_update;
 mod server;
+mod thumbs;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
@@ -26,11 +28,14 @@ use std::fs;
 use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use config::{strip_verbatim_prefix, AppConfig};
 use crypto::generate_pairing_token;
+use self_update::SelfUpdateTarget;
 use server::{AuthMode, CompanionServer, ServerConfig, COMPANION_VERSION};
 use usb_bridge::{is_existing_instance_running, UsbBridge, UsbBridgeConfig};
 use usbmux::{UsbTransport, DEFAULT_IPHONE_USB_PORT, DEFAULT_REVERSE_USB_PORT};
@@ -102,6 +107,8 @@ fn main() {
     let mut loopback_host: Option<String> = None;
     let mut loopback_iphone_port: u16 = DEFAULT_IPHONE_USB_PORT;
     let mut loopback_reverse_port: u16 = DEFAULT_REVERSE_USB_PORT;
+    let mut after_update_pid: Option<u32> = None;
+    let mut update_test_target: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -207,6 +214,16 @@ fn main() {
                     loopback_reverse_port = p;
                 }
             }
+            // Started by an older Companion that installed this one: wait until it has quit.
+            "--after-update" => {
+                i += 1;
+                after_update_pid = args.get(i).and_then(|v| v.parse::<u32>().ok());
+            }
+            // CI only: accept phone updates into this file instead of replacing the running program.
+            "--self-update-test-target" => {
+                i += 1;
+                update_test_target = args.get(i).map(PathBuf::from);
+            }
             other => {
                 // Drag-and-drop a folder onto newexplorer-companion.exe updates shared root & opens UI!
                 if !other.starts_with('-') && root.is_none() {
@@ -218,6 +235,10 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(pid) = after_update_pid {
+        self_update::wait_for_process_exit(pid, Duration::from_secs(20));
     }
 
     // Headless CLI mode (used by CI tests or explicit `--root/--port/--token/--ready-file` without loopback USB).
@@ -298,12 +319,24 @@ fn main() {
 
     let hostname = detect_hostname();
     let shared_root = Arc::new(RwLock::new(canonical.clone()));
+    // "Share over Wi-Fi" from the saved settings; command-line servers always share.
+    let lan_enabled = Arc::new(AtomicBool::new(!gui_tray_mode || app_cfg.lan_enabled));
+    let self_update_target = match update_test_target {
+        Some(path) => Some(SelfUpdateTarget {
+            exe_path: path,
+            relaunch: false,
+        }),
+        None => SelfUpdateTarget::production(),
+    };
     let dav_cfg = ServerConfig {
         root: shared_root.clone(),
         hostname: hostname.clone(),
         auth: auth.clone(),
         fast_extensions,
         max_streams: 4,
+        lan_enabled: lan_enabled.clone(),
+        thumbnails: thumbs::supported(),
+        self_update: self_update_target.clone(),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
@@ -340,6 +373,11 @@ fn main() {
         let _ = srv.serve();
     });
 
+    // Listening now, so the build this one replaced is no longer needed.
+    if let Some(target) = self_update_target.as_ref().filter(|t| t.relaunch) {
+        self_update::cleanup_after_update(target);
+    }
+
     // Start the Bidirectional USB Bridge & Dashboard unless explicitly disabled (`--no-usb` or pure headless `--ready-file` without loopback USB).
     let start_usb = !no_usb && (gui_tray_mode || loopback_host.is_some() || ui_port.is_some());
     let usb_bridge = if start_usb {
@@ -362,6 +400,7 @@ fn main() {
             app_config: Arc::new(RwLock::new(app_cfg.clone())),
             lan_url: lan_url.clone(),
             lan_token: reverse_token.clone(),
+            lan_enabled: lan_enabled.clone(),
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {
             Ok(b) => Some(b),
