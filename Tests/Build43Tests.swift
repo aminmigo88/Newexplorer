@@ -85,7 +85,7 @@ final class Build43Tests: XCTestCase {
 
         let loaded = try await model.file(for: entry)
         let source = model.sendSource(for: entry)
-        guard case let .local(folder) = source.from else { return XCTFail("Expected the unpacked copy, got \(source.from)") }
+        guard case let .folder(_, folder) = source.from else { return XCTFail("Expected the unpacked copy, got \(source.from)") }
         XCTAssertEqual(folder.standardizedFileURL, loaded.deletingLastPathComponent().standardizedFileURL)
         XCTAssertEqual(source.entry.name, "note.txt")
 
