@@ -258,6 +258,7 @@ struct SaveToView: View {
 struct PhotoThumbnail: View {
     let id: String
     var name: String = ""
+    var side: CGFloat = Thumbnail.rowSide
     @State private var picture: UIImage?
     @State private var isVideo = false
     @State private var request = PHInvalidImageRequestID
@@ -285,15 +286,17 @@ struct PhotoThumbnail: View {
                 Image(uiImage: picture)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(width: side, height: side)
+                    .clipShape(Thumbnail.shape(side))
+                    .transition(.opacity)
                 PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
                     .offset(x: 2, y: 2)
             } else {
-                FileTypeIconView(style: style, isFolder: false)
+                FileTypeIconView(style: style, isFolder: false, side: side)
             }
         }
-        .frame(width: 36, height: 36)
+        .frame(width: side, height: side)
+        .animation(.easeOut(duration: 0.2), value: picture != nil)
         .task(id: id) {
             if request != PHInvalidImageRequestID {
                 PHImageManager.default().cancelImageRequest(request)
@@ -310,7 +313,7 @@ struct PhotoThumbnail: View {
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.isNetworkAccessAllowed = true
-            request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 108, height: 108),
+            request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: side * 3, height: side * 3),
                                                             contentMode: .aspectFill, options: options) { image, _ in
                 guard let image else { return }
                 DispatchQueue.main.async {

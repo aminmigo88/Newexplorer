@@ -147,23 +147,26 @@ enum FileIcon {
 struct FileTypeIconView: View {
     let style: FileTypeStyle
     let isFolder: Bool
+    // The icon's side in points: list rows use Thumbnail.rowSide, the grid Thumbnail.gridSide.
+    var side: CGFloat = Thumbnail.rowSide
 
+    private var zoom: CGFloat { side / 36 }
     var body: some View {
         if isFolder {
             Image(systemName: style.symbol)
-                .font(.title3)
+                .font(.system(size: 22 * zoom))
                 .foregroundStyle(style.color)
-                .frame(width: 36, height: 36)
+                .frame(width: side, height: side)
         } else {
             VStack(spacing: 1) {
                 Spacer(minLength: 0)
                 Image(systemName: style.symbol)
-                    .font(.system(size: style.tag == nil ? 16 : 13, weight: .semibold))
+                    .font(.system(size: (style.tag == nil ? 16 : 13) * zoom, weight: .semibold))
                     .foregroundStyle(style.color)
                 Spacer(minLength: 0)
                 if let tag = style.tag {
                     Text(tag)
-                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                        .font(.system(size: 7.5 * min(zoom, 1.6), weight: .bold, design: .rounded))
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                         .foregroundStyle(.white)
@@ -173,12 +176,23 @@ struct FileTypeIconView: View {
                         .background(style.color)
                 }
             }
-            .frame(width: 36, height: 36)
-            .background(style.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(style.color.opacity(0.28), lineWidth: 0.75))
+            .frame(width: side, height: side)
+            .background(style.color.opacity(0.13), in: Thumbnail.shape(side))
+            .clipShape(Thumbnail.shape(side))
+            .overlay(Thumbnail.shape(side).stroke(style.color.opacity(0.28), lineWidth: 0.75))
         }
     }
+}
+
+// Thumbnail sizes and their rounded corners, shared by files and photos.
+enum Thumbnail {
+    static let rowSide: CGFloat = 44
+    static let gridSide: CGFloat = 96
+    static func shape(_ side: CGFloat) -> RoundedRectangle {
+        RoundedRectangle(cornerRadius: (side * 0.22).rounded(), style: .continuous)
+    }
+    // Pictures are made at the size shown, so a grid picture isn't a stretched list picture.
+    static func cacheKey(_ key: String, side: CGFloat) -> String { key + "|" + String(Int(side)) }
 }
 
 // Tiny high-contrast corner type badge overlaid on the bottom-right of thumbnail previews.
@@ -280,6 +294,7 @@ struct FileThumbnail: View {
     let row: Entry
     let url: URL?
     var remote: RemoteThumbnailSource? = nil
+    var side: CGFloat = Thumbnail.rowSide
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
     @State private var picture: UIImage?
@@ -289,13 +304,13 @@ struct FileThumbnail: View {
     private var key: String? {
         guard !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
         let stamp = "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
-        if let remote { return "remote|" + remote.session.baseURLString + "|" + remote.path + stamp }
+        if let remote { return Thumbnail.cacheKey("remote|" + remote.session.baseURLString + "|" + remote.path + stamp, side: side) }
         guard let url else { return nil }
         let version = url.path + stamp
         // Drawings and 3D models are rendered in light or dark mode colors.
-        return (DXFDrawing.handles(row.name) || Model3DThumbnail.handles(row.name))
+        return Thumbnail.cacheKey((DXFDrawing.handles(row.name) || Model3DThumbnail.handles(row.name))
             ? version + (scheme == .dark ? "|dark" : "|light")
-            : version
+            : version, side: side)
     }
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -303,15 +318,17 @@ struct FileThumbnail: View {
                 Image(uiImage: picture)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(width: side, height: side)
+                    .clipShape(Thumbnail.shape(side))
+                    .transition(.opacity)
                 PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
                     .offset(x: 2, y: 2)
             } else {
-                FileTypeIconView(style: style, isFolder: row.isFolder)
+                FileTypeIconView(style: style, isFolder: row.isFolder, side: side)
             }
         }
-        .frame(width: 36, height: 36)
+        .frame(width: side, height: side)
+        .animation(.easeOut(duration: 0.2), value: picture != nil)
         .task(id: key) { await load() }
     }
     private func load() async {
@@ -320,7 +337,7 @@ struct FileThumbnail: View {
         picture = nil
         if let remote {
             guard !ThumbnailCache.shared.isMissing(key) else { return }
-            let pixels = Int((36 * scale).rounded())
+            let pixels = Int((side * scale).rounded())
             let result = await RemoteThumbnailGate.shared.run {
                 do {
                     guard let data = try await remote.session.thumbnail(atPath: remote.path, pixels: pixels) else { return .missing }
@@ -348,7 +365,7 @@ struct FileThumbnail: View {
         if DXFDrawing.handles(row.name) {
             // Very large drawings keep their icon rather than being read for a thumbnail.
             guard (row.bytes ?? 0) <= 20_000_000 else { return }
-            let side = 36 * scale
+            let side = self.side * scale
             let dark = scheme == .dark
             await DXFThumbnailGate.shared.acquire()
             defer { Task { await DXFThumbnailGate.shared.release() } }
@@ -366,7 +383,7 @@ struct FileThumbnail: View {
             let bytes = row.bytes ?? 0
             let isThreeMF = (row.name as NSString).pathExtension.lowercased() == "3mf"
             guard bytes <= 30_000_000 || isThreeMF else { return }
-            let side = max(72, 36 * scale)
+            let side = max(72, self.side * scale)
             let dark = scheme == .dark
             let made = await Model3DThumbnailGate.shared.run {
                 await Task.detached(priority: .utility) { () -> UIImage? in
@@ -380,7 +397,7 @@ struct FileThumbnail: View {
             picture = made
             return
         }
-        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 36, height: 36), scale: scale,
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side), scale: scale,
                                                    representationTypes: .thumbnail)
         guard let made = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return }
         ThumbnailCache.shared.store(made.uiImage, key)

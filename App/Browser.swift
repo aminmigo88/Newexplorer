@@ -48,7 +48,26 @@ final class Pane: ObservableObject {
     @Published private(set) var searching = false
     private var searchTask: Task<Void, Never>?
     // What the list shows: the results from subfolders while searching them, otherwise this folder's rows.
-    var listed: [Entry] { found ?? shown }
+    var listed: [Entry] {
+        guard let found else { return shown }
+        let hidden = hiddenNow
+        return hidden.isEmpty ? found : found.filter { !hidden.contains($0.id) }
+    }
+    // Rows deleted while Undo is still offered, by folder: hidden until the delete is done or undone.
+    @Published private(set) var pendingRemoval: [String: Set<String>] = [:]
+    private var hiddenNow: Set<String> { pendingRemoval[location.navigationKey] ?? [] }
+    func hidePending(_ ids: Set<String>, at place: Location) {
+        pendingRemoval[place.navigationKey, default: []].formUnion(ids)
+        marked.subtract(ids)
+        refilter()
+    }
+    func showPending(_ ids: Set<String>, at place: Location) {
+        let key = place.navigationKey
+        guard var hidden = pendingRemoval[key] else { return }
+        hidden.subtract(ids)
+        pendingRemoval[key] = hidden.isEmpty ? nil : hidden
+        refilter()
+    }
     // The rows as shown: sorted once when the rows or the order change, filtered when the search changes.
     @Published private(set) var shown: [Entry] = []
     private var sorted: [Entry] = []
@@ -124,8 +143,10 @@ final class Pane: ObservableObject {
         refilter()
     }
     private func refilter() {
+        let hidden = hiddenNow
         shown = sorted.filter {
             (showHidden || !$0.name.hasPrefix(".")) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
+                && !hidden.contains($0.id)
         }
     }
     private func handleSortStoreChange() {
@@ -690,6 +711,12 @@ struct ExplorerView: View {
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    // A delete or rename that can still be undone for a few seconds.
+    @State private var undoOffer: UndoOffer?
+    @ObservedObject private var shortcuts = ShortcutRequests.shared
+    @State private var panesStarted = false
 
     var body: some View {
         GeometryReader { geo in
@@ -786,24 +813,37 @@ struct ExplorerView: View {
                         pane(second, label: "B")
                     }.disabled(working)
                 }
-                if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
-                if bgOps.running { BackgroundOpBar(center: bgOps) }
-                if transfers.running { TransferBar(center: transfers) }
-                else if let status = transferStatus {
-                    HStack {
-                        Text(status)
-                        Spacer()
-                        Button("OK") { transferStatus = nil }
-                    }.font(.footnote).padding(.horizontal, 16)
+                // Bars slide up from the bottom when they appear and slide away when they finish.
+                VStack(alignment: .leading, spacing: 8) {
+                    if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(Motion.bar(reduceMotion)) }
+                    if bgOps.running { BackgroundOpBar(center: bgOps).transition(Motion.bar(reduceMotion)) }
+                    if let offer = undoOffer {
+                        UndoBar(offer: offer) { undo(offer) }.transition(Motion.bar(reduceMotion))
+                    }
+                    if transfers.running { TransferBar(center: transfers).transition(Motion.bar(reduceMotion)) }
+                    else if let status = transferStatus {
+                        HStack {
+                            Text(status)
+                            Spacer()
+                            Button("OK") { transferStatus = nil }
+                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                    }
+                    else if let shelf {
+                        HStack {
+                            Label("\(shelf.items.count) selected for \(shelf.move ? "moving" : "copying")",
+                                  systemImage: shelf.move ? "scissors" : "doc.on.clipboard")
+                                .contentTransition(.numericText())
+                            Spacer()
+                            Button("Clear") { self.shelf = nil }
+                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                    }
                 }
-                else if let shelf {
-                    HStack {
-                        Label("\(shelf.items.count) selected for \(shelf.move ? "moving" : "copying")",
-                              systemImage: shelf.move ? "scissors" : "doc.on.clipboard")
-                        Spacer()
-                        Button("Clear") { self.shelf = nil }
-                    }.font(.footnote).padding(.horizontal, 16)
-                }
+                .animation(Motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
+                .animation(Motion.spring(reduceMotion), value: bgOps.running)
+                .animation(Motion.spring(reduceMotion), value: transfers.running)
+                .animation(Motion.spring(reduceMotion), value: transferStatus)
+                .animation(Motion.spring(reduceMotion), value: shelf?.items.count)
+                .animation(Motion.spring(reduceMotion), value: undoOffer?.id)
                 if tabMode {
                     HStack {
                         PaneTabs(first: first, second: second, active: $activeTab)
@@ -828,6 +868,9 @@ struct ExplorerView: View {
         }
         .background(Seaglass.canvas.ignoresSafeArea())
         .tint(Seaglass.accent)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { expireUndo() }
+        }
         .onChange(of: working) { _, isWorking in
             if isWorking {
                 if workingWakeToken == nil { workingWakeToken = wakeLock.acquire() }
@@ -836,7 +879,13 @@ struct ExplorerView: View {
                 workingWakeToken = nil
             }
         }
-        .task { async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b) }
+        .task {
+            async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b)
+            panesStarted = true
+        }
+        // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
+        .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
+        .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
         .task {
             if activeTab >= 2 && !tabs.entries.contains(where: { $0.index == activeTab }) { activeTab = 0 }
             for tab in tabs.entries { await tab.pane.start() }
@@ -935,6 +984,16 @@ struct ExplorerView: View {
         folderAliasSession = FolderAliasSession(requests: requests)
     }
 
+    private func openShortcutRequest() {
+        guard panesStarted, let id = shortcuts.favorite else { return }
+        shortcuts.favorite = nil
+        guard let item = FavoriteLocations.shared.items.first(where: { $0.id == id }) else {
+            notice = "That favorite location is no longer saved."
+            return
+        }
+        let pane = currentActivePane
+        Task { await pane.openFavorite(item) }
+    }
     private var currentActivePane: Pane {
         guard tabMode else { return first }
         if activeTab == 1 { return second }
@@ -992,6 +1051,7 @@ struct ExplorerView: View {
                             batchRenameRequest = BatchRenameRequest(entries: rows, allSiblings: model.rows.map(\.name), location: model.location)
                         },
                         send: { items, target in send(items, from: model, to: target) },
+                        receive: { items, source in send(items, from: source, to: model) },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
                         createFile: { createAndEditTextFile($0, pane: model) },
@@ -1148,17 +1208,75 @@ struct ExplorerView: View {
         }
     }
     private func edit(_ action: FileAction, pane: Pane) {
-        guard !working else { return }
-        working = true
-        transferStatus = nil
         let location = pane.location
+        switch action {
+        case let .delete(items):
+            stageDelete(items, at: location)
+        case let .rename(entry, name):
+            run(action, at: location) { done in
+                guard done, name != entry.name else { return }
+                // Undo renames it back. The renamed item keeps everything but its name.
+                let renamed = Entry(id: name, name: name, isFolder: entry.isFolder, bytes: entry.bytes, date: entry.date,
+                                    isPhoto: entry.isPhoto, placeRole: entry.placeRole)
+                offerUndo(UndoOffer(text: "Renamed to “\(name)”", undo: { run(.rename(renamed, entry.name), at: location) }))
+            }
+        default:
+            run(action, at: location)
+        }
+    }
+    // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
+    private func run(_ action: FileAction, at location: Location, then finished: (@MainActor (Bool) -> Void)? = nil) {
         Task {
+            while working { try? await Task.sleep(nanoseconds: 100_000_000) }
+            working = true
+            transferStatus = nil
             defer { working = false }
-            do { if let note = try await FileActions.perform(action, at: location) { notice = note } }
-            catch { notice = error.localizedDescription }
+            var done = false
+            do {
+                if let note = try await FileActions.perform(action, at: location) { notice = note }
+                done = true
+            } catch { notice = error.localizedDescription }
             if case .delete = action { shelf = nil }
             await reloadPanes(showing: [location])
+            finished?(done)
         }
+    }
+    // A delete waits a few seconds with Undo offered; its rows are hidden meanwhile. It's done at once when
+    // another undo is offered or the app goes to the background.
+    private func stageDelete(_ items: [Entry], at location: Location) {
+        guard !items.isEmpty else { return }
+        let ids = Set(items.map(\.id))
+        let panes = [first, second] + tabs.entries.map(\.pane)
+        for pane in panes { pane.hidePending(ids, at: location) }
+        let text = items.count == 1 ? "Deleting “\(items[0].name)”" : "Deleting \(items.count) items"
+        offerUndo(UndoOffer(text: text, symbol: "trash",
+                            undo: { for pane in panes { pane.showPending(ids, at: location) } },
+                            expire: {
+                                run(.delete(items), at: location) { _ in
+                                    for pane in panes { pane.showPending(ids, at: location) }
+                                }
+                            }))
+    }
+    private func offerUndo(_ offer: UndoOffer) {
+        if let previous = undoOffer {
+            undoOffer = nil
+            previous.expire()
+        }
+        undoOffer = offer
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(UndoOffer.seconds * 1_000_000_000))
+            expireUndo(offer.id)
+        }
+    }
+    private func expireUndo(_ id: UUID? = nil) {
+        guard let offer = undoOffer, id == nil || offer.id == id else { return }
+        undoOffer = nil
+        offer.expire()
+    }
+    private func undo(_ offer: UndoOffer) {
+        guard undoOffer?.id == offer.id else { return }
+        undoOffer = nil
+        offer.undo()
     }
     private func createAndEditTextFile(_ name: String, pane: Pane) {
         guard !working else { return }
@@ -1375,6 +1493,57 @@ struct ExplorerView: View {
     }
 }
 
+// A change that can be undone for a few seconds from the bar at the bottom.
+struct UndoOffer: Identifiable {
+    static let seconds = 5.0
+    let id = UUID()
+    let text: String
+    var symbol = "arrow.uturn.backward"
+    let undo: @MainActor () -> Void
+    var expire: @MainActor () -> Void = {}
+}
+
+struct UndoBar: View {
+    let offer: UndoOffer
+    let undo: () -> Void
+    var body: some View {
+        HStack {
+            Label(offer.text, systemImage: offer.symbol).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Button("Undo", action: undo).fontWeight(.semibold).accessibilityIdentifier("undo-bar-button")
+        }
+        .font(.footnote)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .seaglassSurface()
+        .padding(.horizontal, 8)
+        .sensoryFeedback(.impact(weight: .light), trigger: offer.id)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("undo-bar")
+    }
+}
+
+// An empty folder or search: a large quiet symbol over the message, like the system's empty screens.
+struct EmptyStateLabel: View {
+    let symbol: String
+    let text: String
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(Seaglass.accent.opacity(0.7))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+        .listRowSeparator(.hidden)
+    }
+}
+
 struct PaneView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -1400,6 +1569,8 @@ struct PaneView: View {
     let comparePanes: () -> Void
     let batchRename: ([Entry]) -> Void
     let send: ([Entry], Pane) -> Void
+    // Rows dropped here from another pane: what they are and the pane they came from.
+    let receive: ([Entry], Pane) -> Void
     let archive: (Entry, Bool, String) -> Void
     let compress: ([Entry], String) -> Void
     let createFile: (String) -> Void
@@ -1407,6 +1578,10 @@ struct PaneView: View {
     let exportSCAD: (Entry, SCADExportFormat) -> Void
     let action: (FileAction) -> Void
     @ObservedObject var favorites = FavoriteLocations.shared
+    @ObservedObject var recents = RecentFiles.shared
+    @ObservedObject var layouts = PaneLayouts.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dropTargeted = false
     @State private var connecting = false
     @State private var prefill: SavedShare?
     @State private var connectingSFTP = false
@@ -1599,7 +1774,7 @@ struct PaneView: View {
 
     @ViewBuilder private var emptyRows: some View {
         if !pane.query.isEmpty {
-            Text("No matches for “\(pane.query)”.").foregroundStyle(.secondary)
+            EmptyStateLabel(symbol: "magnifyingglass", text: "No matches for “\(pane.query)”.")
             Button("Clear search") { pane.query = "" }
         } else if pane.location.isAppFiles {
             locationChoices
@@ -1609,17 +1784,17 @@ struct PaneView: View {
         } else if !pane.rows.isEmpty {
             Button("Show hidden files") { pane.showHidden = true }
         } else if photoLocation {
-            Text("No photos or videos are available to NewExplorer.").foregroundStyle(.secondary)
+            EmptyStateLabel(symbol: "photo.on.rectangle", text: "No photos or videos are available to NewExplorer.")
             if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited { settingsButton }
         } else if currentPlace != nil {
             EmptyView()
         } else if local {
-            Text("No files were returned for this folder. Files may show additional locations.").foregroundStyle(.secondary)
+            EmptyStateLabel(symbol: "folder", text: "No files were returned for this folder. Files may show additional locations.")
             Button("Browse Files locations", systemImage: "externaldrive") { choose(.files) }
                 .accessibilityIdentifier("browse-empty-" + label)
             Button("Open another folder", systemImage: "folder") { choose(.folder) }
         } else {
-            Text("This folder is empty.").foregroundStyle(.secondary)
+            EmptyStateLabel(symbol: "folder", text: "This folder is empty.")
         }
     }
     var body: some View {
@@ -1669,6 +1844,16 @@ struct PaneView: View {
                                 }
                             }
                         }
+                    }
+                    if !recents.items.isEmpty {
+                        Menu("Recent files") {
+                            ForEach(recents.items) { item in
+                                Button(item.name + " · " + item.folder.title) { openRecent(item) }
+                            }
+                            Divider()
+                            Button("Clear recent files", role: .destructive) { recents.clear() }
+                        }
+                        .accessibilityIdentifier("recent-files-" + label)
                     }
                     if !shares.all.isEmpty || !sftpServers.all.isEmpty || !webdavServers.all.isEmpty {
                         Section {
@@ -1734,6 +1919,11 @@ struct PaneView: View {
                               || pane.location.isFileSelection || other.location.isFileSelection || photosTop)
                     .accessibilityIdentifier("compare-panes-" + label)
                     Toggle("Show hidden files", isOn: $pane.showHidden)
+                    Toggle("Grid view", systemImage: "square.grid.3x3", isOn: Binding(
+                        get: { layouts.isGrid(label) },
+                        set: { layouts.setGrid($0, for: label) }
+                    ))
+                    .accessibilityIdentifier("grid-view-" + label)
                     if !photosTop {
                         Menu {
                             ForEach(pane.sortKeys, id: \.self) { key in
@@ -1871,94 +2061,22 @@ struct PaneView: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         if pane.listed.isEmpty && !pane.searching { emptyRows }
-                        ForEach(pane.listed) { row in
-                            HStack {
-                                if pane.selecting && selectable(row) {
-                                    Button { toggle(row.id) } label: {
-                                        Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
-                                    }.accessibilityLabel("Select \(row.name)").buttonStyle(.borderless)
+                        if grid {
+                            // Grid view: rows of cells, so the list still loads only what's in view.
+                            ForEach(gridChunks) { chunk in
+                                HStack(alignment: .top, spacing: 8) {
+                                    ForEach(chunk.rows) { row in cell(row) }
+                                    ForEach(0..<(Self.gridColumns - chunk.rows.count), id: \.self) { _ in
+                                        Color.clear.frame(maxWidth: .infinity)
+                                    }
                                 }
-                                Button {
-                                    if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
-                                } label: {
-                                    HStack {
-                                        if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name) }
-                                        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row)) }
-                                        VStack(alignment: .leading) {
-                                            Text(row.name).foregroundStyle(.primary).lineLimit(2)
-                                            if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
-                                        }
-                                        Spacer()
-                                        if downloading == row.id { ProgressView() }
-                                        else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
-                                        if row.isFolder { Image(systemName: "chevron.right").font(.caption) }
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
+                                .id(chunk.id)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                                .listRowBackground(Color.clear)
                             }
-                            .id(row.id)
-                            .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : 0))
-                            .onAppear { pane.rowAppeared(row.id) }
-                            .onDisappear { pane.rowDisappeared(row.id) }
-                            .contextMenu {
-                                let destinations = sendTargets(for: row)
-                                if destinations.count == 1, let only = destinations.first {
-                                    Button("Send to " + only.pane.location.addressText, systemImage: "paperplane") { send([row], only.pane) }
-                                } else if destinations.count > 1 {
-                                    Menu("Send to", systemImage: "paperplane") {
-                                        ForEach(destinations) { target in
-                                            Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
-                                                send([row], target.pane)
-                                            }
-                                        }
-                                    }
-                                }
-                                if !row.isFolder && selectable(row) && row.placeRole != .unavailable {
-                                    Button("Share", systemImage: "square.and.arrow.up") { share(row) }
-                                }
-                                if row.placeRole != .unavailable {
-                                    Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
-                                }
-                                if canEditText(row) {
-                                    Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
-                                }
-                                if let folder = home(row) {
-                                    Button("Show in folder", systemImage: "folder") { open(folder) }
-                                } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
-                                    if role == .savedFolder || role == .unavailable {
-                                        Button("Rename in list", systemImage: "pencil") {
-                                            if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
-                                        }
-                                        Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
-                                            places.remove(row, from: place)
-                                        }
-                                    }
-                                } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
-                                    Button("Rename", systemImage: "pencil") {
-                                        renaming = row
-                                    }
-                                }
-                                if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-                                    Button("Delete…", systemImage: "trash", role: .destructive) {
-                                        deleteTargets = pane.deleteTargets(forContextRow: row)
-                                    }
-                                }
-                                if writesNext(to: row) {
-                                    if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
-                                        Menu("Export 3D model", systemImage: "cube.transparent") {
-                                            ForEach(SCADExportFormat.allCases) { format in
-                                                Button(format.menuTitle) { exportSCAD(row, format) }
-                                            }
-                                        }
-                                    }
-                                    if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
-                                        Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
-                                    }
-                                    if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
-                                        Button("Extract with password…") { archivePassword = ""; decrypting = row }
-                                    }
-                                    Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
-                                }
-                            }
+                        } else {
+                            ForEach(pane.listed) { row in rowView(row) }
                         }
                         if case .photos(.some) = pane.location, !pane.photosComplete {
                             if pane.query.isEmpty {
@@ -1981,10 +2099,15 @@ struct PaneView: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .refreshable { await pane.reload() }
+                    .animation(Motion.quick(reduceMotion), value: pane.selecting)
+                    .animation(Motion.quick(reduceMotion), value: grid)
+                    .sensoryFeedback(.selection, trigger: pane.marked)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
                     .onDisappear { highlightTask?.cancel() }
                 }
+                .transition(.opacity)
             }
             Divider()
             HStack(spacing: 16) {
@@ -2002,7 +2125,22 @@ struct PaneView: View {
         .background(Seaglass.panel)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.10)).allowsHitTesting(false) }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Seaglass.accent, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
         .padding(.horizontal, 6)
+        // A folder's rows fade in once loaded, instead of appearing all at once.
+        .animation(Motion.quick(reduceMotion), value: pane.busy)
+        // Rows dragged from the other pane are sent here, like Send to.
+        .dropDestination(for: String.self) { tokens, _ in
+            receiveDrop(tokens)
+        } isTargeted: { targeted in
+            dropTargeted = targeted
+        }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active, photoLocation, !pane.busy,
                   pane.message != nil || pane.rows.isEmpty else { return }
@@ -2101,6 +2239,221 @@ struct PaneView: View {
     private func toggle(_ id: String) {
         if !pane.marked.insert(id).inserted { pane.marked.remove(id) }
     }
+
+    // MARK: Rows, grid cells, swipe actions, drag and drop
+
+    static let gridColumns = 3
+    private var grid: Bool { layouts.isGrid(label) }
+    private struct GridChunk: Identifiable {
+        let id: String
+        let rows: [Entry]
+    }
+    private var gridChunks: [GridChunk] {
+        let rows = pane.listed
+        return stride(from: 0, to: rows.count, by: Self.gridColumns).map { start in
+            let part = Array(rows[start..<min(start + Self.gridColumns, rows.count)])
+            return GridChunk(id: part[0].id, rows: part)
+        }
+    }
+    private func marked(_ row: Entry) -> Bool { pane.selecting && pane.marked.contains(row.id) }
+    private func tap(_ row: Entry) {
+        if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
+    }
+    @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
+        if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+    }
+    @ViewBuilder private func rowView(_ row: Entry) -> some View {
+        HStack {
+            if pane.selecting && selectable(row) {
+                Button { toggle(row.id) } label: {
+                    Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .accessibilityLabel("Select \(row.name)").buttonStyle(.borderless)
+                .transition(Motion.bar(reduceMotion, edge: .leading))
+            }
+            Button { tap(row) } label: {
+                HStack(spacing: 12) {
+                    thumbnail(row, side: Thumbnail.rowSide)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.name).foregroundStyle(.primary).lineLimit(2)
+                        if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
+                    }
+                    // The separator lines up with the names, not the thumbnails.
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                    Spacer()
+                    if downloading == row.id { ProgressView() }
+                    else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
+                    if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
+        }
+        .id(row.id)
+        .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
+        .onAppear { pane.rowAppeared(row.id) }
+        .onDisappear { pane.rowDisappeared(row.id) }
+        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
+        .onDrag { dragItem(for: row) }
+    }
+    @ViewBuilder private func cell(_ row: Entry) -> some View {
+        Button { tap(row) } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    thumbnail(row, side: Thumbnail.gridSide)
+                    if pane.selecting && selectable(row) {
+                        Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(pane.marked.contains(row.id) ? Seaglass.accent : Color.white)
+                            .shadow(color: .black.opacity(0.35), radius: 2)
+                            .padding(4)
+                            .contentTransition(.symbolEffect(.replace))
+                            .accessibilityLabel("Select \(row.name)")
+                    }
+                }
+                Text(row.name)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                if downloading == row.id { ProgressView().controlSize(.small) }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(6)
+            .background(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.14 : 0),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("item-" + label + "-" + row.name)
+        .onAppear { pane.rowAppeared(row.id) }
+        .onDisappear { pane.rowDisappeared(row.id) }
+        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .onDrag { dragItem(for: row) }
+    }
+    // The long-press preview: a large thumbnail with the name and details.
+    private func preview(_ row: Entry) -> some View {
+        VStack(spacing: 12) {
+            thumbnail(row, side: 220)
+            VStack(spacing: 2) {
+                Text(row.name).font(.headline).lineLimit(2).multilineTextAlignment(.center)
+                if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        .padding(20)
+        .frame(width: 280)
+    }
+    // Swipe right: send to the other pane. Swipe left: delete (asked first, then undoable) and Info.
+    @ViewBuilder private func swipeSend(_ row: Entry) -> some View {
+        let destinations = sendTargets(for: row)
+        if let target = destinations.first(where: { $0.pane === other }) ?? destinations.first {
+            Button { send([row], target.pane) } label: { Label("Send", systemImage: "paperplane") }
+                .tint(Seaglass.accent)
+        }
+    }
+    @ViewBuilder private func swipeTrailing(_ row: Entry) -> some View {
+        if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
+            Button { deleteTargets = pane.deleteTargets(forContextRow: row) } label: { Label("Delete", systemImage: "trash") }
+                .tint(.red)
+        }
+        if row.placeRole != .unavailable {
+            Button { info = MediaInfo.request(for: row, in: base(row)) } label: { Label("Info", systemImage: "info.circle") }
+                .tint(.gray)
+        }
+    }
+    // Dragging a ticked row takes all ticked rows; otherwise just that row.
+    private func dragItem(for row: Entry) -> NSItemProvider {
+        let rows = (marked(row) ? selectedRows : [row]).filter { selectable($0) && $0.placeRole != .unavailable }
+        let token = PaneDrag.begin(PaneDrag.Payload(items: rows, source: pane, folder: sourceFolder(row), origin: base(row)))
+        return NSItemProvider(object: token as NSString)
+    }
+    private func receiveDrop(_ tokens: [String]) -> Bool {
+        guard let token = tokens.first, let drag = PaneDrag.payload(for: token), drag.source !== pane,
+              !drag.items.isEmpty, pane.message == nil, !pane.busy,
+              SendRule.allows(pane.location, sourceFolder: drag.folder, origin: drag.origin) else { return false }
+        receive(drag.items, drag.source)
+        return true
+    }
+    // Opens a recently viewed file: its folder in this pane, then the file in the viewer.
+    private func openRecent(_ item: RecentFile) {
+        Task {
+            await pane.openFavorite(item.folder)
+            if let row = pane.shown.first(where: { $0.name == item.name && !$0.isFolder }) { activate(row) }
+            else { pane.info = "“\(item.name)” is no longer in \(item.folder.title)." }
+        }
+    }
+    // The long-press menu of a row or grid cell.
+    @ViewBuilder private func menu(for row: Entry) -> some View {
+                let destinations = sendTargets(for: row)
+                if destinations.count == 1, let only = destinations.first {
+                    Button("Send to " + only.pane.location.addressText, systemImage: "paperplane") { send([row], only.pane) }
+                } else if destinations.count > 1 {
+                    Menu("Send to", systemImage: "paperplane") {
+                        ForEach(destinations) { target in
+                            Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
+                                send([row], target.pane)
+                            }
+                        }
+                    }
+                }
+                if !row.isFolder && selectable(row) && row.placeRole != .unavailable {
+                    Button("Share", systemImage: "square.and.arrow.up") { share(row) }
+                }
+                if row.placeRole != .unavailable {
+                    Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
+                }
+                if canEditText(row) {
+                    Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
+                }
+                if let folder = home(row) {
+                    Button("Show in folder", systemImage: "folder") { open(folder) }
+                } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
+                    if role == .savedFolder || role == .unavailable {
+                        Button("Rename in list", systemImage: "pencil") {
+                            if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
+                        }
+                        Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
+                            places.remove(row, from: place)
+                        }
+                    }
+                } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
+                    Button("Rename", systemImage: "pencil") {
+                        renaming = row
+                    }
+                }
+                if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
+                    Button("Delete…", systemImage: "trash", role: .destructive) {
+                        deleteTargets = pane.deleteTargets(forContextRow: row)
+                    }
+                }
+                if writesNext(to: row) {
+                    if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
+                        Menu("Export 3D model", systemImage: "cube.transparent") {
+                            ForEach(SCADExportFormat.allCases) { format in
+                                Button(format.menuTitle) { exportSCAD(row, format) }
+                            }
+                        }
+                    }
+                    if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
+                        Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
+                    }
+                    if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
+                        Button("Extract with password…") { archivePassword = ""; decrypting = row }
+                    }
+                    Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
+                }
+
+    }
+    // The viewer fades and grows in by itself (see ViewerView), so the cover's slide-up is left out.
+    private func present(_ request: ViewerRequest) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { viewing = request }
+    }
     private func activate(_ row: Entry) {
         if let folder = home(row) {
             if row.isFolder { open(folder.subdirectory(row.name)) }
@@ -2109,7 +2462,7 @@ struct PaneView: View {
                 // The viewer swipes through the results found in the exact same folder.
                 let outcome = ViewerOutcome()
                 viewerOutcome = outcome
-                viewing = ViewerRequest(items: siblings.items, start: siblings.start, source: siblings.source, outcome: outcome)
+                present(ViewerRequest(items: siblings.items, start: siblings.start, source: siblings.source, outcome: outcome))
             }
             return
         }
@@ -2123,10 +2476,11 @@ struct PaneView: View {
             openArchive(row, at: url)
         } else if photoLocation || archiveLocation || isShare || isSFTP || isWebDAV || pane.location.fileURL(for: row) != nil {
             // The viewer swipes through the files of this list in the order shown.
+            recents.note(row.name, in: pane)
             let files = pane.shown.filter { !$0.isFolder }
             let outcome = ViewerOutcome()
             viewerOutcome = outcome
-            viewing = ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: pane.location, outcome: outcome)
+            present(ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: pane.location, outcome: outcome))
         } else {
             // Files that can't be previewed here are selected instead.
             pane.selecting = true

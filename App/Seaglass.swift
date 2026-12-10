@@ -33,3 +33,17 @@ private struct SeaglassSurface: ViewModifier {
 extension View {
     func seaglassSurface() -> some View { modifier(SeaglassSurface()) }
 }
+
+// One motion style for the whole app. With Reduce Motion on, things fade instead of moving or bouncing.
+enum Motion {
+    static func spring(_ reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.38, dampingFraction: 0.86)
+    }
+    static func quick(_ reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.25)
+    }
+    // Bars and rows that come and go: slide in from an edge, or only fade with Reduce Motion.
+    static func bar(_ reduceMotion: Bool, edge: Edge = .bottom) -> AnyTransition {
+        reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
+    }
+}

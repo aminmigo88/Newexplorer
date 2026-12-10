@@ -453,8 +453,10 @@ struct TransferBar: View {
                 }
                 Button("Cancel", role: .destructive) { center.cancel() }.accessibilityIdentifier("transfer-cancel")
             }
-            if let fraction = center.fraction { ProgressView(value: fraction) } else { ProgressView().progressViewStyle(.linear) }
-            if !center.detail.isEmpty { Text(center.detail).foregroundStyle(.secondary) }
+            if let fraction = center.fraction {
+                ProgressView(value: fraction).animation(.linear(duration: 0.25), value: fraction)
+            } else { ProgressView().progressViewStyle(.linear) }
+            if !center.detail.isEmpty { Text(center.detail).foregroundStyle(.secondary).monospacedDigit() }
             if !center.timing.isEmpty {
                 Text(center.timing).foregroundStyle(.secondary).monospacedDigit()
                     .accessibilityIdentifier("transfer-timing")

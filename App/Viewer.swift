@@ -352,7 +352,9 @@ final class ViewerModel: ObservableObject {
         scratch = made
         return made
     }
-    func cleanup() {
+    // Stops loading and removes the viewer's temporary files. With a transfer queue, the files are removed only
+    // once the queue is empty, because a Send from the viewer copies the prepared file.
+    func cleanup(deferringRemovalTo transfers: TransferCenter? = nil) {
         closed = true
         for meter in activeMeters.values { meter.cancel() }
         activeMeters.removeAll()
@@ -362,11 +364,14 @@ final class ViewerModel: ObservableObject {
         prepared.removeAll()
         guard let scratch else { return }
         self.scratch = nil
-        Task.detached {
-            for task in pending { _ = try? await task.value }
-            Files.releaseWorkspace(scratch)
-            try? FileManager.default.removeItem(at: scratch)
+        let remove: @MainActor () -> Void = {
+            Task.detached {
+                for task in pending { _ = try? await task.value }
+                Files.releaseWorkspace(scratch)
+                try? FileManager.default.removeItem(at: scratch)
+            }
         }
+        if let transfers { transfers.whenIdle(remove) } else { remove() }
     }
 }
 
@@ -375,8 +380,8 @@ struct SharedFile: Identifiable {
     let url: URL
 }
 
-// Full-screen viewer: swipe for the next or previous file, swipe in from the left edge to go back to the folder,
-// Info, Edit, Share, and Send to the other pane.
+// Full-screen viewer: swipe for the next or previous file, swipe in from the left edge (or pull a photo down)
+// to go back to the folder, tap a photo to hide or show the bars, Info, Edit, Share, and Send to the other pane.
 struct ViewerView: View {
     @StateObject private var model: ViewerModel
     @ObservedObject private var other: Pane
@@ -390,6 +395,13 @@ struct ViewerView: View {
     @State private var sharing: SharedFile?
     @State private var preparingShare = false
     @State private var editing: TextEditorRequest?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // Bars hidden by a tap on a photo; the viewer follows the finger during a back swipe or pull-down.
+    @State private var chromeHidden = false
+    @State private var dragOffset = CGSize.zero
+    @State private var shown = false
+    @State private var leaving = false
+    @State private var size = CGSize.zero
 
     init(request: ViewerRequest, other: Pane, transfers: TransferCenter) {
         _model = StateObject(wrappedValue: ViewerModel(request))
@@ -404,7 +416,10 @@ struct ViewerView: View {
 
     var body: some View {
         NavigationStack {
-            PagerView(count: model.items.count, index: $model.index, page: model.page, close: { dismiss() })
+            PagerView(count: model.items.count, index: $model.index, page: model.page, close: { leave() },
+                      drag: { follow($0) }, toggleChrome: {
+                          withAnimation(Motion.quick(reduceMotion)) { chromeHidden.toggle() }
+                      })
                 .id(model.revision)
                 .navigationTitle(entry.name)
                 .navigationBarTitleDisplayMode(.inline)
@@ -438,14 +453,56 @@ struct ViewerView: View {
                         }.disabled(preparingShare).accessibilityLabel("Share").accessibilityIdentifier("viewer-share")
                     }
                 }
-                .safeAreaInset(edge: .bottom) { bottomBar }
+                .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
+                .safeAreaInset(edge: .bottom) {
+                    if !chromeHidden { bottomBar.transition(Motion.bar(reduceMotion)) }
+                }
         }
+        .background(Color(uiColor: .systemBackground))
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear { size = geometry.size }
+                    .onChange(of: geometry.size) { _, new in size = new }
+            }
+        }
+        .offset(dragOffset)
+        .opacity(shown ? 1 : 0)
+        .scaleEffect(shown || reduceMotion ? 1 : 0.96)
+        .statusBarHidden(chromeHidden)
+        .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
+        .presentationBackground(.clear)
+        .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
         .onChange(of: model.index) { _, _ in problem = nil }
         .conflictQuestion(transfers)
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
         .sheet(item: $sharing) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
-        .onDisappear { model.cleanup() }
+        .onDisappear { model.cleanup(deferringRemovalTo: transfers) }
+    }
+
+    // The viewer moves with the finger; nil means the swipe was let go short of closing, so it springs back.
+    private func follow(_ offset: CGSize?) {
+        guard !leaving else { return }
+        if let offset { dragOffset = offset }
+        else { withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero } }
+    }
+    // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes.
+    private func leave() {
+        guard !leaving else { return }
+        leaving = true
+        let exit: CGSize
+        if reduceMotion { exit = dragOffset }
+        else if dragOffset.height > dragOffset.width { exit = CGSize(width: 0, height: max(size.height, 400)) }
+        else { exit = CGSize(width: max(size.width, 400), height: 0) }
+        withAnimation(Motion.quick(reduceMotion)) {
+            dragOffset = exit
+            shown = false
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { dismiss() }
+        }
     }
 
     @ViewBuilder private var bottomBar: some View {
@@ -466,11 +523,13 @@ struct ViewerView: View {
                               systemImage: done ? "checkmark.circle.fill" : "paperplane.fill")
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
+                            .contentTransition(.symbolEffect(.replace))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(done || pending || other.busy)
                     .accessibilityIdentifier("viewer-send")
+                    .sensoryFeedback(.success, trigger: done)
                 }
             }
             .padding(.horizontal, 16)
@@ -482,12 +541,13 @@ struct ViewerView: View {
     private func send() {
         let current = entry
         guard !pendingSends.contains(current.id), !sent.contains(current.id) else { return }
-        // Queue the durable original location, never a viewer-owned scratch file.
-        let item = current, origin = model.source
+        // A photo or file the viewer already loaded is sent from that copy, so it isn't downloaded or exported
+        // again. The viewer's temporary files stay until the transfer queue is empty (see cleanup).
+        let source = model.sendSource(for: current)
         pendingSends.insert(current.id)
         let target = other
         problem = nil
-        transfers.start([item], from: origin, to: target.location, move: false) { report in
+        transfers.start([source.entry], from: source.from, to: target.location, move: false) { report in
             pendingSends.remove(current.id)
             if report.done > 0 { sent.insert(current.id) }
             if let failure = report.failure { problem = failure }
@@ -513,6 +573,10 @@ struct PagerView: UIViewControllerRepresentable {
     @Binding var index: Int
     let page: @MainActor (Int) -> PageController
     var close: () -> Void = {}
+    // The viewer's offset while a back swipe or pull-down is under way; nil when it was let go short of closing.
+    var drag: (CGSize?) -> Void = { _ in }
+    // A single tap on a photo hides or shows the bars.
+    var toggleChrome: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIViewController(context: Context) -> UIPageViewController {
@@ -541,12 +605,26 @@ struct PagerView: UIViewControllerRepresentable {
             swipe.delegate = self
             pager.view.addGestureRecognizer(swipe)
         }
+        // The viewer follows the finger, with a light tap when the swipe has gone far enough to close.
+        private let feedback = ThresholdFeedback()
         @objc func backSwipe(_ swipe: UIScreenEdgePanGestureRecognizer) {
-            guard swipe.state == .ended, let view = swipe.view else { return }
-            finishBackSwipe(distance: swipe.translation(in: view).x, speed: swipe.velocity(in: view).x, width: view.bounds.width)
+            guard let view = swipe.view else { return }
+            let distance = swipe.translation(in: view).x
+            switch swipe.state {
+            case .began, .changed:
+                parent.drag(CGSize(width: max(0, distance), height: 0))
+                feedback.update(Self.closesOnBackSwipe(distance: distance, speed: 0, width: view.bounds.width))
+            case .ended:
+                feedback.reset()
+                finishBackSwipe(distance: distance, speed: swipe.velocity(in: view).x, width: view.bounds.width)
+            default:
+                feedback.reset()
+                parent.drag(nil)
+            }
         }
         func finishBackSwipe(distance: CGFloat, speed: CGFloat, width: CGFloat) {
             if Self.closesOnBackSwipe(distance: distance, speed: speed, width: width) { parent.close() }
+            else { parent.drag(nil) }
         }
         // Far enough (a third of the width, at most 120 points), or a quick flick that clearly moved inwards.
         nonisolated static func closesOnBackSwipe(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
@@ -566,6 +644,8 @@ struct PagerView: UIViewControllerRepresentable {
             let page = parent.page(index)
             page.count = parent.count
             page.close = { [weak self] in self?.parent.close() }
+            page.drag = { [weak self] offset in self?.parent.drag(offset) }
+            page.toggleChrome = { [weak self] in self?.parent.toggleChrome() }
             page.step = { [weak self, weak pager] delta in
                 guard let self, let pager else { return }
                 self.go(delta, in: pager)
@@ -621,6 +701,8 @@ final class PageController: UIViewController {
     var count = 1
     var step: ((Int) -> Void)?
     var close: (() -> Void)?
+    var drag: ((CGSize?) -> Void)?
+    var toggleChrome: (() -> Void)?
     private let cancelWhenHidden: Bool
     private let load: () async -> PageContent
     private var task: Task<Void, Never>?
@@ -688,6 +770,8 @@ final class PageController: UIViewController {
         case let .image(image):
             let imageController = ZoomImageController(image: image)
             imageController.close = { [weak self] in self?.close?() }
+            imageController.drag = { [weak self] offset in self?.drag?(offset) }
+            imageController.toggleChrome = { [weak self] in self?.toggleChrome?() }
             embed(imageController)
         case let .drawing(drawing, folder):
             embed(DXFViewController(drawing: drawing, folder: folder))
@@ -739,11 +823,16 @@ final class QuickLookSource: NSObject, QLPreviewControllerDataSource {
 }
 
 // A photo that fits the screen, zooms with two fingers and double-tap, and pages when not zoomed.
-final class ZoomImageController: UIViewController, UIScrollViewDelegate {
+// A single tap hides or shows the viewer's bars; pulling the photo down (when not zoomed) goes back to the folder.
+final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let scroll = UIScrollView()
     private let imageView: UIImageView
     private var laidOutSize = CGSize.zero
+    private let feedback = ThresholdFeedback()
+    private var pullDown: UIPanGestureRecognizer?
     var close: (() -> Void)?
+    var drag: ((CGSize?) -> Void)?
+    var toggleChrome: (() -> Void)?
 
     init(image: UIImage) {
         imageView = UIImageView(image: image)
@@ -766,9 +855,13 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
-        let outsideTap = UITapGestureRecognizer(target: self, action: #selector(closeIfOutside(_:)))
-        outsideTap.require(toFail: doubleTap)
-        scroll.addGestureRecognizer(outsideTap)
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        singleTap.require(toFail: doubleTap)
+        scroll.addGestureRecognizer(singleTap)
+        let pull = UIPanGestureRecognizer(target: self, action: #selector(pulled(_:)))
+        pull.delegate = self
+        scroll.addGestureRecognizer(pull)
+        pullDown = pull
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -797,9 +890,43 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
         let y = max(0, (bounds.height - content.height) / 2)
         scroll.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
     }
-    @objc private func closeIfOutside(_ gesture: UITapGestureRecognizer) {
-        guard !imageView.bounds.contains(gesture.location(in: imageView)) else { return }
-        close?()
+    // Build 42 closed the viewer on a tap beside the photo, which was easy to do by accident.
+    @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+        toggleChrome?()
+    }
+    @objc private func pulled(_ pan: UIPanGestureRecognizer) {
+        let distance = pan.translation(in: view).y
+        switch pan.state {
+        case .began, .changed:
+            drag?(CGSize(width: 0, height: max(0, distance)))
+            feedback.update(Self.closesOnPullDown(distance: distance, speed: 0, height: view.bounds.height))
+        case .ended:
+            feedback.reset()
+            if Self.closesOnPullDown(distance: distance, speed: pan.velocity(in: view).y, height: view.bounds.height) { close?() }
+            else { drag?(nil) }
+        default:
+            feedback.reset()
+            drag?(nil)
+        }
+    }
+    // Starts only for a mostly downward drag on a photo that isn't zoomed in.
+    nonisolated static func beginsPullDown(velocity: CGPoint, zoomedIn: Bool) -> Bool {
+        !zoomedIn && velocity.y > 0 && velocity.y > abs(velocity.x) * 1.5
+    }
+    // Far enough (a quarter of the height, at most 140 points), or a quick flick downwards.
+    nonisolated static func closesOnPullDown(distance: CGFloat, speed: CGFloat, height: CGFloat) -> Bool {
+        guard distance > 0, height > 0 else { return false }
+        return distance >= min(140, height / 4) || (speed >= 800 && distance >= 40)
+    }
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pull = pullDown, gestureRecognizer === pull else { return true }
+        return Self.beginsPullDown(velocity: pull.velocity(in: view), zoomedIn: scroll.zoomScale > scroll.minimumZoomScale + 0.01)
+    }
+    // The page swipe waits until a pull-down has failed, which happens at once for a sideways swipe.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pull = pullDown, gestureRecognizer === pull, let other = otherGestureRecognizer.view else { return false }
+        return other is UIScrollView && other !== scroll
     }
     @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
         if scroll.zoomScale > 1 {
@@ -811,6 +938,17 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate {
                                    width: size.width, height: size.height), animated: true)
         }
     }
+}
+
+// A light tap when a swipe crosses the point where letting go closes the viewer.
+@MainActor final class ThresholdFeedback {
+    private let generator = UIImpactFeedbackGenerator(style: .light)
+    private var past = false
+    func update(_ isPast: Bool) {
+        if isPast && !past { generator.impactOccurred() }
+        past = isPast
+    }
+    func reset() { past = false }
 }
 
 struct ActivityView: UIViewControllerRepresentable {

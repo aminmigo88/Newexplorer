@@ -74,7 +74,10 @@ struct BackgroundOpBar: View {
             ProgressView().progressViewStyle(.linear)
         }
         .font(.footnote)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .seaglassSurface()
+        .padding(.horizontal, 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("background-op-bar")
     }

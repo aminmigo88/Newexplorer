@@ -612,8 +612,17 @@ struct USBPCTransferBar: View {
     let snapshot: USBPCTransferSnapshot
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).font(.caption.weight(.semibold)).lineLimit(1)
-            if let fraction = snapshot.fraction { ProgressView(value: fraction).tint(.teal) }
+            Label {
+                Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
+            } icon: {
+                Image(systemName: "cable.connector")
+                    .foregroundStyle(Seaglass.accent)
+                    .symbolEffect(.pulse, isActive: snapshot.active)
+            }
+            .font(.caption.weight(.semibold))
+            if let fraction = snapshot.fraction {
+                ProgressView(value: fraction).tint(Seaglass.accent).animation(.linear(duration: 0.25), value: fraction)
+            }
             else if snapshot.active { ProgressView().controlSize(.small) }
             let bytes = ByteCountFormatter.string(fromByteCount: snapshot.bytes, countStyle: .file)
             let total = snapshot.total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
@@ -623,6 +632,8 @@ struct USBPCTransferBar: View {
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
+        .seaglassSurface()
+        .padding(.horizontal, 8)
         .accessibilityIdentifier("usb-pc-transfer")
     }
 }
@@ -685,6 +696,16 @@ private final class USBIncomingUpload: @unchecked Sendable {
     }
     func finish(success: Bool) {
         lock.withLock { state = success ? "done" : cancelled ? "cancelled" : "failed" }
+    }
+}
+
+// How a staged upload from the PC ends when it can't be kept: a cancel from the PC is 409, a broken stream 400.
+enum USBUploadOutcome {
+    struct Failure: Equatable { let status: Int; let reason: String; let body: String }
+    static func failure(cancelled: Bool, written: Bool, synced: Bool) -> Failure? {
+        if cancelled { return Failure(status: 409, reason: "Conflict", body: "Upload cancelled.") }
+        if !written || !synced { return Failure(status: 400, reason: "Bad Request", body: "Incomplete upload stream.") }
+        return nil
     }
 }
 
@@ -815,7 +836,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.42"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.43"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -1436,9 +1457,10 @@ private final class USBHTTPServer: @unchecked Sendable {
             })
             let syncOk = Darwin.fsync(outFD) == 0
             Darwin.close(outFD)
-            guard writeOk, syncOk, upload?.isCancelled != true else {
+            if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk) {
+                // Nothing is kept. A cancel from the PC is reported as a cancel, not as a broken upload.
                 try? Files.fm.removeItem(at: stageURL)
-                sendText(fd: fd, status: 400, reason: "Bad Request", body: "Incomplete upload stream.")
+                sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
                 return
             }
 
