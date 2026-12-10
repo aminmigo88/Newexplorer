@@ -17,6 +17,27 @@
 
 ## Current work
 
+### Build 43 (1.0.43) — premium look, gestures and features (`dev/build43-premium`, based on `cdbba93`)
+
+Approved by Amine on 10 Dec 2026 after the build 42 review: all review fixes, gestures and animations, the premium-look points, features 1 to 8, and the app icon on the Companion. No PR and no merge until Amine decides.
+
+Commits:
+- `f7bca65`: version 1.0.43 everywhere (project, packaging asserts, workflow artifacts); Companion icon embedded in the .exe (`Companion/build.rs`, `assets/companion.rc`, `embed-resource`), used for the tray and the window; WebView2 data under `%LOCALAPPDATA%\NewExplorer Companion\WebView2`; the dashboard treats 409 after Cancel as cancelled.
+- `54b3a8c`: `USBUploadOutcome` (409 for a cancelled PC upload, 400 for a broken stream); viewer pull-down close, tap to hide bars, interactive back swipe with haptic, Send copies the loaded file and cleanup waits for the queue; row swipe actions, pull to refresh, context-menu preview, Delete with 5 s Undo, Rename undo; grid view per pane (`PaneLayouts`), Recent files (`RecentFiles`, 15), pane-to-pane drag (`PaneDrag` token), Shortcuts action for favorites (`App/Shortcuts.swift`); `Motion` helpers honour Reduce Motion; `Thumbnail` sizes 44/96 with size in the cache key. Tests: `Tests/Build43Tests.swift`.
+- `2fbb5c1` (feature 6, separate so it can be dropped): `NewexplorerTransferActivity` WidgetKit extension (`Widget/`), shared `Shared/TransferActivityAttributes.swift`, `App/TransferLiveActivity.swift` paced to one update a second; `NSSupportsLiveActivities`; `package_ipa.py` checks the embedded appex. Tests: `Tests/Build43LiveActivityTests.swift`.
+
+Decisions:
+- The Close button still dismisses the viewer directly (UI tests depend on it); swipe and pull-down close animate the viewer off screen first.
+- Delete keeps its confirmation, then hides the rows for 5 s with Undo; leaving the app runs the pending delete. Moves have no undo.
+- The viewer opens with a fade and scale, not the iOS 18 zoom transition, because the app targets iOS 17.
+- The Live Activity isn't started while iOS 26's continued-processing task holds the transfer, to avoid two progress views.
+- Signing: the extension's bundle ID is `<BUNDLE_ID>.transferactivity`. A re-signing tool must sign the appex too; if it can't, drop `2fbb5c1`.
+
+Open:
+- CI on all three commits (no local Swift toolchain here; the Swift download was blocked).
+- On an iPhone: drag between panes, pull-down close, context-menu preview, Live Activity on the Lock Screen and Dynamic Island, Shortcuts action.
+- Companion icon in the tray and title bar on Windows.
+
 ### Build 42 (1.0.42) — development in progress (`dev/build42-companion`, based on `ddd7923`)
 
 - Build 41 remains unchanged. Work session edits were not pushed; the branch initially pointed at the same base.
