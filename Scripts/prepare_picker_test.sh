@@ -6,6 +6,8 @@ device="$2"
 fixture="$RUNNER_TEMP/PickerFixture.app"
 bundle="com.example.newexplorer-picker-fixture"
 cp -R "$source_app" "$fixture"
+# The copy only needs a Documents folder; its Live Activity extension would keep the app ID and fail the install.
+rm -rf "$fixture/PlugIns"
 plist="$fixture/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Folder Test Source" "$plist"
