@@ -1320,10 +1320,13 @@ async function runSaveQueue() {
         renderTransfer();
         const dest = job.path === '/' ? '/' + file.name : job.path + '/' + file.name;
         const res = await apiIphone('/_nx_usb/files/upload?root=' + encodeURIComponent(job.root) + '&path=' + encodeURIComponent(dest) + '&overwrite=1&job=' + encodeURIComponent(activeUploadId) + '&index=' + (done+1) + '&count=' + job.items.length, {method:'PUT', body:file});
+        // A cancel from this window ends the batch quietly; the iPhone answers 409 and keeps nothing of that file.
+        if (!res.ok && res.status === 409 && stopUploadBatch) break;
         if (!res.ok) throw new Error(await res.text());
         done++;
       }
-      toast('Uploaded ' + done + '/' + job.items.length + ' file(s).');
+      toast(stopUploadBatch ? 'Upload cancelled after ' + done + '/' + job.items.length + ' file(s).'
+                            : 'Uploaded ' + done + '/' + job.items.length + ' file(s).');
       if (state.activeRoot === job.root && state.filePath === job.path) await loadFiles(job.path);
       return;
     }
@@ -1353,8 +1356,9 @@ $('transferCancelBtn').onclick = async () => {
   if (!id) return;
   $('transferCancelBtn').disabled = true;
   try {
+    // Set before asking, so the upload that the iPhone stops reads as cancelled, not failed.
+    if (activeUploadId) stopUploadBatch = true;
     const res = activeUploadId ? await apiIphone('/_nx_usb/upload-cancel?job=' + encodeURIComponent(activeUploadId), {method:'POST'}) : await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
-    if (res.ok && activeUploadId) stopUploadBatch = true;
     if (!res.ok) toast(await res.text());
   } catch (error) { toast(error.message); }
   await pollTransfer();

@@ -1,0 +1,2 @@
+// The NewExplorer app icon: the .exe in File Explorer, the tray and the window title bar load it as resource 1.
+1 ICON "newexplorer.ico"

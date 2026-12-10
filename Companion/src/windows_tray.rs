@@ -44,6 +44,20 @@ mod win {
     const TPM_LEFTALIGN: u32 = 0x0000;
 
     const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+    // The NewExplorer icon that build.rs puts into the .exe (assets/companion.rc).
+    const APP_ICON: *const u16 = 1 as *const u16;
+    const IMAGE_ICON: u32 = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+
+    /// The app icon at the system's large or small size, or Windows' generic icon if the resource is missing.
+    unsafe fn app_icon(instance: Hinstance, small: bool) -> Hicon {
+        let (cx, cy) = if small { (SM_CXSMICON, SM_CYSMICON) } else { (SM_CXICON, SM_CYICON) };
+        let icon = LoadImageW(instance, APP_ICON, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), 0);
+        if icon != 0 { icon as Hicon } else { LoadIconW(0, IDI_APPLICATION) }
+    }
 
     const CMD_OPEN: usize = 1001;
     const CMD_AUTOSTART: usize = 1002;
@@ -131,6 +145,8 @@ mod win {
         fn PostQuitMessage(exit_code: i32);
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn LoadIconW(instance: Hinstance, name: *const u16) -> Hicon;
+        fn LoadImageW(instance: Hinstance, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(menu: Hmenu, flags: u32, id: usize, text: *const u16) -> i32;
         fn TrackPopupMenu(
@@ -290,7 +306,7 @@ mod win {
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hinst,
-                h_icon: LoadIconW(0, IDI_APPLICATION),
+                h_icon: app_icon(hinst, false),
                 h_cursor: 0,
                 hbr_background: 0,
                 lpsz_menu_name: ptr::null(),
@@ -328,7 +344,7 @@ mod win {
                 u_id: 1,
                 u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 u_callback_message: WM_TRAYICON,
-                h_icon: LoadIconW(0, IDI_APPLICATION),
+                h_icon: app_icon(GetModuleHandleW(ptr::null()), true),
                 sz_tip: tip,
                 dw_state: 0,
                 dw_state_mask: 0,
