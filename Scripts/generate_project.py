@@ -62,15 +62,29 @@ app_cxx_flags='-O2 -DMANIFOLD_CROSS_SECTION -DMANIFOLD_PAR=-1 -I$(SRCROOT)/Vendo
 vendor_cxx_flags='-O2 -DMANIFOLD_CROSS_SECTION -DMANIFOLD_PAR=-1 -Wno-shorten-64-to-32 -Wno-unused-parameter -I$(SRCROOT)/Vendor/manifold/include -I$(SRCROOT)/Vendor/manifold/src -I$(SRCROOT)/Vendor/Clipper2/CPP/Clipper2Lib/include'
 products=[]; groups=[]
 targets = [('Newexplorer','App','.app','application'),('NewexplorerTests','Tests','.xctest','bundle.unit-test'),
-           ('NewexplorerUITests','UITests','.xctest','bundle.ui-testing')]
+           ('NewexplorerUITests','UITests','.xctest','bundle.ui-testing'),
+           # The Live Activity (Lock Screen and Dynamic Island) for copies and moves; the app embeds it in PlugIns.
+           ('NewexplorerTransferActivity','Widget','.appex','app-extension')]
+widget_target='NewexplorerTransferActivity'
+# Files in Shared/ are compiled into both the app and the widget extension.
+shared_files=[]
+for f in sorted((p/'Shared').glob('*.swift')):
+    shared_files.append((f.name,obj('Shared/'+f.name,'PBXFileReference',lastKnownFileType='sourcecode.swift',path=f.name,sourceTree='<group>')))
+groups.append(group('Shared',[ref for _,ref in shared_files],path='Shared'))
 for target,folder,ext,typ in targets:
     app=folder=='App'
-    prod=obj(target+'prod','PBXFileReference',explicitFileType='wrapper.application' if app else 'wrapper.cfbundle',path=target+ext,sourceTree='BUILT_PRODUCTS_DIR')
+    widget=folder=='Widget'
+    prod=obj(target+'prod','PBXFileReference',explicitFileType='wrapper.application' if app else 'wrapper.app-extension' if widget else 'wrapper.cfbundle',path=target+ext,sourceTree='BUILT_PRODUCTS_DIR')
     products.append(prod)
     files=[]; builds=[]
     for f in sorted((p/folder).glob('*.swift')):
         files.append(obj(f.name,'PBXFileReference',lastKnownFileType='sourcecode.swift',path=f.name,sourceTree='<group>'))
         builds.append(obj(f.name+'build','PBXBuildFile',fileRef=files[-1]))
+    if app or widget:
+        for name,ref in shared_files:
+            builds.append(obj(target+':Shared/'+name+'build','PBXBuildFile',fileRef=ref))
+    if widget:
+        files.append(obj('Widget/Info.plist','PBXFileReference',lastKnownFileType='text.plist.xml',path='Info.plist',sourceTree='<group>'))
     if app:
         # C++ files see the Open CASCADE and Manifold headers; Swift and the rest of the app don't.
         for f in sorted((p/folder).glob('*.cpp')):
@@ -98,7 +112,7 @@ for target,folder,ext,typ in targets:
     resourcePhase = obj(target+"resources", "PBXResourcesBuildPhase", buildActionMask=2147483647, files=resources, runOnlyForDeploymentPostprocessing=0)
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
-    suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests'}[folder]
+    suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests', 'Widget': '.transferactivity'}[folder]
     build_number = '43'
     marketing_version = f'1.0.{build_number}'
     cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':marketing_version,'CURRENT_PROJECT_VERSION':build_number}
@@ -107,12 +121,21 @@ for target,folder,ext,typ in targets:
     if app:
         embed=obj("SMBEmbedBuild","PBXBuildFile",productRef=ID("AMSMB2prod"),settings={"ATTRIBUTES":["CodeSignOnCopy","RemoveHeadersOnCopy"]})
         phases.append(obj("embed","PBXCopyFilesBuildPhase",buildActionMask=2147483647,dstPath="",dstSubfolderSpec=10,files=[embed],name="Embed Frameworks",runOnlyForDeploymentPostprocessing=0))
+        appex=obj("WidgetEmbedBuild","PBXBuildFile",fileRef=ID(widget_target+'prod'),settings={"ATTRIBUTES":["RemoveHeadersOnCopy"]})
+        phases.append(obj("embedExtensions","PBXCopyFilesBuildPhase",buildActionMask=2147483647,dstPath="",dstSubfolderSpec=13,files=[appex],name="Embed Foundation Extensions",runOnlyForDeploymentPostprocessing=0))
+        widget_proxy=obj('WidgetProxy','PBXContainerItemProxy',containerPortal=ID('project'),proxyType=1,remoteGlobalIDString=ID(widget_target),remoteInfo=widget_target)
+        deps=[obj('WidgetDep','PBXTargetDependency',target=ID(widget_target),targetProxy=widget_proxy)]
+        cfg.update(INFOPLIST_KEY_NSSupportsLiveActivities='YES')
         cfg.update(ASSETCATALOG_COMPILER_APPICON_NAME="AppIcon", INFOPLIST_FILE="App/Info.plist")
         cfg.update({'SWIFT_OBJC_BRIDGING_HEADER':'App/Newexplorer-Bridging-Header.h','CLANG_CXX_LANGUAGE_STANDARD':'c++17',
                     'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]':['$(inherited)','$(SRCROOT)/Vendor/occt/iphoneos/lib','$(SRCROOT)/Vendor/rust-smb/iphoneos/lib'],
                     'LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]':['$(inherited)','$(SRCROOT)/Vendor/occt/iphonesimulator/lib','$(SRCROOT)/Vendor/rust-smb/iphonesimulator/lib'],
                     'OTHER_LDFLAGS':['$(inherited)']+['-l'+tk for tk in occt]+['-lnx_smb_rust','-lc++'],'DEAD_CODE_STRIPPING':'YES'})
         cfg.update(INFOPLIST_KEY_CFBundleDisplayName='NewExplorer',INFOPLIST_KEY_UILaunchScreen_Generation='YES',INFOPLIST_KEY_UIApplicationSceneManifest_Generation='YES',INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone='UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight',INFOPLIST_KEY_NSPhotoLibraryUsageDescription='Browse and copy the photos and videos you choose.',INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription='Save the pictures and videos you paste into Photos.',INFOPLIST_KEY_NSLocalNetworkUsageDescription='Find computers and drives that share files on your Wi-Fi, and connect to the share you choose.',INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace='YES')
+    elif widget:
+        cfg.update(INFOPLIST_FILE='Widget/Info.plist',INFOPLIST_KEY_CFBundleDisplayName='NewExplorer Transfers',SKIP_INSTALL='YES',
+                   APPLICATION_EXTENSION_API_ONLY='YES',
+                   LD_RUNPATH_SEARCH_PATHS=['$(inherited)','@executable_path/Frameworks','@executable_path/../../Frameworks'])
     else:
         if folder == 'UITests':
             cfg.update(TEST_TARGET_NAME='Newexplorer')

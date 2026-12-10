@@ -42,6 +42,17 @@ check_dependencies(smb)
 assert (app / "Assets.car").exists()
 for key in ["NSPhotoLibraryUsageDescription", "NSPhotoLibraryAddUsageDescription", "NSLocalNetworkUsageDescription"]:
     assert info[key]
+# The Live Activity for copies and moves: a WidgetKit extension in PlugIns with the app's version, and the
+# app must say it supports Live Activities.
+assert info.get("NSSupportsLiveActivities") is True, "The app doesn't declare Live Activities"
+appex = app / "PlugIns/NewexplorerTransferActivity.appex"
+assert appex.exists(), "The Live Activity extension is not embedded"
+appex_info = plistlib.loads((appex / "Info.plist").read_bytes())
+assert appex_info["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.widgetkit-extension"
+assert appex_info["CFBundleIdentifier"] == info["CFBundleIdentifier"] + ".transferactivity"
+assert appex_info["CFBundleShortVersionString"] == info["CFBundleShortVersionString"]
+assert appex_info["CFBundleVersion"] == info["CFBundleVersion"]
+check_dependencies(appex / appex_info["CFBundleExecutable"])
 # Copies keep running outside the app (BGContinuedProcessingTask) only when this identifier is permitted.
 assert f"{info['CFBundleIdentifier']}.transfer.*" in info["BGTaskSchedulerPermittedIdentifiers"]
 
@@ -74,6 +85,7 @@ subprocess.run(["ditto", "-c", "-k", "--keepParent", str(payload), str(ipa)], ch
 with zipfile.ZipFile(ipa) as archive:
     assert archive.testzip() is None
     assert "Payload/Newexplorer.app/Newexplorer" in archive.namelist()
+    assert "Payload/Newexplorer.app/PlugIns/NewexplorerTransferActivity.appex/NewexplorerTransferActivity" in archive.namelist()
     assert archive.read("Payload/Newexplorer.app/newexplorer-companion.exe") == exe
 digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
 (output / "SHA256.txt").write_text(f"{digest}  {ipa.name}\n")

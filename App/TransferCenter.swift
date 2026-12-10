@@ -281,6 +281,7 @@ final class TransferCenter: ObservableObject {
         companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
         // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
         BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel(origin: .system) }
+        TransferLiveActivity.shared.begin(verb: verb, title: items.count == 1 ? "\(verb) \(items[0].name)" : "\(verb) \(items.count) items")
         Task {
             defer { ScreenWakeLock.shared.release(wakeToken) }
             var report = Report()
@@ -348,6 +349,9 @@ final class TransferCenter: ObservableObject {
             if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
             if !running {
                 BackgroundTransfer.shared.end(success: report.failure == nil && !report.cancelled && !report.stopped)
+                TransferLiveActivity.shared.end(title: items.count == 1 ? items[0].name : "\(items.count) items",
+                                                outcome: TransferLiveActivity.outcome(cancelled: report.cancelled || report.stopped,
+                                                                                      failed: report.failure != nil))
                 let actions = idleActions
                 idleActions.removeAll()
                 actions.forEach { $0() }
@@ -433,6 +437,7 @@ final class TransferCenter: ObservableObject {
         companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil ? "paused" : "copying")
         BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
                                          fraction: fraction)
+        TransferLiveActivity.shared.update(title: title, detail: detail, timing: timing, fraction: fraction)
     }
 }
 
