@@ -17,6 +17,20 @@
 
 ## Current work
 
+### Build 46 (1.0.46) — outline shading, springy tab and pane moves with haptics, bigger globe (`dev/build46`, based on `d2ec484`)
+
+Approved by Amine on 11 Dec 2026 after trying build 45. No PR and no merge until Amine decides.
+
+What changed:
+- `Model3DViewController`: SSAO removed (it made patchy shade on flat faces). Lit model materials carry a `.surface` shader (`depthShadeShader`) that darkens faces behind the model's middle by up to `depthShade` (0.28), using `nxShadeRadius`. `applySectionUniforms` now adds and removes only the `.fragment` cut and keeps other shader steps.
+- `App/ModelOutline.swift`: welds each part's surfaces (one millionth of the model's size), turns triangles to agree with their neighbours and outward (signed volume per piece), gives sharp-edge lines (fold over 30°, open or shared by more than two triangles) and area-weighted smooth normals. Built off the main thread for models up to `ModelOutline.maxTriangles` (300,000). Added per part as `outline-edges` (lines pulled a hair toward the camera by `edgeLiftShader`) and `outline-hull` (inverted hull, front faces culled, grown along normals by `nxOutline` × camera distance), both `categoryBitMask` `outlineMask` (4), so picking and measuring (mask 1) skip them and the selection tint leaves them dark.
+- `ExplorerView` (Browser.swift): one ZStack lays out A, B and the tab panes with `ExplorerView.paneFrame` (tabs off left or right; two panes side by side when wide, otherwise one above the other), animated with `Motion.bouncy` (spring 0.5 s, damping 0.68; ease when Reduce Motion is on) for `activeTab` and `tabMode`, with `sensoryFeedback` impacts on both. The `matchedGeometryEffect` from build 45 is gone. Still offset only for hidden panes.
+- Globe: `Model3DViewController.globeSize` 108 (was 72), `globeInset` 12. The `CADInspector` tool bar's centre constraint is now high priority, not required, with the tool bar kept left of the globe and right of the safe-area leading edge; the measure and section panels sit `CADInspector.aboveToolbar` (34) above the tool bar.
+- Tests: `Tests/Build46Tests.swift`; the Build35 section-cut test now checks the `.fragment` step only.
+
+Open:
+- On an iPhone: the outline and edge lines on real STL and STEP parts (especially the sun shield), the tab and pane bounce and haptics, the globe and tool bar layout.
+
 ### Build 45 (1.0.45) — pane and tab animation, model shading, draggable globe, Circle/Face fixes, Edge mode (`dev/build45`, based on `1a0eef4`)
 
 Approved by Amine on 11 Dec 2026 after trying build 44. No PR and no merge until Amine decides.

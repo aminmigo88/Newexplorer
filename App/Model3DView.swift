@@ -110,6 +110,40 @@ final class Model3DViewController: UIViewController {
             if (coord > nxClipPos) { discard_fragment(); }
         }
         """
+    /// Faces farther from the camera than the middle of the model are a little darker, so parts in
+    /// front stand out from the parts behind them, even when they face the same way.
+    private static let depthShadeShader = """
+        uniform float nxShadeRadius;
+        #pragma body
+        if (nxShadeRadius > 0.0) {
+            float middle = -(scn_frame.viewTransform * float4(0.0, 0.0, 0.0, 1.0)).z;
+            float behind = clamp(((-_surface.position.z) - middle) / nxShadeRadius, -1.0, 1.0) * 0.5 + 0.5;
+            float shade = 1.0 - \(depthShade) * behind;
+            _surface.diffuse.rgb *= shade;
+            _surface.ambient.rgb *= shade;
+        }
+        """
+    /// How much darker the farthest faces are.
+    nonisolated static let depthShade: Float = 0.28
+    /// The outline: a copy of the model, a little bigger and seen from inside, drawn dark behind it.
+    /// It grows with the distance to the camera, so the outline stays the same thickness on screen.
+    private static let outlineGrowShader = """
+        uniform float nxOutline;
+        #pragma body
+        float4 viewPosition = scn_node.modelViewTransform * _geometry.position;
+        float depth = max(-viewPosition.z, 0.0001);
+        _geometry.position.xyz += _geometry.normal * (nxOutline * depth);
+        """
+    /// Edge lines sit a hair toward the camera, so the faces they lie on don't hide them.
+    private static let edgeLiftShader = """
+        #pragma body
+        float4 viewPosition = scn_node.modelViewTransform * _geometry.position;
+        viewPosition.xyz *= 0.998;
+        _geometry.position = scn_node.inverseModelViewTransform * viewPosition;
+        """
+    private static let outlineColor = UIColor(white: 0.14, alpha: 1)
+    /// Edge lines and the outline are left out when a tap picks or measures a part.
+    nonisolated static let outlineMask = 4
 
     // Let go once the model is built, so the file's data doesn't stay in memory twice.
     private(set) var inspection: CADInspector?
@@ -206,11 +240,11 @@ final class Model3DViewController: UIViewController {
         let lens = SCNCamera()
         lens.fieldOfView = 45
         lens.automaticallyAdjustsZRange = true
-        // Soft shadows in corners and creases, sized to the model.
-        lens.screenSpaceAmbientOcclusionIntensity = 0.7
-        lens.screenSpaceAmbientOcclusionRadius = CGFloat(radius * 0.06)
-        lens.screenSpaceAmbientOcclusionNormalThreshold = 0.3
-        lens.screenSpaceAmbientOcclusionDepthThreshold = CGFloat(radius * 0.02)
+        // No screen-space shadows: they left patches of different shade on flat faces.
+        // Depth shading and the outline (built with the model) separate the shapes instead.
+        for (key, made) in materials where key.lit {
+            made.setValue(NSNumber(value: radius), forKey: "nxShadeRadius")
+        }
         camera.camera = lens
         let distance = radius / sin(22.5 * Float.pi / 180) * 1.15
         cameraDistance = distance
@@ -297,8 +331,9 @@ final class Model3DViewController: UIViewController {
             sectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             sectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             // Above the tool bar, where the thumb already is.
+            // Clear of the globe, which reaches above the tool bar.
             sectionBar.bottomAnchor.constraint(equalTo: inspection?.toolbar.superview != nil ? inspection!.toolbar.topAnchor : view.safeAreaLayoutGuide.bottomAnchor,
-                                               constant: -10)
+                                               constant: -CADInspector.aboveToolbar)
         ])
     }
 
@@ -345,6 +380,11 @@ final class Model3DViewController: UIViewController {
         }
     }
 
+    /// The globe's width and height, in points.
+    nonisolated static let globeSize: CGFloat = 108
+    /// Room between the globe and the screen's right edge.
+    nonisolated static let globeInset: CGFloat = 12
+
     // The X/Y/Z globe at the bottom right, beside the tool bar.
     private func setupGlobe() {
         let globe = AxisGlobeView(modelOrientation: modelOrientation)
@@ -355,11 +395,15 @@ final class Model3DViewController: UIViewController {
         view.addSubview(globe)
         let anchor = inspection?.toolbar.superview != nil ? inspection!.toolbar.centerYAnchor : view.safeAreaLayoutGuide.bottomAnchor
         NSLayoutConstraint.activate([
-            globe.widthAnchor.constraint(equalToConstant: 72),
-            globe.heightAnchor.constraint(equalToConstant: 72),
-            globe.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -4),
-            globe.centerYAnchor.constraint(equalTo: anchor, constant: inspection?.toolbar.superview != nil ? 0 : -44)
+            globe.widthAnchor.constraint(equalToConstant: Self.globeSize),
+            globe.heightAnchor.constraint(equalToConstant: Self.globeSize),
+            globe.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -Self.globeInset),
+            globe.centerYAnchor.constraint(equalTo: anchor, constant: inspection?.toolbar.superview != nil ? 0 : -(Self.globeSize / 2 + 8))
         ])
+        // The tool bar moves left so it never runs under the globe.
+        if let toolbar = inspection?.toolbar, toolbar.superview != nil {
+            toolbar.trailingAnchor.constraint(lessThanOrEqualTo: globe.leadingAnchor, constant: -8).isActive = true
+        }
         self.globe = globe
     }
 
@@ -516,11 +560,17 @@ final class Model3DViewController: UIViewController {
         root.enumerateHierarchy { node, _ in
             guard let mats = node.geometry?.materials else { return }
             for mat in mats where visited.insert(ObjectIdentifier(mat)).inserted {
+                // Other shader steps (depth shade, outline) stay; only the cut comes and goes.
+                var modifiers = mat.shaderModifiers ?? [:]
                 if sectionAxis == .off {
-                    mat.shaderModifiers = nil
+                    if modifiers[.fragment] != nil {
+                        modifiers[.fragment] = nil
+                        mat.shaderModifiers = modifiers.isEmpty ? nil : modifiers
+                    }
                 } else {
-                    if mat.shaderModifiers?[.fragment] == nil {
-                        mat.shaderModifiers = [.fragment: Self.sectionCutShader]
+                    if modifiers[.fragment] == nil {
+                        modifiers[.fragment] = Self.sectionCutShader
+                        mat.shaderModifiers = modifiers
                     }
                     mat.setValue(NSNumber(value: Float(sectionAxis.rawValue)), forKey: "nxClipAxis")
                     mat.setValue(NSNumber(value: clipPos), forKey: "nxClipPos")
@@ -559,14 +609,49 @@ final class Model3DViewController: UIViewController {
         // The soft fill light uses the model's own color, so shaded sides keep it.
         made.locksAmbientWithDiffuse = true
         made.isDoubleSided = true
+        if lit { made.shaderModifiers = [.surface: Self.depthShadeShader] }
         materials[key] = made
         return made
     }
 
+    private lazy var hullMaterial: SCNMaterial = {
+        let made = SCNMaterial()
+        // Lit, so the outline's normals reach the shader; black, so only the emission shows.
+        made.lightingModel = .lambert
+        made.diffuse.contents = UIColor.black
+        made.ambient.contents = UIColor.black
+        made.emission.contents = Model3DViewController.outlineColor
+        made.isDoubleSided = false
+        made.cullMode = .front
+        made.shaderModifiers = [.geometry: Model3DViewController.outlineGrowShader]
+        made.setValue(NSNumber(value: ModelOutline.outlineWidth), forKey: "nxOutline")
+        return made
+    }()
+
+    private lazy var edgeMaterial: SCNMaterial = {
+        let made = SCNMaterial()
+        made.lightingModel = .constant
+        made.diffuse.contents = Model3DViewController.outlineColor
+        made.isDoubleSided = true
+        made.shaderModifiers = [.geometry: Model3DViewController.edgeLiftShader]
+        return made
+    }()
+
     private func build(_ mesh: Model3D, into node: SCNNode) {
+        // Each part's surfaces together make one shape for its edge lines and outline.
+        var shapes: [(node: SCNNode, lists: [MeshPositions])] = []
+        var shapeIndex: [ObjectIdentifier: Int] = [:]
         for surface in mesh.surfaces where surface.positions.count >= 9 {
-            (inspection?.node(for: surface.part) ?? node).addChildNode(Self.surfaceNode(surface.positions, material(surface.ink, lit: true)))
+            let target = inspection?.node(for: surface.part) ?? node
+            target.addChildNode(Self.surfaceNode(surface.positions, material(surface.ink, lit: true)))
+            if let at = shapeIndex[ObjectIdentifier(target)] {
+                shapes[at].lists.append(surface.positions)
+            } else {
+                shapeIndex[ObjectIdentifier(target)] = shapes.count
+                shapes.append((target, [surface.positions]))
+            }
         }
+        addOutlines(shapes)
         for group in mesh.lines where group.positions.count >= 6 {
             (inspection?.node(for: group.part) ?? node).addChildNode(Self.lineNode(group.positions, material(group.ink, lit: false), primitive: .line))
         }
@@ -582,6 +667,64 @@ final class Model3DViewController: UIViewController {
         }
         for picture in mesh.pictures {
             node.addChildNode(pictureNode(picture, offset: mesh.offset))
+        }
+    }
+
+    /// Works out the edge lines and outline away from the main thread, then adds them to each part.
+    private func addOutlines(_ shapes: [(node: SCNNode, lists: [MeshPositions])]) {
+        var total = 0
+        for shape in shapes {
+            for list in shape.lists { total += list.count / 9 }
+        }
+        guard total > 0, total <= ModelOutline.maxTriangles else { return }
+        let nodes: [SCNNode] = shapes.map { $0.node }
+        let lists: [[MeshPositions]] = shapes.map { $0.lists }
+        Task { [weak self] in
+            let results: [ModelOutline.Result?] = await Task.detached(priority: .userInitiated) {
+                lists.map { ModelOutline.make($0) }
+            }.value
+            guard let self else { return }
+            for (target, result) in zip(nodes, results) {
+                if let result { self.attachOutline(result, to: target) }
+            }
+            // A cut already on reaches the new lines too.
+            self.applySectionUniforms()
+        }
+    }
+
+    private func attachOutline(_ result: ModelOutline.Result, to parent: SCNNode) {
+        let stride = MemoryLayout<SIMD3<Float>>.stride
+        let pointData = result.points.withUnsafeBufferPointer { Data(buffer: $0) }
+        let normalData = result.normals.withUnsafeBufferPointer { Data(buffer: $0) }
+        let points = SCNGeometrySource(data: pointData, semantic: .vertex, vectorCount: result.points.count,
+                                       usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
+                                       dataOffset: 0, dataStride: stride)
+        let normals = SCNGeometrySource(data: normalData, semantic: .normal, vectorCount: result.normals.count,
+                                        usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
+                                        dataOffset: 0, dataStride: stride)
+        if result.triangles.count >= 3 {
+            let indices = result.triangles.withUnsafeBufferPointer { Data(buffer: $0) }
+            let element = SCNGeometryElement(data: indices, primitiveType: .triangles,
+                                             primitiveCount: result.triangles.count / 3, bytesPerIndex: 4)
+            let geometry = SCNGeometry(sources: [points, normals], elements: [element])
+            geometry.materials = [hullMaterial]
+            let hull = SCNNode(geometry: geometry)
+            hull.name = "outline-hull"
+            hull.categoryBitMask = Self.outlineMask
+            hull.castsShadow = false
+            parent.addChildNode(hull)
+        }
+        if result.edges.count >= 2 {
+            let indices = result.edges.withUnsafeBufferPointer { Data(buffer: $0) }
+            let element = SCNGeometryElement(data: indices, primitiveType: .line,
+                                             primitiveCount: result.edges.count / 2, bytesPerIndex: 4)
+            let geometry = SCNGeometry(sources: [points], elements: [element])
+            geometry.materials = [edgeMaterial]
+            let lines = SCNNode(geometry: geometry)
+            lines.name = "outline-edges"
+            lines.categoryBitMask = Self.outlineMask
+            lines.castsShadow = false
+            parent.addChildNode(lines)
         }
     }
 

@@ -19,6 +19,8 @@ private enum MeshFind: Sendable {
     private let root: SCNNode
     private weak var scene: SCNView?
     private weak var host: UIViewController?
+    /// How far above the tool bar the measure and cut panels sit, clear of the 3D view's globe.
+    nonisolated static let aboveToolbar: CGFloat = 34
     // The tool bar at the bottom: one tap for each tool.
     let toolbar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let toolStack = UIStackView()
@@ -158,6 +160,9 @@ private enum MeshFind: Sendable {
         measurePanel.isHidden = true
         view.addSubview(measurePanel)
 
+        // The tool bar sits in the middle when there is room; the 3D view moves it left of the globe.
+        let middle = toolbar.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        middle.priority = .defaultHigh
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -166,14 +171,16 @@ private enum MeshFind: Sendable {
             toolStack.bottomAnchor.constraint(equalTo: toolbar.contentView.bottomAnchor, constant: -4),
             toolStack.leadingAnchor.constraint(equalTo: toolbar.contentView.leadingAnchor, constant: 8),
             toolStack.trailingAnchor.constraint(equalTo: toolbar.contentView.trailingAnchor, constant: -8),
-            toolbar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            middle,
+            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
             toolbar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
             row.topAnchor.constraint(equalTo: measurePanel.contentView.topAnchor, constant: 8),
             row.bottomAnchor.constraint(equalTo: measurePanel.contentView.bottomAnchor, constant: -8),
             row.leadingAnchor.constraint(equalTo: measurePanel.contentView.leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: measurePanel.contentView.trailingAnchor, constant: -10),
             measurePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -10)
+            // Clear of the globe, which reaches above the tool bar.
+            measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -Self.aboveToolbar)
         ])
         let tap = UITapGestureRecognizer(target: self, action: #selector(pick(_:)))
         tap.require(toFail: doubleTap)
@@ -285,7 +292,9 @@ private enum MeshFind: Sendable {
         clearMeasurement()
         selected = id
         node(for: id)?.enumerateChildNodes { child, _ in
-            guard let geometry = child.geometry, let original = geometry.firstMaterial,
+            // The dark edge lines and outline stay dark.
+            guard child.categoryBitMask != Model3DViewController.outlineMask,
+                  let geometry = child.geometry, let original = geometry.firstMaterial,
                   let tint = original.copy() as? SCNMaterial else { return }
             tint.emission.contents = UIColor.systemYellow.withAlphaComponent(0.4)
             self.highlighted.append((geometry, original))

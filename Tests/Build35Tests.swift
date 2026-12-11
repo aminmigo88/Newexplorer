@@ -407,10 +407,10 @@ final class Build35Tests: XCTestCase {
             return mats
         }
 
-        // Initially no shader modifier is attached.
+        // Initially no cut is attached (build 46: lit faces keep their depth-shade step).
         let matsBefore = collectMaterials()
         XCTAssertFalse(matsBefore.isEmpty)
-        XCTAssertTrue(matsBefore.allSatisfy { $0.shaderModifiers == nil })
+        XCTAssertTrue(matsBefore.allSatisfy { $0.shaderModifiers?[.fragment] == nil })
 
         // Enabling X section cut attaches the fragment shader modifier and sets uniforms.
         viewer.setSectionCut(.x, fraction: 0.5)
@@ -418,9 +418,9 @@ final class Build35Tests: XCTestCase {
         XCTAssertTrue(matsActive.allSatisfy { $0.shaderModifiers?[.fragment] != nil })
         XCTAssertEqual((matsActive.first?.value(forKey: "nxClipAxis") as? NSNumber)?.floatValue, Float(1.0))
 
-        // Disabling section cut strips the shader modifier back to nil.
+        // Disabling section cut takes the cut back off.
         viewer.setSectionCut(.off)
-        XCTAssertTrue(collectMaterials().allSatisfy { $0.shaderModifiers == nil })
+        XCTAssertTrue(collectMaterials().allSatisfy { $0.shaderModifiers?[.fragment] == nil })
     }
 
     // MARK: - 9. OpenSCAD Customizer Presets (<model>.json)

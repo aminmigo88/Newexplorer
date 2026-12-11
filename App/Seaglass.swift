@@ -40,6 +40,10 @@ enum Motion {
     static func spring(_ reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.38, dampingFraction: 0.86)
     }
+    /// A springy move that overshoots a little and settles, for switching tabs and pane layouts.
+    static func bouncy(_ reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.68)
+    }
     static func quick(_ reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.25)
     }
