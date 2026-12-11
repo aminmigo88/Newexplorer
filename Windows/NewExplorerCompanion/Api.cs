@@ -250,7 +250,8 @@ public static class Fmt
         var today = DateTimeOffset.Now.Date;
         if (d.Date == today) return "Today " + d.ToString("t");
         if (d.Date == today.AddDays(-1)) return "Yesterday " + d.ToString("t");
-        return d.ToString("d MMM yyyy, t");
+        // In a custom format "t" is only the first letter of AM/PM, so add the short time on its own.
+        return d.ToString("d MMM yyyy") + ", " + d.ToString("t");
     }
 
     public static string Duration(double seconds)

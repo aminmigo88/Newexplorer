@@ -23,7 +23,7 @@ public sealed class MainWindow : Window
     readonly PhotosPage _photos;
     readonly FilesPage _files;
     readonly SettingsPage _settings;
-    readonly InfoBar _toast = new() { IsClosable = true, MaxWidth = 560 };
+    readonly InfoBar _toast = new() { IsClosable = true, MaxWidth = 560, Visibility = Visibility.Collapsed };
     readonly Grid _viewer = new() { Visibility = Visibility.Collapsed };
     readonly Image _viewerImage = new() { Stretch = Stretch.Uniform };
     readonly TextBlock _viewerName = new() { FontWeight = Ui.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -106,6 +106,8 @@ public sealed class MainWindow : Window
         _toast.Margin = new Thickness(0, 16, 24, 0);
         _toast.Translation = new System.Numerics.Vector3(0, 0, 32);
         _toast.Shadow = new ThemeShadow();
+        // A closed InfoBar still casts its shadow, so keep it out of the layout until a message shows.
+        _toast.Closed += (_, _) => _toast.Visibility = Visibility.Collapsed;
         contentGrid.Children.Add(_toast);
         Grid.SetRowSpan(_toast, 2);
         _nav.Content = contentGrid;
@@ -185,6 +187,7 @@ public sealed class MainWindow : Window
         _toast.Severity = isError ? InfoBarSeverity.Error : InfoBarSeverity.Success;
         _toast.Title = "";
         _toast.Message = text;
+        _toast.Visibility = Visibility.Visible;
         _toast.IsOpen = true;
         _toastTimer?.Stop();
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(isError ? 8 : 4) };

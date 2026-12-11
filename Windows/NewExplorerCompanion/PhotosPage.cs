@@ -75,7 +75,7 @@ public sealed class PhotosPage : UserControl
     readonly Grid _content = new();
     readonly ComboBox _albums = new() { MinWidth = 220, PlaceholderText = "Album" };
     readonly ComboBox _kind = new() { MinWidth = 130 };
-    readonly ComboBox _format = new() { MinWidth = 200 };
+    readonly ComboBox _format = new() { MinWidth = 150 };
     readonly AutoSuggestBox _search = new() { PlaceholderText = "Search names", Width = 220, QueryIcon = new SymbolIcon(Symbol.Find) };
     readonly GridView _grid = new() { SelectionMode = ListViewSelectionMode.Extended, Padding = new Thickness(28, 8, 28, 24) };
     readonly TextBlock _count = Ui.Caption("");
@@ -92,10 +92,10 @@ public sealed class PhotosPage : UserControl
         _s = s;
         foreach (var k in new[] { "All", "Photos", "Videos" }) _kind.Items.Add(k);
         _kind.SelectedIndex = 0;
-        _format.Items.Add("Original (HEIC, MOV)");
-        _format.Items.Add("JPEG (converts HEIC)");
+        _format.Items.Add("Keep original");
+        _format.Items.Add("Save as JPEG");
         _format.SelectedIndex = 0;
-        ToolTipService.SetToolTip(_format, "How photos are saved to this PC");
+        ToolTipService.SetToolTip(_format, "How photos are saved to this PC: original HEIC and MOV files, or HEIC converted to JPEG");
 
         _save = Ui.Button("Save to PC", Ui.Glyph.Save, accent: true, click: (_, _) => SaveSelected());
         _zip = Ui.Button("ZIP", Ui.Glyph.Zip, click: async (_, _) => await ZipSelectedAsync());
@@ -109,8 +109,8 @@ public sealed class PhotosPage : UserControl
 
         var header = Ui.Columns(12,
             (Ui.Stack(2, Orientation.Vertical, Ui.Title("Photos"), _count), Ui.Star()),
-            (Ui.Row(8, selectAll, refresh, _zip, _save), Ui.Auto));
-        var filters = Ui.Row(10, _albums, _kind, _search, _format);
+            (Ui.Row(8, selectAll, refresh, _format, _zip, _save), Ui.Auto));
+        var filters = Ui.Row(10, _albums, _kind, _search);
         var top = Ui.Stack(14, Orientation.Vertical, header, filters);
         top.Padding = new Thickness(36, 28, 36, 8);
 
