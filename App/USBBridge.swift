@@ -2261,7 +2261,8 @@ final class USBBridgeService: ObservableObject {
     }
 
     /// Starts, restarts or stops the Wi-Fi link to match the switch, the chosen PC and USB Cable Mode.
-    func refreshWiFiLink(settings: USBSettings = .shared) {
+    func refreshWiFiLink(settings given: USBSettings? = nil) {
+        let settings = given ?? .shared
         let candidates = wifiLinkCandidates
         let server = candidates.first { $0.id == settings.wifiLinkServerID } ?? candidates.first
         var target: PhoneWiFiLinkTarget?
