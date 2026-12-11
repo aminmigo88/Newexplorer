@@ -215,10 +215,6 @@ pub fn phone_info(id: Option<&str>, name: Option<&str>, version: Option<&str>) -
 /// Keeps an accepted tunnel connection waiting until it's needed, then passes bytes through.
 /// Runs on the connection's own thread and returns when the tunnel is done.
 pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
-    let Ok(sock) = conn.socket() else {
-        conn.finish();
-        return;
-    };
     let Some((tunnel, asks)) = tunnels.register(phone) else {
         conn.finish();
         return;
@@ -229,7 +225,7 @@ pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
             Ok(reply) => break Some(reply),
             Err(RecvTimeoutError::Disconnected) => break None,
             Err(RecvTimeoutError::Timeout) => {
-                if since.elapsed() >= IDLE_LIMIT || peer_left(&sock) {
+                if since.elapsed() >= IDLE_LIMIT || conn.with_socket(peer_left) {
                     break None;
                 }
             }
@@ -240,11 +236,11 @@ pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
         conn.finish();
         return;
     };
-    let ready = handshake(&mut conn, &sock).and_then(|()| local_pair());
+    let ready = handshake(&mut conn).and_then(|()| local_pair());
     match ready {
         Ok((ours, theirs)) => {
             if reply.send(Some(theirs)).is_ok() {
-                pump(&mut conn, &sock, ours);
+                pump(&mut conn, ours);
             }
         }
         Err(_) => {
@@ -269,9 +265,11 @@ fn peer_left(sock: &TcpStream) -> bool {
     left
 }
 
-fn handshake(conn: &mut Conn, sock: &TcpStream) -> io::Result<()> {
-    sock.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+fn handshake(conn: &mut Conn) -> io::Result<()> {
+    conn.with_socket(|sock| -> io::Result<()> {
+        sock.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+    })?;
     conn.write_all(b"G")?;
     conn.flush()?;
     let mut answer = [0u8; 1];
@@ -308,9 +306,11 @@ fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
 
 /// Passes bytes both ways until either side is done. Both sockets are read without waiting, and
 /// written with waiting, so a full buffer on one side slows the other instead of losing data.
-fn pump(conn: &mut Conn, sock: &TcpStream, local: TcpStream) {
-    let _ = sock.set_read_timeout(None);
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
+fn pump(conn: &mut Conn, local: TcpStream) {
+    conn.with_socket(|sock| {
+        let _ = sock.set_read_timeout(None);
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
+    });
     let _ = local.set_write_timeout(Some(Duration::from_secs(120)));
     let mut local_reader = match local.try_clone() {
         Ok(s) => s,
@@ -330,9 +330,9 @@ fn pump(conn: &mut Conn, sock: &TcpStream, local: TcpStream) {
         let mut moved = false;
 
         // iPhone -> PC
-        let _ = sock.set_nonblocking(true);
+        conn.with_socket(|sock| sock.set_nonblocking(true)).ok();
         let from_phone = conn.read(&mut buf);
-        let _ = sock.set_nonblocking(false);
+        conn.with_socket(|sock| sock.set_nonblocking(false)).ok();
         match from_phone {
             Ok(0) => break,
             Ok(n) => {

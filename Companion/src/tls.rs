@@ -115,11 +115,12 @@ impl Conn {
         }
     }
 
-    /// The network socket under the connection, for timeouts and waiting without reading.
-    pub(crate) fn socket(&self) -> io::Result<TcpStream> {
+    /// Runs `f` on the network socket under the connection itself (not a copy: on Windows a copied
+    /// socket keeps its own blocking mode and timeouts).
+    pub(crate) fn with_socket<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> R {
         match self {
-            Conn::Plain(s) => s.try_clone(),
-            Conn::Tls(s) => s.borrow().sock.try_clone(),
+            Conn::Plain(s) => f(s),
+            Conn::Tls(s) => f(&s.borrow().sock),
         }
     }
 
