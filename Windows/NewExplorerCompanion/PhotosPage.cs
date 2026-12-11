@@ -75,7 +75,7 @@ public sealed class PhotosPage : UserControl
     readonly Grid _content = new();
     readonly ComboBox _albums = new() { MinWidth = 220, PlaceholderText = "Album" };
     readonly ComboBox _kind = new() { MinWidth = 130 };
-    readonly ComboBox _format = new() { MinWidth = 150 };
+    readonly ComboBox _format = new() { MinWidth = 150, VerticalAlignment = VerticalAlignment.Center };
     readonly AutoSuggestBox _search = new() { PlaceholderText = "Search names", Width = 220, QueryIcon = new SymbolIcon(Symbol.Find) };
     readonly GridView _grid = new() { SelectionMode = ListViewSelectionMode.Extended, Padding = new Thickness(28, 8, 28, 24) };
     readonly TextBlock _count = Ui.Caption("");
