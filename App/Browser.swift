@@ -2151,7 +2151,7 @@ struct PaneView: View {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true { Task { await pane.reload() } }
             viewerOutcome = nil
         }) { request in
-            ViewerView(request: request, other: other, transfers: transfers, zoom: viewerZoom)
+            viewer(request)
         }
         .sheet(item: $info) { InfoView($0) }
         .sheet(item: $sharing, onDismiss: {
@@ -2451,6 +2451,10 @@ struct PaneView: View {
                     Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
                 }
 
+    }
+    // Kept out of `body`, which is near the type checker's limit.
+    private func viewer(_ request: ViewerRequest) -> ViewerView {
+        ViewerView(request: request, other: other, transfers: transfers, zoom: viewerZoom)
     }
     // The viewer zooms out of the tapped thumbnail (see ViewerZoom), so the cover's slide-up is replaced.
     private func present(_ request: ViewerRequest) {
