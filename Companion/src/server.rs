@@ -26,6 +26,7 @@ use crate::self_update::{
     UpdateError, MAX_UPDATE_BYTES,
 };
 use crate::thumbs::{self, ThumbError};
+use crate::tls::{CompanionTls, Conn, TLS_HANDSHAKE};
 
 pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -95,6 +96,8 @@ pub struct ServerConfig {
     pub thumbnails: bool,
     /// Where `/_nx/v1/companion/update` installs a newer Companion (Windows, or a test file).
     pub self_update: Option<SelfUpdateTarget>,
+    /// HTTPS for Wi-Fi. When set, a connection from the network must start TLS; loopback may use either.
+    pub tls: Option<Arc<CompanionTls>>,
 }
 
 impl ServerConfig {
@@ -277,6 +280,19 @@ fn refuse_busy(mut stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+/// A plain HTTP request from the network, when HTTPS is on: the app reads this answer and switches to https.
+fn refuse_plain(mut stream: TcpStream) {
+    let body = b"Use https:// to reach NewExplorer Companion over Wi-Fi.";
+    let head = format!(
+        "HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.3, HTTP/1.1\r\nX-NewExplorer-Companion: 1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 fn handle_connection(
     stream: TcpStream,
     config: Arc<ServerConfig>,
@@ -291,8 +307,24 @@ fn handle_connection(
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
 
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let conn = match &config.tls {
+        Some(tls) => {
+            let mut first = [0u8; 1];
+            let hello = matches!(stream.peek(&mut first), Ok(1)) && first[0] == TLS_HANDSHAKE;
+            if hello {
+                tls.accept(stream)?
+            } else if from_loopback {
+                Conn::Plain(stream)
+            } else {
+                // Over Wi-Fi the token and files would cross the network unencrypted.
+                refuse_plain(stream);
+                return Ok(());
+            }
+        }
+        None => Conn::Plain(stream),
+    };
+    let mut writer = conn.try_clone()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, conn);
     let mut requests_served: u64 = 0;
     let mut bytes_transferred: u64 = 0;
 
@@ -370,6 +402,7 @@ fn handle_connection(
             break;
         }
     }
+    writer.finish();
     Ok(())
 }
 
@@ -435,8 +468,8 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+    reader: &mut BufReader<Conn>,
+    writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
@@ -576,8 +609,8 @@ fn dispatch_request(
 
 fn handle_fast_api(
     head: &HttpRequestHead,
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+    reader: &mut BufReader<Conn>,
+    writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
@@ -974,11 +1007,11 @@ fn handle_fast_api(
 /// 404 means there is none (the app then keeps its type icon and doesn't ask again).
 fn handle_thumbnail(
     head: &HttpRequestHead,
-    writer: &mut TcpStream,
+    writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<(bool, u64)> {
-    let not_found = |writer: &mut TcpStream, msg: &str| {
+    let not_found = |writer: &mut Conn, msg: &str| {
         write_simple_response(
             writer,
             404,
@@ -1050,12 +1083,12 @@ fn handle_thumbnail(
 /// Every refusal closes the connection, so an unread body is never taken as the next request.
 fn handle_companion_update(
     head: &HttpRequestHead,
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+    reader: &mut BufReader<Conn>,
+    writer: &mut Conn,
     config: &ServerConfig,
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
-    let refuse = |writer: &mut TcpStream, code: u16, reason: &str, msg: &str| {
+    let refuse = |writer: &mut Conn, code: u16, reason: &str, msg: &str| {
         write_simple_response(
             writer,
             code,
@@ -1069,7 +1102,7 @@ fn handle_companion_update(
     };
     // A refusal before the body is read still takes it in (bounded), so the client sees the
     // answer instead of a reset connection.
-    let refuse_unread = |reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, code: u16, reason: &str, msg: &str| {
+    let refuse_unread = |reader: &mut BufReader<Conn>, writer: &mut Conn, code: u16, reason: &str, msg: &str| {
         if head.content_length().is_some_and(|n| n <= MAX_UPDATE_BYTES) {
             let _ = stream_request_body(reader, head, Some(MAX_UPDATE_BYTES), |_| Ok(()));
         }
@@ -1165,7 +1198,7 @@ fn handle_companion_update(
 
 fn handle_propfind(
     head: &HttpRequestHead,
-    writer: &mut TcpStream,
+    writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<()> {
@@ -1232,7 +1265,7 @@ fn handle_propfind(
 
 fn handle_get_or_head(
     head: &HttpRequestHead,
-    writer: &mut TcpStream,
+    writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<(bool, u64)> {
@@ -1345,8 +1378,8 @@ fn handle_get_or_head(
 
 fn handle_webdav_put(
     head: &HttpRequestHead,
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+    reader: &mut BufReader<Conn>,
+    writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
 ) -> io::Result<(bool, u64)> {
@@ -1509,7 +1542,7 @@ fn extract_destination_path(dest: &str) -> String {
     normalize_logical_path(&decoded).unwrap_or(decoded)
 }
 
-fn write_fs_error(writer: &mut TcpStream, err: FsError, keep_alive: bool) -> io::Result<()> {
+fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Result<()> {
     let (code, reason) = match &err {
         FsError::Forbidden(_) => (403, "Forbidden"),
         FsError::NotFound(_) => (404, "Not Found"),
@@ -1530,7 +1563,7 @@ fn write_fs_error(writer: &mut TcpStream, err: FsError, keep_alive: bool) -> io:
 }
 
 fn write_simple_response(
-    writer: &mut TcpStream,
+    writer: &mut Conn,
     code: u16,
     reason: &str,
     content_type: &str,
@@ -1596,6 +1629,7 @@ mod tests {
             lan_enabled: Arc::new(AtomicBool::new(true)),
             thumbnails: false,
             self_update: None,
+            tls: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -1646,6 +1680,17 @@ mod tests {
         lan_enabled: bool,
         self_update: Option<SelfUpdateTarget>,
     ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+        start_server_with_tls(bind, auth, fast_extensions, lan_enabled, self_update, None)
+    }
+
+    fn start_server_with_tls(
+        bind: &str,
+        auth: AuthMode,
+        fast_extensions: bool,
+        lan_enabled: bool,
+        self_update: Option<SelfUpdateTarget>,
+        tls: Option<Arc<CompanionTls>>,
+    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
@@ -1658,6 +1703,7 @@ mod tests {
             lan_enabled: Arc::new(AtomicBool::new(lan_enabled)),
             thumbnails: thumbs::supported(),
             self_update,
+            tls,
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
@@ -1674,6 +1720,142 @@ mod tests {
         sock.connect("192.0.2.1:80").ok()?;
         let ip = sock.local_addr().ok()?.ip();
         (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    /// Accepts only the server certificate with this SHA-256, as the iPhone app does after you trust it.
+    #[derive(Debug)]
+    struct PinnedCert {
+        fingerprint: String,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for PinnedCert {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if crate::tls::fingerprint(end_entity.as_ref()) == self.fingerprint {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("certificate fingerprint changed".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// One request over TLS, trusting only the certificate with `fingerprint`. Err when the handshake fails.
+    fn tls_request(addr: SocketAddr, fingerprint: &str, request: &[u8]) -> io::Result<String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCert { fingerprint: fingerprint.to_string(), provider }))
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("newexplorer-companion").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let sock = TcpStream::connect(addr)?;
+        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        tls.write_all(request)?;
+        tls.flush()?;
+        let mut resp = Vec::new();
+        match tls.read_to_end(&mut resp) {
+            Ok(_) => {}
+            // Some peers close without a closing alert; what arrived still counts.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+        Ok(String::from_utf8_lossy(&resp).to_string())
+    }
+
+    #[test]
+    fn certificate_is_made_once_and_keeps_its_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("nx-tls-{}", generate_hex_id().unwrap()));
+        let first = CompanionTls::load_or_create(&dir).unwrap();
+        let again = CompanionTls::load_or_create(&dir).unwrap();
+        assert_eq!(first.fingerprint(), again.fingerprint(), "the kept certificate is read back");
+        assert_eq!(first.fingerprint().len(), 32 * 3 - 1, "32 hex pairs joined by colons");
+        assert!(first.fingerprint().chars().all(|c| c == ':' || c.is_ascii_digit() || ('A'..='F').contains(&c)));
+        let cert = fs::read(dir.join("companion-tls-cert.der")).unwrap();
+        assert_eq!(crate::tls::fingerprint(&cert), first.fingerprint());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("companion-tls-key.der")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "only this user can read the private key");
+        }
+        // A damaged file is replaced by a new certificate.
+        fs::write(dir.join("companion-tls-key.der"), b"broken").unwrap();
+        let fresh = CompanionTls::load_or_create(&dir).unwrap();
+        assert_ne!(fresh.fingerprint(), first.fingerprint());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wifi_needs_https_and_loopback_keeps_plain_http() {
+        let tls_dir = std::env::temp_dir().join(format!("nx-tls-{}", generate_hex_id().unwrap()));
+        let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
+        let fingerprint = tls.fingerprint().to_string();
+        let (dir, addr, shutdown) =
+            start_server_with_tls("0.0.0.0:0", AuthMode::Token("TLS".to_string()), true, true, None, Some(tls));
+        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let request = b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer TLS\r\nConnection: close\r\n\r\n";
+        // The USB tunnel arrives on loopback in plain HTTP.
+        let (code, headers, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer TLS")], b"");
+        assert_eq!(code, 200);
+        assert!(headers.contains("X-NewExplorer-Companion: 1"));
+        // HTTPS answers the same, with the kept certificate.
+        let answer = tls_request(local, &fingerprint, request).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("X-NewExplorer-Companion: 1"));
+        // A different certificate is not accepted by a client that trusted this one.
+        assert!(tls_request(local, "00:11", request).is_err());
+        // From the network, plain HTTP is told to use https and gets nothing else.
+        if let Some(ip) = network_ip() {
+            let wifi = SocketAddr::new(ip, addr.port());
+            let mut s = TcpStream::connect(wifi).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(request).unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            let resp = String::from_utf8_lossy(&resp);
+            assert!(resp.starts_with("HTTP/1.1 426"), "{resp}");
+            assert!(resp.contains("X-NewExplorer-Companion: 1"));
+            assert!(!resp.contains("DAV:"), "no WebDAV answer over plain Wi-Fi");
+            let answer = tls_request(wifi, &fingerprint, request).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(local);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
     }
 
     #[test]

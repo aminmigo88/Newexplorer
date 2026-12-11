@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.48 (build 48)** · iPhone with iOS 18 or later · SwiftUI
+**Version 1.0.49 (build 49)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -178,7 +178,8 @@ What you can do in each:
   .\newexplorer-companion.exe --root D:\Shared
   ```
 
-  (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token. When NewExplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
+  (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token.
+- **Over Wi-Fi the Companion speaks HTTPS only** (1.0.49 and later). Its LAN URL starts with `https://`, and its dashboard and console show the certificate's SHA-256 fingerprint. The first time NewExplorer connects it shows the same fingerprint: check that the two match, then trust it. Typing the old `http://` address also works: NewExplorer moves to `https://` by itself. The certificate is made once and kept next to the Companion's settings, so the fingerprint stays the same. USB and `127.0.0.1` stay on plain HTTP because they never leave the PC. When NewExplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
 - In a NewExplorer Companion folder on a Windows PC, photos, videos and PDFs show the thumbnails Windows makes for them.
 - Switch between **Auto (Companion Fast)** and **Standard WebDAV** in **⚙︎ → WebDAV mode** or inside **⋯ → WebDAV speed test…** to benchmark both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`).
 
@@ -287,7 +288,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **NewExplorer-v1.0.48-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.48-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **NewExplorer-v1.0.49-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.49-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -358,6 +359,13 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.49 (build 49) — development candidate
+
+- Measure: picks stay on the model until you tap off the model. A point, an edge length or a circle diameter stays lit; for a centre-to-centre or face-to-face result both picks stay. Tapping the model again starts a new measurement. Holding a finger still on the model picks once when you lift it.
+- Measure: the camera button in the measure bar shares a picture of the model with the marks and the result written along the bottom.
+- Companion: Wi-Fi connections use HTTPS with a pinned certificate (see [WebDAV & Fast Companion](#webdav--fast-companion)). A PC saved over `http://` now stops with a certificate message: add it once more with **Connect to WebDAV / Companion**, trust the fingerprint, and the old `http://` entry is replaced by the `https://` one. The Companion also refuses new connections past 64 at once.
+- Faster SFTP downloads and uploads (several requests in flight), safer Photos export, one shared Keychain store for SMB, SFTP and WebDAV passwords (saved passwords are kept), and faster edge picking in Measure.
 
 ### 1.0.48 (build 48) — development candidate
 

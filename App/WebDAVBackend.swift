@@ -738,6 +738,13 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Path Helpers
 
+    /// A Companion's answer to plain HTTP over Wi-Fi: 426 Upgrade Required, marked as the Companion's.
+    static func companionWantsHTTPS(_ response: HTTPURLResponse, url: URL) -> Bool {
+        response.statusCode == 426
+            && url.scheme?.lowercased() == "http"
+            && response.value(forHTTPHeaderField: "X-NewExplorer-Companion") == "1"
+    }
+
     static func canonicalBaseURL(_ rawInput: String) throws -> (url: URL, string: String) {
         var trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1041,12 +1048,15 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         let optResp: HTTPURLResponse
+        var upgradeToHTTPS = false
         do {
             let (data, resp) = try await urlSession.data(for: optReq)
             guard let http = resp as? HTTPURLResponse else {
                 urlSession.invalidateAndCancel()
                 throw ExplorerError("The server did not return a valid HTTP response.")
             }
+            // NewExplorer Companion 1.0.49 and later answers Wi-Fi requests only over HTTPS.
+            upgradeToHTTPS = Self.companionWantsHTTPS(http, url: canonicalURL)
             // Some third-party WebDAV servers answer 405 to OPTIONS; verify via PROPFIND Depth: 0 if needed.
             if http.statusCode == 401 || http.statusCode == 403 {
                 urlSession.invalidateAndCancel()
@@ -1057,6 +1067,13 @@ final class WebDAVSession: @unchecked Sendable {
             urlSession.invalidateAndCancel()
             if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
             throw error
+        }
+        if upgradeToHTTPS, var secure = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false) {
+            urlSession.invalidateAndCancel()
+            secure.scheme = "https"
+            guard let secureURL = secure.url else { throw ExplorerError("Enter a valid WebDAV URL.") }
+            return try await connect(url: secureURL.absoluteString, auth: auth,
+                                     pinnedCertSHA256: pinnedCertSHA256, displayName: displayName)
         }
 
         let acceptRanges = (optResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
@@ -2227,6 +2244,13 @@ struct WebDAVConnectionSheet: View {
                     displayName: customName.isEmpty ? nil : customName
                 )
                 if remember {
+                    // Saved over plain HTTP before the Companion moved Wi-Fi to HTTPS: keep only the new address.
+                    if let typed = try? WebDAVSession.canonicalBaseURL(currentURL).string,
+                       typed.caseInsensitiveCompare(session.baseURLString) != .orderedSame {
+                        for old in saved.all where old.urlString.caseInsensitiveCompare(typed) == .orderedSame {
+                            saved.forget(old)
+                        }
+                    }
                     let record = SavedWebDAVServer(
                         urlString: session.baseURLString,
                         authKind: auth.kind,

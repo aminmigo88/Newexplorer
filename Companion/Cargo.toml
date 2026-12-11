@@ -12,6 +12,8 @@ name = "newexplorer-companion"
 path = "src/main.rs"
 
 [dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [build-dependencies]
 embed-resource = "3"

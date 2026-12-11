@@ -73,6 +73,8 @@ pub struct UsbBridgeConfig {
     pub app_config: Arc<RwLock<AppConfig>>,
     pub lan_url: String,
     pub lan_token: String,
+    /// SHA-256 of the HTTPS certificate, shown so it can be checked against the iPhone; empty without HTTPS.
+    pub lan_fingerprint: String,
     /// "Share over Wi-Fi", shared with the Fast Companion server (see `ServerConfig::lan_enabled`).
     pub lan_enabled: Arc<AtomicBool>,
 }
@@ -686,7 +688,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_enabled\":{},\"pin_set\":{}}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{}}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -704,6 +706,7 @@ fn handle_ui_connection(
                 if is_autostart_enabled() { "true" } else { "false" },
                 json_escape(&cfg.lan_url),
                 json_escape(&cfg.lan_token),
+                json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
                 if ui.pin.read().unwrap().is_some() { "true" } else { "false" }
             );
@@ -1773,6 +1776,7 @@ mod tests {
             lan_enabled: Arc::new(AtomicBool::new(true)),
             thumbnails: false,
             self_update: None,
+            tls: None,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -1869,6 +1873,7 @@ mod tests {
                 app_config: app_cfg,
                 lan_url: format!("http://127.0.0.1:{}", dav_addr.port()),
                 lan_token: "REVTOK".to_string(),
+                lan_fingerprint: String::new(),
                 lan_enabled: lan_switch.clone(),
             },
         )

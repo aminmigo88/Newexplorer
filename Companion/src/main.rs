@@ -19,6 +19,7 @@ mod protocol;
 mod self_update;
 mod server;
 mod thumbs;
+mod tls;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
@@ -331,6 +332,14 @@ fn main() {
         None => SelfUpdateTarget::production(),
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
+    // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
+    let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
+        Ok(t) => Some(Arc::new(t)),
+        Err(e) => {
+            eprintln!("warning: HTTPS is off, Wi-Fi uses plain HTTP: {e}");
+            None
+        }
+    };
     let dav_cfg = ServerConfig {
         phone_transfers: phone_transfers.clone(),
         root: shared_root.clone(),
@@ -341,6 +350,7 @@ fn main() {
         lan_enabled: lan_enabled.clone(),
         thumbnails: thumbs::supported(),
         self_update: self_update_target.clone(),
+        tls: tls.clone(),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
@@ -367,7 +377,9 @@ fn main() {
     } else {
         actual_dav_addr.ip().to_string()
     };
-    let lan_url = format!("http://{display_ip}:{}", actual_dav_addr.port());
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let lan_url = format!("{scheme}://{display_ip}:{}", actual_dav_addr.port());
+    let lan_fingerprint = tls.as_ref().map(|t| t.fingerprint().to_string()).unwrap_or_default();
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()
         .unwrap();
@@ -405,6 +417,7 @@ fn main() {
             app_config: Arc::new(RwLock::new(app_cfg.clone())),
             lan_url: lan_url.clone(),
             lan_token: reverse_token.clone(),
+            lan_fingerprint: lan_fingerprint.clone(),
             lan_enabled: lan_enabled.clone(),
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {
@@ -430,6 +443,9 @@ fn main() {
         }
     );
     println!("  LAN:    {lan_url}");
+    if !lan_fingerprint.is_empty() {
+        println!("  HTTPS:  SHA-256 {lan_fingerprint}");
+    }
     if let Some(ref b) = usb_bridge {
         println!("  USB UI: http://{}", b.ui_addr());
     }

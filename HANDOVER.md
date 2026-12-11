@@ -17,6 +17,20 @@
 
 ## Current work
 
+### Build 49 (1.0.49) — review fixes, lasting measure picks, measure picture, Companion HTTPS (`dev/build49`, based on `dev/build48`)
+
+Approved by Amine on 11 Dec 2026 after the code review: all fixes except 9 and 10 (left for later), feature 4 (measure picture) and lasting measure picks; features 2 (Compare & Sync) and 5 (circle centre distance) were already in the app. No PR and no merge until Amine decides.
+
+What changed:
+- Review fixes: `SFTPPipeline` (several requests in flight), Photos export state, `DeviceFinder` and `LANBenchmark` timeouts, SMB test mock lock, `KeychainStore` replaces the three Keychain helpers (service names unchanged), `ActionLine`, faster `MeshMeasure.screenEdges`, Companion connection cap (64, then 503).
+- Measure picks: `CADInspector.commit(at:)`; marks stay until a tap off the model (`clearOnMiss`); `marker` re-attaches `marks`, which Circle drew on a detached node after `clearMeasurement`; `TouchTracker.onEnded` reports a held finger, picked once on lift (`PickDebounce`).
+- Measure picture: camera button `cad-measure-share`, `CADInspector.measurementPicture` writes the status text along the bottom of `scene.snapshot()`.
+- Companion HTTPS: `Companion/src/tls.rs` (rustls 0.23 with ring, rcgen 0.13), certificate made once beside the settings file, SHA-256 shown in console and dashboard. `handle_connection` peeks the first byte: TLS hello → TLS; loopback → plain; other plain → 426 with `X-NewExplorer-Companion: 1`. App: `WebDAVSession.connect` moves to `https` on that 426, so the existing TOFU sheet shows the fingerprint; the connect sheet drops the old `http` saved record.
+- Tests: `Tests/MeasurePicksTests.swift`, `Tests/CompanionHTTPSTests.swift`, Companion `certificate_is_made_once_and_keeps_its_fingerprint`, `wifi_needs_https_and_loopback_keeps_plain_http`.
+
+Open:
+- On an iPhone and PC: re-add the PC over `https://`, compare fingerprints; Measure picks stay and the share picture.
+
 ### Build 48 (1.0.48) — Edge and Circle read the drawn triangles, pick on screen, preview and miss distance (`dev/build48`, based on `108a349`)
 
 Approved by Amine on 11 Dec 2026 after Edge and Circle still failed in build 47. No PR and no merge until Amine decides.

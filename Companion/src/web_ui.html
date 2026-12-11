@@ -625,6 +625,12 @@ button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-
         </div>
         <button id="copyLanTokenBtn">Copy Token</button>
       </div>
+      <div class="kv" id="lanFingerprintRow" style="display:none;">
+        <div>
+          <div class="muted">HTTPS certificate (SHA-256) — the iPhone shows the same when you first connect</div>
+          <div id="cfgLanFingerprint" class="code-box" style="margin-top:4px; word-break:break-all;">—</div>
+        </div>
+      </div>
     </div>
   </div>
 </main>
@@ -807,6 +813,8 @@ function updateSettingsCard(st) {
   $('cfgLanEnabledLabel').textContent = shareWifi ? 'On' : 'Off';
   $('cfgLanUrl').textContent = shareWifi ? (st.lan_url || 'Disabled') : 'Off — USB cable only';
   $('cfgLanToken').textContent = st.lan_token || '—';
+  $('cfgLanFingerprint').textContent = st.lan_fingerprint || '—';
+  $('lanFingerprintRow').style.display = st.lan_fingerprint ? '' : 'none';
   $('usbDavUrl').textContent = location.origin + '/iphone/dav/';
 }
 
