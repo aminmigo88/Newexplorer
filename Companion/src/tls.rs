@@ -115,6 +115,14 @@ impl Conn {
         }
     }
 
+    /// The network socket under the connection, for timeouts and waiting without reading.
+    pub(crate) fn socket(&self) -> io::Result<TcpStream> {
+        match self {
+            Conn::Plain(s) => s.try_clone(),
+            Conn::Tls(s) => s.borrow().sock.try_clone(),
+        }
+    }
+
     /// Ends a TLS connection properly; a plain one just closes.
     pub(crate) fn finish(&self) {
         if let Conn::Tls(s) = self {

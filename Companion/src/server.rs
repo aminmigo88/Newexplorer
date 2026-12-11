@@ -25,6 +25,7 @@ use crate::self_update::{
     install, is_newer, parse_version, schedule_restart, validate_upload, SelfUpdateTarget,
     UpdateError, MAX_UPDATE_BYTES,
 };
+use crate::phone_tunnel::{self, SharedPhoneTunnels};
 use crate::thumbs::{self, ThumbError};
 use crate::tls::{CompanionTls, Conn, TLS_HANDSHAKE};
 
@@ -98,6 +99,8 @@ pub struct ServerConfig {
     pub self_update: Option<SelfUpdateTarget>,
     /// HTTPS for Wi-Fi. When set, a connection from the network must start TLS; loopback may use either.
     pub tls: Option<Arc<CompanionTls>>,
+    /// Connections the iPhone leaves here so the dashboard can reach it over Wi-Fi.
+    pub phone_tunnels: SharedPhoneTunnels,
 }
 
 impl ServerConfig {
@@ -386,6 +389,35 @@ fn handle_connection(
                 &extra,
             );
             break;
+        }
+
+        if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
+            // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
+            // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
+            let is_tls = matches!(reader.get_ref(), Conn::Tls(_));
+            let _ = read_small_body(&mut reader, &head);
+            let info = phone_tunnel::phone_info(
+                head.header("x-nx-phone-id"),
+                head.header("x-nx-phone-name"),
+                head.header("x-nx-phone-version"),
+            );
+            let Some(info) = info.filter(|_| (is_tls || from_loopback) && reader.buffer().is_empty()) else {
+                let _ = write_simple_response(
+                    &mut writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"A phone link needs HTTPS and the phone's details.",
+                    false,
+                    &[],
+                );
+                break;
+            };
+            writer.write_all(b"HTTP/1.1 200 OK\r\nX-NewExplorer-Tunnel: 1\r\nContent-Length: 0\r\n\r\n")?;
+            writer.flush()?;
+            drop(writer);
+            phone_tunnel::park(reader.into_inner(), &config.phone_tunnels, &info);
+            return Ok(());
         }
 
         let (cont, payload_bytes) = dispatch_request(
@@ -1630,6 +1662,7 @@ mod tests {
             thumbnails: false,
             self_update: None,
             tls: None,
+            phone_tunnels: Default::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -1704,6 +1737,7 @@ mod tests {
             thumbnails: thumbs::supported(),
             self_update,
             tls,
+            phone_tunnels: Default::default(),
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
@@ -1793,6 +1827,120 @@ mod tests {
             Err(e) => return Err(e),
         }
         Ok(String::from_utf8_lossy(&resp).to_string())
+    }
+
+    #[test]
+    fn the_iphone_can_leave_an_https_connection_for_the_dashboard() {
+        let tls_dir = std::env::temp_dir().join(format!("nx-tls-{}", generate_hex_id().unwrap()));
+        let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
+        let fingerprint = tls.fingerprint().to_string();
+        let tunnels: SharedPhoneTunnels = Default::default();
+        let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let server = CompanionServer::bind(
+            "127.0.0.1:0",
+            ServerConfig {
+                phone_transfers: Default::default(),
+                root: Arc::new(RwLock::new(dir.clone())),
+                hostname: "test-pc".to_string(),
+                auth: AuthMode::Token("TUN".to_string()),
+                fast_extensions: true,
+                max_streams: 4,
+                lan_enabled: Arc::new(AtomicBool::new(true)),
+                thumbnails: false,
+                self_update: None,
+                tls: Some(tls),
+                phone_tunnels: tunnels.clone(),
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let stop = server.shutdown_handle();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+
+        // The iPhone's own server answers one request with a large body.
+        let body: Vec<u8> = (0..2_500_000u32).map(|i| (i % 253) as u8).collect();
+        let expected = body.clone();
+        let phone_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone_addr = phone_server.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = phone_server.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let head = read_request_head(&mut reader).unwrap().unwrap();
+            let upload = read_small_body(&mut reader, &head).unwrap();
+            assert_eq!(upload, b"from the pc");
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            s.write_all(&body).unwrap();
+        });
+
+        // The iPhone: HTTPS to the PC, pinned to its certificate, then waits for "G".
+        let phone = thread::spawn(move || {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedCert { fingerprint, provider }))
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from("newexplorer-companion").unwrap();
+            let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            tls.write_all(b"POST /_nx/v1/phone-tunnel HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer TUN\r\nX-NX-Phone-Id: abc\r\nX-NX-Phone-Name: Amine%27s%20iPhone\r\nX-NX-Phone-Version: 1.0.50\r\nContent-Length: 0\r\n\r\n").unwrap();
+            tls.flush().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            tls.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], b'G');
+            let mut upstream = TcpStream::connect(phone_addr).unwrap();
+            tls.write_all(b"K").unwrap();
+            tls.flush().unwrap();
+            // Pass the PC's request on, then the answer back.
+            let mut request = Vec::new();
+            while !request.ends_with(b"from the pc") {
+                tls.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            upstream.write_all(&request).unwrap();
+            let mut answer = Vec::new();
+            upstream.read_to_end(&mut answer).unwrap();
+            tls.write_all(&answer).unwrap();
+            tls.flush().unwrap();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tunnels.present_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(tunnels.present_phone().unwrap().name, "Amine's iPhone");
+        let mut s = tunnels.open().expect("the waiting connection opens");
+        s.write_all(b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\nConnection: close\r\n\r\nfrom the pc").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(resp.len() - split, expected.len());
+        assert!(resp[split..] == expected[..]);
+        phone.join().unwrap();
+
+        // Plain HTTP from loopback without the phone's details is refused.
+        let (code, _, _) = raw_request(addr, "POST", "/_nx/v1/phone-tunnel", &[("Authorization", "Bearer TUN")], b"");
+        assert_eq!(code, 400);
+        stop.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
     }
 
     #[test]

@@ -71,7 +71,7 @@ public sealed class FilesPage : UserControl
     {
         _win = win;
         _s = s;
-        _up = Ui.IconButton(Ui.Glyph.Up, "Up one folder", async (_, _) => await OpenAsync(Parent(_path)));
+        _up = Ui.IconButton(Ui.Glyph.Up, "Up one folder", async (_, _) => await OpenAsync(ParentOf(_path)));
         _newFolder = Ui.Button("New folder", Ui.Glyph.NewFolder, click: async (_, _) => await NewFolderAsync());
         _upload = Ui.Button("Upload", Ui.Glyph.Upload, click: async (_, _) => await PickUploadAsync());
         _save = Ui.Button("Save to PC", Ui.Glyph.Save, accent: true, click: (_, _) => SaveSelected());
@@ -107,7 +107,7 @@ public sealed class FilesPage : UserControl
         {
             if (e.Key == Windows.System.VirtualKey.Enter && _list.SelectedItem is FileRow row) { e.Handled = true; await ActivateAsync(row.Entry); }
             else if (e.Key == Windows.System.VirtualKey.Delete && _list.SelectedItems.Count > 0) { e.Handled = true; await DeleteAsync(); }
-            else if (e.Key == Windows.System.VirtualKey.Back) { e.Handled = true; await OpenAsync(Parent(_path)); }
+            else if (e.Key == Windows.System.VirtualKey.Back) { e.Handled = true; await OpenAsync(ParentOf(_path)); }
             else if (e.Key == Windows.System.VirtualKey.F2) { e.Handled = true; await RenameAsync(); }
         };
         _list.RightTapped += (_, e) =>
@@ -183,7 +183,7 @@ public sealed class FilesPage : UserControl
         return d as FileRow;
     }
 
-    static string Parent(string p)
+    static string ParentOf(string p)
     {
         var t = p.TrimEnd('/');
         var i = t.LastIndexOf('/');
@@ -357,7 +357,7 @@ public sealed class FilesPage : UserControl
         var e = sel[0].Entry;
         var name = await Ui.AskText(XamlRoot, "Rename", e.Name, "Rename");
         if (name == null || name == e.Name) return;
-        var to = Join(Parent(e.Path), name);
+        var to = Join(ParentOf(e.Path), name);
         if (await Call(HttpMethod.Post, $"/_nx_usb/files/rename?root={J.Q(_root2)}&from={J.Q(e.Path)}&to={J.Q(to)}", "Couldn't rename"))
             _win.ShowMessage("Renamed to " + name, false);
         await Reload();

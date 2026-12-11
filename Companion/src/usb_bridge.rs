@@ -31,6 +31,7 @@ use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
 };
+use crate::phone_tunnel::SharedPhoneTunnels;
 use crate::server::{SharedPhoneTransfers, COMPANION_VERSION};
 use crate::usbmux::{
     connect_device_port, list_usb_devices, UsbError, UsbStream, UsbTransport,
@@ -48,6 +49,8 @@ pub struct UsbStatusSnapshot {
     pub device_id: Option<u32>,
     pub device_serial: Option<String>,
     pub iphone_version: Option<String>,
+    /// How the dashboard reaches the iPhone when connected: "usb" or "wifi".
+    pub link: &'static str,
 }
 
 impl Default for UsbStatusSnapshot {
@@ -58,6 +61,7 @@ impl Default for UsbStatusSnapshot {
             device_id: None,
             device_serial: None,
             iphone_version: None,
+            link: "usb",
         }
     }
 }
@@ -77,6 +81,8 @@ pub struct UsbBridgeConfig {
     pub lan_fingerprint: String,
     /// "Share over Wi-Fi", shared with the Fast Companion server (see `ServerConfig::lan_enabled`).
     pub lan_enabled: Arc<AtomicBool>,
+    /// Connections the iPhone left at the Wi-Fi server ("Let my PC browse over Wi-Fi").
+    pub phone_tunnels: SharedPhoneTunnels,
 }
 
 /// The dashboard's own session. Only pages served by this Companion get the secret cookie, so other
@@ -134,15 +140,14 @@ impl Drop for SaveRun {
 
 // A separate connection reports the receiver's real byte count to the phone.
 // Never block the data-transfer thread on UI telemetry; older phones may return 404.
-fn report_save_progress(cfg: Arc<UsbBridgeConfig>, device: u32, pin: String, progress: Arc<Mutex<SaveProgress>>) {
+fn report_save_progress(cfg: Arc<UsbBridgeConfig>, device: IphoneLink, pin: String, progress: Arc<Mutex<SaveProgress>>) {
     loop {
         let (target, active) = {
             let p = progress.lock().unwrap();
             (p.report_target(), p.active())
         };
         let result = (|| -> io::Result<u16> {
-            let mut stream = connect_device_port(&cfg.transport, device, DEFAULT_IPHONE_USB_PORT)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut stream = connect_iphone(&cfg, device).map_err(io::Error::other)?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             write!(stream, "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -321,6 +326,7 @@ fn usb_watcher_loop(
                     device_id: None,
                     device_serial: None,
                     iphone_version: None,
+                    link: "usb",
                 }
             }
             Err(_) => {
@@ -331,6 +337,7 @@ fn usb_watcher_loop(
                     device_id: None,
                     device_serial: None,
                     iphone_version: None,
+                    link: "usb",
                 }
             }
             Ok(devices) if devices.is_empty() => {
@@ -341,6 +348,7 @@ fn usb_watcher_loop(
                     device_id: None,
                     device_serial: None,
                     iphone_version: None,
+                    link: "usb",
                 }
             }
             Ok(devices) => {
@@ -354,6 +362,7 @@ fn usb_watcher_loop(
                             device_id: Some(dev.device_id),
                             device_serial: Some(dev.serial.clone()),
                             iphone_version: Some(ver),
+                            link: "usb",
                         });
                         break;
                     }
@@ -378,9 +387,26 @@ fn usb_watcher_loop(
                         device_id: Some(devices[0].device_id),
                         device_serial: Some(devices[0].serial.clone()),
                         iphone_version: None,
+                        link: "usb",
                     }
                 }
             }
+        };
+        // No iPhone answering over the cable: use one that left connections here over Wi-Fi.
+        let next = if next.state != "connected" {
+            match cfg.phone_tunnels.present_phone() {
+                Some(phone) => UsbStatusSnapshot {
+                    state: "connected".to_string(),
+                    detail: format!("NewExplorer {} on {} over Wi-Fi", phone.version, phone.name),
+                    device_id: None,
+                    device_serial: None,
+                    iphone_version: Some(phone.version),
+                    link: "wifi",
+                },
+                None => next,
+            }
+        } else {
+            next
         };
         *status.write().unwrap() = next;
         thread::sleep(Duration::from_millis(poll_ms));
@@ -688,7 +714,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{}}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{}}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -708,7 +734,9 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_token),
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
-                if ui.pin.read().unwrap().is_some() { "true" } else { "false" }
+                if ui.pin.read().unwrap().is_some() { "true" } else { "false" },
+                json_escape(st.link),
+                cfg.phone_tunnels.present_count()
             );
             write_resp(
                 &mut writer,
@@ -848,7 +876,7 @@ fn handle_ui_connection(
                 return write_resp(&mut writer, 400, "Bad Request", "text/plain; charset=utf-8", b"Enter the PIN shown on your iPhone.", &[]);
             }
             let Some(device_id) = current_connected_device(&status) else {
-                return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"iPhone USB Cable Mode is not connected.", &[]);
+                return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
             };
             match open_iphone_get(&cfg, device_id, &pin, "/_nx_usb/roots") {
                 Ok(_) => {
@@ -927,12 +955,37 @@ fn session_pin(ui: &UiSession, head: &HttpRequestHead) -> String {
         .unwrap_or_default()
 }
 
-fn current_connected_device(status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<u32> {
+/// How to reach NewExplorer's server on the iPhone right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IphoneLink {
+    /// Through the USB cable, to this usbmux device.
+    Usb(u32),
+    /// Through a connection the iPhone left at the Wi-Fi server.
+    Wifi,
+}
+
+fn current_connected_device(status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<IphoneLink> {
     let st = status.read().unwrap();
-    if st.state == "connected" {
-        st.device_id
-    } else {
-        None
+    if st.state != "connected" {
+        return None;
+    }
+    match (st.link, st.device_id) {
+        ("wifi", _) => Some(IphoneLink::Wifi),
+        (_, Some(id)) => Some(IphoneLink::Usb(id)),
+        _ => None,
+    }
+}
+
+/// Opens a connection to NewExplorer's server on the iPhone, by cable or over Wi-Fi.
+fn connect_iphone(cfg: &UsbBridgeConfig, link: IphoneLink) -> Result<UsbStream, String> {
+    match link {
+        IphoneLink::Usb(device_id) => connect_device_port(&cfg.transport, device_id, DEFAULT_IPHONE_USB_PORT)
+            .map_err(|e| e.to_string()),
+        IphoneLink::Wifi => cfg
+            .phone_tunnels
+            .open()
+            .map(UsbStream::Tcp)
+            .ok_or_else(|| "Could not reach NewExplorer on the iPhone over Wi-Fi.".to_string()),
     }
 }
 
@@ -954,11 +1007,11 @@ fn proxy_to_iphone(
             503,
             "Service Unavailable",
             "text/plain; charset=utf-8",
-            b"iPhone USB Cable Mode is not connected.",
+            b"NewExplorer on the iPhone is not connected.",
             &[],
         );
     };
-    let Ok(mut upstream) = connect_device_port(&cfg.transport, device_id, DEFAULT_IPHONE_USB_PORT)
+    let Ok(mut upstream) = connect_iphone(cfg, device_id)
     else {
         let _ = read_small_body(client_reader, head);
         return write_resp(
@@ -966,7 +1019,7 @@ fn proxy_to_iphone(
             502,
             "Bad Gateway",
             "text/plain; charset=utf-8",
-            b"Could not reach NewExplorer on iPhone over USB.",
+            b"Could not reach NewExplorer on the iPhone.",
             &[],
         );
     };
@@ -1190,12 +1243,11 @@ fn parse_pull_items(json_text: &str) -> Result<Vec<PullItem>, String> {
 /// the body reader along with optional Content-Length.
 fn open_iphone_get(
     cfg: &Arc<UsbBridgeConfig>,
-    device_id: u32,
+    device_id: IphoneLink,
     pin: &str,
     target: &str,
 ) -> Result<(BufReader<UsbStream>, Option<u64>), String> {
-    let mut s = connect_device_port(&cfg.transport, device_id, DEFAULT_IPHONE_USB_PORT)
-        .map_err(|e| e.to_string())?;
+    let mut s = connect_iphone(cfg, device_id)?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
     let req = format!(
@@ -1269,7 +1321,7 @@ fn handle_save_from_iphone(
             503,
             "Service Unavailable",
             "text/plain; charset=utf-8",
-            b"iPhone USB Cable Mode is not connected.",
+            b"NewExplorer on the iPhone is not connected.",
             &[],
         );
     };
@@ -1475,7 +1527,7 @@ fn handle_download_zip(
             503,
             "Service Unavailable",
             "text/plain; charset=utf-8",
-            b"iPhone USB Cable Mode is not connected.",
+            b"NewExplorer on the iPhone is not connected.",
             &[],
         );
     };
@@ -1766,6 +1818,7 @@ mod tests {
         let shared_root = Arc::new(RwLock::new(dir.clone()));
         let bridge_root = shared_root.clone();
         let phone_transfers: SharedPhoneTransfers = Default::default();
+        let phone_tunnels = crate::phone_tunnel::PhoneTunnels::new();
         let dav_cfg = ServerConfig {
             phone_transfers: phone_transfers.clone(),
             root: shared_root.clone(),
@@ -1777,6 +1830,7 @@ mod tests {
             thumbnails: false,
             self_update: None,
             tls: None,
+            phone_tunnels: phone_tunnels.clone(),
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -1875,6 +1929,7 @@ mod tests {
                 lan_token: "REVTOK".to_string(),
                 lan_fingerprint: String::new(),
                 lan_enabled: lan_switch.clone(),
+                phone_tunnels: phone_tunnels.clone(),
             },
         )
         .unwrap();
@@ -2045,6 +2100,196 @@ mod tests {
 
         bridge.shutdown_handle().store(true, Ordering::SeqCst);
         mock_stop.store(true, Ordering::SeqCst);
+        dav_stop.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in iPhone with no cable: it keeps `count` connections waiting at the Wi-Fi server and
+    /// passes each one, when asked, to its own server at `phone_server`.
+    fn keep_wifi_links(server: SocketAddr, phone_server: SocketAddr, token: &'static str, count: usize, stop: Arc<AtomicBool>) {
+        for _ in 0..count {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(mut s) = TcpStream::connect(server) else {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    };
+                    let req = format!(
+                        "POST /_nx/v1/phone-tunnel HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer {token}\r\nX-NX-Phone-Id: test-phone\r\nX-NX-Phone-Name: Test%20iPhone\r\nX-NX-Phone-Version: 1.0.50\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    if s.write_all(req.as_bytes()).is_err() {
+                        continue;
+                    }
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if s.read(&mut byte).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        head.push(byte[0]);
+                    }
+                    if !head.starts_with(b"HTTP/1.1 200") {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    if s.read(&mut byte).unwrap_or(0) == 0 || byte[0] != b'G' {
+                        continue;
+                    }
+                    let Ok(upstream) = TcpStream::connect(phone_server) else {
+                        let _ = s.write_all(b"N");
+                        continue;
+                    };
+                    let _ = s.write_all(b"K");
+                    let mut up_r = upstream.try_clone().unwrap();
+                    let mut up_w = upstream;
+                    let mut pc_r = s.try_clone().unwrap();
+                    let mut pc_w = s;
+                    let t = thread::spawn(move || {
+                        let _ = io::copy(&mut pc_r, &mut up_w);
+                        let _ = up_w.shutdown(std::net::Shutdown::Write);
+                    });
+                    let _ = io::copy(&mut up_r, &mut pc_w);
+                    let _ = pc_w.shutdown(std::net::Shutdown::Both);
+                    let _ = t.join();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn dashboard_reaches_the_iphone_over_wifi_without_a_cable() {
+        let dir = std::env::temp_dir().join(format!("nx-wifi-test-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let shared_root = Arc::new(RwLock::new(dir.clone()));
+        let phone_tunnels = crate::phone_tunnel::PhoneTunnels::new();
+        let lan_switch = Arc::new(AtomicBool::new(true));
+        let dav_srv = CompanionServer::bind(
+            "127.0.0.1:0",
+            ServerConfig {
+                phone_transfers: Default::default(),
+                root: shared_root.clone(),
+                hostname: "TEST-WIN-PC".to_string(),
+                auth: AuthMode::Token("WIFITOK".to_string()),
+                fast_extensions: true,
+                max_streams: 4,
+                lan_enabled: lan_switch.clone(),
+                thumbnails: false,
+                self_update: None,
+                tls: None,
+                phone_tunnels: phone_tunnels.clone(),
+            },
+        )
+        .unwrap();
+        let dav_addr = dav_srv.local_addr();
+        let dav_stop = dav_srv.shutdown_handle();
+        thread::spawn(move || {
+            let _ = dav_srv.serve();
+        });
+
+        // The iPhone's own server: checks the PIN and lists one place.
+        let phone_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone_addr = phone_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in phone_listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(s.try_clone().unwrap());
+                    let Ok(Some(head)) = read_request_head(&mut reader) else { return };
+                    let _ = read_small_body(&mut reader, &head);
+                    if head.header("x-nx-pin") != Some("2468") {
+                        let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"PIN", &[]);
+                    } else if head.path == "/_nx_usb/roots" {
+                        let _ = write_resp(&mut s, 200, "OK", "application/json", b"{\"roots\":[{\"id\":\"app_files\",\"name\":\"App files\"}]}", &[]);
+                    } else {
+                        let _ = write_resp(&mut s, 404, "Not Found", "text/plain", b"", &[]);
+                    }
+                });
+            }
+        });
+
+        // No cable: the "USB" port has nothing listening, so only Wi-Fi can reach the iPhone.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let bridge = UsbBridge::start(
+            "127.0.0.1:0",
+            UsbBridgeConfig {
+                phone_transfers: Default::default(),
+                transport: UsbTransport::Loopback {
+                    host: "127.0.0.1".to_string(),
+                    iphone_port: closed_port,
+                    reverse_port: closed_port,
+                },
+                local_dav_addr: dav_addr,
+                reverse_token: "WIFITOK".to_string(),
+                hostname: "TEST-WIN-PC".to_string(),
+                shared_root,
+                config_path: None,
+                app_config: Arc::new(RwLock::new(AppConfig {
+                    shared_root: dir.clone(),
+                    lan_enabled: true,
+                    lan_port: dav_addr.port(),
+                    ui_port: 0,
+                    lan_token: "WIFITOK".to_string(),
+                })),
+                lan_url: format!("http://127.0.0.1:{}", dav_addr.port()),
+                lan_token: "WIFITOK".to_string(),
+                lan_fingerprint: String::new(),
+                lan_enabled: lan_switch,
+                phone_tunnels: phone_tunnels.clone(),
+            },
+        )
+        .unwrap();
+        let ui_addr = bridge.ui_addr();
+        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/");
+        let cookie = page
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .map(|v| v.split(';').next().unwrap().to_string())
+            .unwrap();
+        let session = ("Cookie", cookie.as_str());
+
+        // A wrong token can't leave connections here.
+        let mut intruder = TcpStream::connect(dav_addr).unwrap();
+        intruder.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        intruder
+            .write_all(b"POST /_nx/v1/phone-tunnel HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer nope\r\nX-NX-Phone-Id: x\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        let _ = BufReader::new(intruder).read_line(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert_eq!(phone_tunnels.present_count(), 0);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        keep_wifi_links(dav_addr, phone_addr, "WIFITOK", 3, stop.clone());
+        let mut status = String::new();
+        for _ in 0..80 {
+            let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+            status = String::from_utf8_lossy(&body).to_string();
+            if status.contains("\"link\":\"wifi\"") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(status.contains("\"usb_state\":\"connected\""), "{status}");
+        assert!(status.contains("\"link\":\"wifi\""), "{status}");
+        assert!(status.contains("\"wifi_phones\":1"), "{status}");
+        assert!(status.contains("\"iphone_version\":\"1.0.50\""), "{status}");
+
+        // The PIN is checked on the iPhone over Wi-Fi, then the dashboard browses it.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], b"{\"pin\":\"1111\"}");
+        assert_eq!(code, 401);
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], b"{\"pin\":\"2468\"}");
+        assert_eq!(code, 200);
+        for _ in 0..5 {
+            let (code, body) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
+            assert_eq!(code, 200);
+            assert!(String::from_utf8_lossy(&body).contains("App files"));
+        }
+
+        stop.store(true, Ordering::SeqCst);
         dav_stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_dir_all(&dir);
     }

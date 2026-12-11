@@ -86,7 +86,7 @@ public sealed class MainWindow : Window
         _nav.SelectionChanged += (_, e) =>
         {
             if (e.IsSettingsSelected) ShowPage(_settings);
-            else if (e.SelectedItem is NavigationViewItem item) ShowPage(item.Tag as string switch
+            else if (e.SelectedItem is NavigationViewItem item) ShowPage((item.Tag as string) switch
             {
                 "photos" => _photos,
                 "files" => _files,

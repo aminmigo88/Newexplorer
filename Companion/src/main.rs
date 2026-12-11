@@ -15,6 +15,7 @@
 mod config;
 mod crypto;
 mod fs_ops;
+mod phone_tunnel;
 mod protocol;
 mod self_update;
 mod server;
@@ -332,6 +333,7 @@ fn main() {
         None => SelfUpdateTarget::production(),
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
+    let phone_tunnels = phone_tunnel::PhoneTunnels::new();
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
@@ -351,6 +353,7 @@ fn main() {
         thumbnails: thumbs::supported(),
         self_update: self_update_target.clone(),
         tls: tls.clone(),
+        phone_tunnels: phone_tunnels.clone(),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
@@ -419,6 +422,7 @@ fn main() {
             lan_token: reverse_token.clone(),
             lan_fingerprint: lan_fingerprint.clone(),
             lan_enabled: lan_enabled.clone(),
+            phone_tunnels: phone_tunnels.clone(),
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {
             Ok(b) => Some(b),
