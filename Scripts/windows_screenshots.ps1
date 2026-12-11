@@ -29,6 +29,17 @@ function Shot($name) {
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
   $bmp.Save((Join-Path $out "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+  # Also print a JPEG copy in the log, so the pictures can be checked without downloading the artifact.
+  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+  $params = New-Object System.Drawing.Imaging.EncoderParameters 1
+  $params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 80L
+  $ms = New-Object System.IO.MemoryStream
+  $bmp.Save($ms, $codec, $params)
+  $b64 = [Convert]::ToBase64String($ms.ToArray())
+  $ms.Dispose()
+  Write-Host "===SHOT $name==="
+  for ($i = 0; $i -lt $b64.Length; $i += 3000) { Write-Host $b64.Substring($i, [Math]::Min(3000, $b64.Length - $i)) }
+  Write-Host "===END $name==="
   $g.Dispose(); $bmp.Dispose()
   Write-Host "Saved $name.png ($w x $h)"
 }
