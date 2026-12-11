@@ -291,9 +291,30 @@ fn refuse_plain(mut stream: TcpStream) {
         body.len()
     );
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    // Read the request first: closing with unread bytes makes Windows reset the connection, and
+    // the reset can throw away this answer before the app reads it.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut request = [0u8; 8192];
+    let mut seen = 0usize;
+    while seen < 64 * 1024 {
+        match stream.read(&mut request) {
+            Ok(0) => break,
+            Ok(n) => {
+                seen += n;
+                if request[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    // Give the app a moment to read the answer and close its side first.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.read(&mut request);
 }
 
 fn handle_connection(
