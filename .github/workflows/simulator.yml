@@ -230,9 +230,14 @@ jobs:
       - name: Build the native Windows app
         shell: pwsh
         run: |
-          dotnet publish Windows/NewExplorerCompanion/NewExplorerCompanion.csproj -c Release -r win-x64 `
-            -p:Platform=x64 --self-contained true -o build/windows-app
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Windows/global.json keeps the .NET 8 SDK installed above, not a newer preview on the runner.
+          Push-Location Windows
+          dotnet --version
+          dotnet publish NewExplorerCompanion/NewExplorerCompanion.csproj -c Release -r win-x64 `
+            -p:Platform=x64 --self-contained true -o ../build/windows-app
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit 1 }
           if (-not (Test-Path build/windows-app/NewExplorerCompanion.exe)) { throw 'NewExplorerCompanion.exe is missing' }
           $size = (Get-ChildItem build/windows-app -Recurse | Measure-Object -Property Length -Sum).Sum
           Write-Host ("App folder: {0:N1} MB" -f ($size / 1MB))
