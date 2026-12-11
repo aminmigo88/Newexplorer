@@ -27,10 +27,11 @@ What changed:
 - `App/MeshMeasure.swift`: Point, Face and Circle modes. Circle welds the tapped part's triangles, grows the smooth surface around the tap (stops at bends over 40°), takes the axis from the normals and fits a circle; flat or uneven surfaces are refused.
 - `App/AxisGlobe.swift` and `Model3DViewController.look(fromWorldDirection:)`: the globe copies the camera's turn every frame; a tap glides the camera (0.55 s, none with Reduce Motion). The section bar now sits above the tool bar and animates in and out.
 - `PageController`: one pull-down for video (anywhere), text, Markdown and G-code (only when scrolled to the top) and Quick Look documents (only when the drag starts within 140 pt of the top, because Quick Look runs in another process and its scrolling can't be read). Photos keep their own pull-down.
-- `ViewerZoom` and `PaneView.viewerZoom`: files opened from a pane's list or grid zoom out of their thumbnail and back into the thumbnail of the file shown. The incoming-preview and storage-review viewers keep the fade.
+- `ViewerZoom` and `PaneView.viewerZoom`: files opened from a pane's grid zoom out of their thumbnail (`zoomThumbnail`) and back into the thumbnail of the file shown. List rows have no zoom source: with one, the long-press menu's Rename never showed its sheet in `testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch` (failed twice; passed once the rows dropped it). The incoming-preview and storage-review viewers keep the fade.
+- `PaneView.body` is split into `paneStack`, `framedPane` and `body`: with the iOS 18 target the single body was past the type checker's limit.
 
 Open:
-- CI on `1db73a6`.
+- CI run 48755650720 on `d567025` passed (IPA and Companion built); only the known non-blocking photo test is allowed to fail.
 - On an iPhone: Circle mode on real holes, the globe's labels, pull-down on PDFs and videos, and whether the system's own zoom drag clashes with the pull-down.
 
 ### Build 43 (1.0.43) — premium look, gestures and features (`dev/build43-premium`, based on `cdbba93`)

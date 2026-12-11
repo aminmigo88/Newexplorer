@@ -364,7 +364,7 @@ Notes:
 - Measure has three modes: Point, Face (the gap between two parallel faces, or the angle between them) and Circle (the diameter of a hole or round edge, and the distance between two centres). Results show ΔX, ΔY and ΔZ.
 - An X/Y/Z globe at the bottom right turns with the model; tap an axis and the view glides to it. Camera presets glide too.
 - Pull down to close now works for videos, documents and text, not only photos. Pages that scroll close only when pulled down from the top.
-- Files open out of their thumbnail and shrink back into it when closed (needs iOS 18, now the minimum).
+- In grid view, files open out of their thumbnail and shrink back into it when closed (needs iOS 18, now the minimum). List view keeps the fade, because the zoom broke the long-press menu on list rows.
 
 ### 1.0.43 (build 43) — development candidate
 
