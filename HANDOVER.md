@@ -17,6 +17,22 @@
 
 ## Current work
 
+### Build 50 (1.0.50) — native Windows Companion window, one setup file, Wi-Fi browsing of the iPhone (`dev/build50`, based on `dev/build49`)
+
+Approved by Amine on 11 Dec 2026 ("Start build 50"). Build 49 is still being tested on his iPhone; no PR and no merge until Amine decides.
+
+What changed:
+- `Windows/NewExplorerCompanion/`: C# .NET 8 WinUI 3 app (Windows App SDK 1.7, unpackaged, self-contained), UI built in code (`HomePage`, `PhotosPage`, `FilesPage`, `SettingsPage`, `TransferQueue`). It talks to the Rust engine's dashboard API on `127.0.0.1:<ui_port>` with the dashboard cookie, and starts the engine (`--background`) when it isn't running. The engine's tray **Open** starts `NewExplorerCompanion.exe --ui-url …` when it sits beside the engine, else the old webview window.
+- `Windows/installer/NewExplorerCompanion.iss`: Inno Setup, per-user (`{localappdata}\Programs\NewExplorer Companion`), Start menu, optional start with Windows (`HKCU\…\Run`, engine `--background`), uninstaller.
+- CI `companion-windows`: `dotnet publish`, ISCC, then `Scripts/windows_screenshots.ps1` installs silently, runs the engine in loopback mode against `Scripts/mock_iphone.py` and photographs the window (artifact `companion-windows-screenshots`).
+- Wi-Fi link: Companion `phone_tunnel.rs` (`POST /_nx/v1/phone-tunnel`, token, TLS or loopback only; `G`/`K` handshake; idle connections closed after 50 s, at most 6 per phone). `usb_bridge.rs` `IphoneLink::{Usb, Wifi}` and `connect_iphone` replace the four direct USB connections; with no cable the watcher reports `connected` with `link: "wifi"`; status adds `link` and `wifi_phones`. App `PhoneWiFiLink.swift` (Network.framework, TLS pinned to the saved SHA-256, 4 lanes) and the **Let my PC browse over Wi-Fi** switch with a PC picker in `USBModeSheet`.
+- Tests: Companion `phone_tunnel` tests, `the_iphone_can_leave_an_https_connection_for_the_dashboard`, `dashboard_reaches_the_iphone_over_wifi_without_a_cable`; `Tests/Build50Tests.swift`.
+
+Open:
+- On a real PC: install the setup file, check the window, Photos, Files, transfers, start with Windows, uninstall.
+- On the iPhone and PC: Wi-Fi switch with the cable unplugged.
+- The setup file is unsigned (SmartScreen warning).
+
 ### Build 49 (1.0.49) — review fixes, lasting measure picks, measure picture, Companion HTTPS (`dev/build49`, based on `dev/build48`)
 
 Approved by Amine on 11 Dec 2026 after the code review: all fixes except 9 and 10 (left for later), feature 4 (measure picture) and lasting measure picks; features 2 (Compare & Sync) and 5 (circle centre distance) were already in the app. No PR and no merge until Amine decides.

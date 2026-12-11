@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.49 (build 49)** · iPhone with iOS 18 or later · SwiftUI
+**Version 1.0.50 (build 50)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -185,12 +185,13 @@ What you can do in each:
 
 ### Wired USB-C Mode (Both Directions, Zero-CLI on Windows)
 
-- **No CMD/PowerShell needed:** Double-click `newexplorer-companion.exe` on Windows. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle) and automatically opens a standalone WebView2 desktop window. Requires Microsoft Edge WebView2 Runtime and Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
+- **No CMD/PowerShell needed:** From 1.0.50, run `NewExplorer-Companion-Setup.exe` once; it installs NewExplorer Companion with its native Windows window and everything it needs. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle). Older versions are a single `newexplorer-companion.exe` with a WebView2 window. USB needs Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
 - **Direction 1 — Browse iPhone Photos & Files from Windows over USB:** Plug in a USB-C cable, tap the USB Cable icon in NewExplorer (or **Location menu → Connect via USB Cable**), and enter the 6-digit pairing PIN in the Windows companion. Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others** and custom albums) with thumbnails, search, video playback, optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP** — plus browse, search, upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders (or mount via WebDAV at `http://127.0.0.1:8089/iphone/dav/`).
 - **Direction 2 — Browse Windows PC from NewExplorer on iPhone over USB (Wi-Fi off):** Choose your shared Windows folder inside the desktop companion's visual folder picker (persisted across reboots). In NewExplorer's **USB Cable Mode** sheet, tap **Open `<PC>` in Pane A / B** to browse and transfer files at full USB-C speed using the 4-stream parallel Fast Companion engine with Wi-Fi turned off.
 - **Security:** NewExplorer's USB server binds strictly to `127.0.0.1` (unreachable from Wi-Fi), requires explicit **USB Cable Mode** + the 6-digit pairing PIN, and keeps the screen awake automatically while active.
 - **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
 - **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
+- **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC (it has to be saved in NewExplorer over `https://` first). The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
 - **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
 
 ### Archives
@@ -359,6 +360,12 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.50 (build 50) — development candidate
+
+- Windows: NewExplorer Companion has a native Windows window (WinUI 3, Mica, light and dark), in place of the web page. Home shows the iPhone and the PIN entry, then **Photos**, **iPhone Files** and **Settings**; transfers run in a queue at the bottom of the window.
+- Windows: one installer, `NewExplorer-Companion-Setup.exe`, with everything included (no WebView2 or .NET to install). It adds a Start menu entry and an uninstaller, and can start NewExplorer Companion with Windows. It installs for the current user only, so it needs no administrator rights. The file isn't signed yet, so Windows SmartScreen may warn the first time.
+- **Let my PC browse over Wi-Fi** (USB Cable Mode): the PC can browse the iPhone without the cable. The iPhone connects to NewExplorer Companion over HTTPS, only to the certificate saved when the PC was added, and the PC still needs the PIN. Nothing on the iPhone listens on Wi-Fi. NewExplorer has to stay open on the iPhone.
 
 ### 1.0.49 (build 49) — development candidate
 

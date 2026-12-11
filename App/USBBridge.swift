@@ -22,6 +22,8 @@ final class USBSettings: ObservableObject {
     nonisolated static let appFilesKey = "usbShareAppFiles.v1"
     nonisolated static let onMyIPhoneKey = "usbShareOnMyIPhone.v1"
     nonisolated static let iCloudKey = "usbShareICloudDrive.v1"
+    nonisolated static let wifiLinkKey = "usbWiFiLink.v1"
+    nonisolated static let wifiLinkServerKey = "usbWiFiLinkServer.v1"
 
     private let defaults: UserDefaults
 
@@ -29,6 +31,10 @@ final class USBSettings: ObservableObject {
     @Published var shareAppFiles: Bool { didSet { defaults.set(shareAppFiles, forKey: Self.appFilesKey) } }
     @Published var shareOnMyIPhone: Bool { didSet { defaults.set(shareOnMyIPhone, forKey: Self.onMyIPhoneKey) } }
     @Published var shareICloudDrive: Bool { didSet { defaults.set(shareICloudDrive, forKey: Self.iCloudKey) } }
+    /// "Let my PC browse over Wi-Fi": while USB Cable Mode runs, keep a link open to a saved Companion.
+    @Published var wifiLink: Bool { didSet { defaults.set(wifiLink, forKey: Self.wifiLinkKey) } }
+    /// The saved Companion (its `SavedWebDAVServer.id`) the Wi-Fi link goes to.
+    @Published var wifiLinkServerID: String { didSet { defaults.set(wifiLinkServerID, forKey: Self.wifiLinkServerKey) } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -36,6 +42,8 @@ final class USBSettings: ObservableObject {
         shareAppFiles = defaults.object(forKey: Self.appFilesKey) as? Bool ?? true
         shareOnMyIPhone = defaults.object(forKey: Self.onMyIPhoneKey) as? Bool ?? true
         shareICloudDrive = defaults.object(forKey: Self.iCloudKey) as? Bool ?? true
+        wifiLink = defaults.object(forKey: Self.wifiLinkKey) as? Bool ?? false
+        wifiLinkServerID = defaults.string(forKey: Self.wifiLinkServerKey) ?? ""
     }
 
     nonisolated static func currentPolicy(defaults: UserDefaults = .standard) -> USBSharePolicy {
@@ -2153,6 +2161,10 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var companionUpdateMessage: String?
     @Published private(set) var pcTransfer: USBPCTransferSnapshot?
     private var pcTransferExpiry: Task<Void, Never>?
+    /// The Wi-Fi link to the PC ("Let my PC browse over Wi-Fi"), while it runs.
+    @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
+    @Published private(set) var wifiLinkPCName: String?
+    private var wifiLink: PhoneWiFiLink?
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
@@ -2240,10 +2252,47 @@ final class USBBridgeService: ObservableObject {
         localProxyPort = rev.localProxyPort
         isRunning = true
         wakeToken = ScreenWakeLock.shared.acquire()
+        refreshWiFiLink()
+    }
+
+    /// The saved Companions the Wi-Fi link can go to.
+    var wifiLinkCandidates: [SavedWebDAVServer] {
+        SavedWebDAVServers.shared.all.filter(PhoneWiFiLinkTarget.eligible)
+    }
+
+    /// Starts, restarts or stops the Wi-Fi link to match the switch, the chosen PC and USB Cable Mode.
+    func refreshWiFiLink(settings: USBSettings = .shared) {
+        let candidates = wifiLinkCandidates
+        let server = candidates.first { $0.id == settings.wifiLinkServerID } ?? candidates.first
+        var target: PhoneWiFiLinkTarget?
+        if isRunning, settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
+            target = PhoneWiFiLinkTarget(server: server, token: token)
+        }
+        if let current = wifiLink, current.target == target { return }
+        wifiLink?.stop()
+        wifiLink = nil
+        wifiLinkState = .off
+        wifiLinkPCName = nil
+        guard let target, iphonePort > 0 else { return }
+        let gen = generation
+        let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort) { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.wifiLink?.target == target else { return }
+                self.wifiLinkState = state
+            }
+        }
+        wifiLink = link
+        wifiLinkPCName = target.pcName
+        wifiLinkState = .connecting
+        link.start()
     }
 
     func stop() {
         generation &+= 1
+        wifiLink?.stop()
+        wifiLink = nil
+        wifiLinkState = .off
+        wifiLinkPCName = nil
         httpServer?.stop()
         httpServer = nil
         reverseTunnel?.stop()
@@ -2441,6 +2490,7 @@ struct USBModeSheet: View {
                         Text("Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                        wifiLinkRows
                     }
 
                     Section("2. Browse Windows PC on iPhone") {
@@ -2515,7 +2565,9 @@ struct USBModeSheet: View {
                     Toggle("App files", isOn: $settings.shareAppFiles)
                     Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
                     Toggle("iCloud Drive (granted folders)", isOn: $settings.shareICloudDrive)
-                    Text("Only reachable through your physical USB cable (127.0.0.1 loopback — never exposed on Wi-Fi). Keep NewExplorer open during transfers.")
+                    Text(settings.wifiLink
+                         ? "Reachable through the USB cable, and over Wi-Fi only by the PC picked above, through an encrypted connection this iPhone makes to it. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers."
+                         : "Only reachable through your physical USB cable (127.0.0.1 loopback — never exposed on Wi-Fi). Keep NewExplorer open during transfers.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -2538,6 +2590,59 @@ struct USBModeSheet: View {
                     startBridge()
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var wifiLinkRows: some View {
+        let candidates = bridge.wifiLinkCandidates
+        Toggle(isOn: $settings.wifiLink) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Let my PC browse over Wi-Fi")
+                Text(wifiLinkCaption(hasCandidates: !candidates.isEmpty))
+                    .font(.footnote)
+                    .foregroundStyle(wifiLinkFailed ? .orange : .secondary)
+                    .accessibilityIdentifier("usb-wifi-link-status")
+            }
+        }
+        .accessibilityIdentifier("usb-wifi-link-toggle")
+        .onChange(of: settings.wifiLink) { _, _ in bridge.refreshWiFiLink() }
+        if settings.wifiLink, candidates.count > 1 {
+            Picker("PC", selection: $settings.wifiLinkServerID) {
+                ForEach(candidates) { server in
+                    Text(server.title).tag(server.id)
+                }
+            }
+            .accessibilityIdentifier("usb-wifi-link-pc")
+            .onChange(of: settings.wifiLinkServerID) { _, _ in bridge.refreshWiFiLink() }
+            .onAppear {
+                if !candidates.contains(where: { $0.id == settings.wifiLinkServerID }), let first = candidates.first {
+                    settings.wifiLinkServerID = first.id
+                }
+            }
+        }
+    }
+
+    private var wifiLinkFailed: Bool {
+        if case .failed = bridge.wifiLinkState { return true }
+        return false
+    }
+
+    private func wifiLinkCaption(hasCandidates: Bool) -> String {
+        guard settings.wifiLink else {
+            return "The PC can also reach this iPhone without the cable, through an encrypted connection this iPhone makes to it. Keep NewExplorer open."
+        }
+        guard hasCandidates else {
+            return "Connect to NewExplorer Companion on your PC over Wi-Fi (https) once in NewExplorer, then it can be used here."
+        }
+        let pc = bridge.wifiLinkPCName ?? "your PC"
+        switch bridge.wifiLinkState {
+        case .off, .connecting:
+            return "Connecting to \(pc) over Wi-Fi…"
+        case .ready:
+            return "\(pc) can browse this iPhone over Wi-Fi with the PIN. Keep NewExplorer open."
+        case let .failed(message):
+            return message
         }
     }
 
