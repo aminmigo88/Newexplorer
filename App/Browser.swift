@@ -2268,11 +2268,13 @@ struct PaneView: View {
         if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
-        Group {
-            if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-            else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
-        }
-        .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
+        if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+    }
+    // The viewer zooms out of this thumbnail and back into it.
+    private func zoomThumbnail(_ row: Entry, side: CGFloat) -> some View {
+        thumbnail(row, side: side)
+            .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
     }
     @ViewBuilder private func rowView(_ row: Entry) -> some View {
         HStack {
@@ -2315,7 +2317,7 @@ struct PaneView: View {
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    thumbnail(row, side: Thumbnail.gridSide)
+                    zoomThumbnail(row, side: Thumbnail.gridSide)
                     if pane.selecting && selectable(row) {
                         Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
