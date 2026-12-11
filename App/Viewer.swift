@@ -380,7 +380,7 @@ struct SharedFile: Identifiable {
     let url: URL
 }
 
-// Full-screen viewer: swipe for the next or previous file, swipe in from the left edge (or pull a photo down)
+// Full-screen viewer: swipe for the next or previous file, swipe in from the left edge (or pull the page down)
 // to go back to the folder, tap a photo to hide or show the bars, Info, Edit, Share, and Send to the other pane.
 struct ViewerView: View {
     @StateObject private var model: ViewerModel
@@ -402,11 +402,15 @@ struct ViewerView: View {
     @State private var shown = false
     @State private var leaving = false
     @State private var size = CGSize.zero
+    // Where the file's thumbnail is, so the viewer opens out of it and shrinks back into it (iOS 18 zoom).
+    private let zoom: Namespace.ID?
 
-    init(request: ViewerRequest, other: Pane, transfers: TransferCenter) {
+    init(request: ViewerRequest, other: Pane, transfers: TransferCenter, zoom: Namespace.ID? = nil) {
         _model = StateObject(wrappedValue: ViewerModel(request))
         _other = ObservedObject(wrappedValue: other)
         _transfers = ObservedObject(wrappedValue: transfers)
+        self.zoom = zoom
+        _shown = State(initialValue: zoom != nil)
     }
 
     private var entry: Entry { model.current }
@@ -479,6 +483,7 @@ struct ViewerView: View {
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
         .sheet(item: $sharing) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
         .onDisappear { model.cleanup(deferringRemovalTo: transfers) }
+        .modifier(ViewerZoom(sourceID: entry.id, namespace: zoom))
     }
 
     // The viewer moves with the finger; nil means the swipe was let go short of closing, so it springs back.
@@ -491,6 +496,12 @@ struct ViewerView: View {
     private func leave() {
         guard !leaving else { return }
         leaving = true
+        if zoom != nil {
+            // The zoom carries the page back into its thumbnail.
+            withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero }
+            dismiss()
+            return
+        }
         let exit: CGSize
         if reduceMotion { exit = dragOffset }
         else if dragOffset.height > dragOffset.width { exit = CGSize(width: 0, height: max(size.height, 400)) }
@@ -564,6 +575,16 @@ struct ViewerView: View {
             do { sharing = SharedFile(url: try await model.file(for: current)) }
             catch { problem = error.localizedDescription }
         }
+    }
+}
+
+// Opens the viewer out of the file's thumbnail and closes it back into the thumbnail of the file shown.
+struct ViewerZoom: ViewModifier {
+    let sourceID: String
+    let namespace: Namespace.ID?
+    func body(content: Content) -> some View {
+        if let namespace { content.navigationTransition(.zoom(sourceID: sourceID, in: namespace)) }
+        else { content }
     }
 }
 
@@ -695,7 +716,7 @@ enum PageContent {
     case failure(String)
 }
 
-final class PageController: UIViewController {
+final class PageController: UIViewController, UIGestureRecognizerDelegate {
     let index: Int
     // How many files the viewer has, and how to move to a neighbour; set by the pager.
     var count = 1
@@ -709,6 +730,21 @@ final class PageController: UIViewController {
     private var player: AVPlayer?
     private var previewSource: QuickLookSource?
     private let spinner = UIActivityIndicatorView(style: .large)
+    // Pull down to go back to the folder, for videos, documents and text as well as photos (build 44).
+    private var pullDown: UIPanGestureRecognizer?
+    private var pullKind = PullKind.none
+    private let pullFeedback = ThresholdFeedback()
+
+    enum PullKind: Equatable {
+        case none
+        // Nothing inside scrolls up and down (a video): a downward drag anywhere closes.
+        case still
+        // Text, Markdown and G-code scroll here: a downward drag closes only at the top.
+        case scrolling
+        // Quick Look shows documents in another process, so how far they are scrolled can't be read:
+        // a downward drag closes when it starts near the top of the page.
+        case document
+    }
 
     init(index: Int, cancelWhenHidden: Bool, load: @escaping () async -> PageContent) {
         self.index = index
@@ -761,12 +797,16 @@ final class PageController: UIViewController {
             let preview = QLPreviewController()
             preview.dataSource = source
             embed(preview)
+            addPullDown(.document)
         case let .text(doc, mono, filename):
             embed(TextPreviewController(document: doc, monospaced: mono, filename: filename))
+            addPullDown(.scrolling)
         case let .markdown(doc, html):
             embed(MarkdownPreviewController(document: doc, html: html))
+            addPullDown(.scrolling)
         case let .gcode(doc, model, extras):
             embed(GCodePreviewController(document: doc, model: model, extras: extras))
+            addPullDown(.scrolling)
         case let .image(image):
             let imageController = ZoomImageController(image: image)
             imageController.close = { [weak self] in self?.close?() }
@@ -787,6 +827,7 @@ final class PageController: UIViewController {
             controller.player = player
             self.player = player
             embed(controller)
+            addPullDown(.still)
         case let .failure(message):
             let label = UILabel()
             label.text = message.isEmpty ? "This item can’t be shown." : message
@@ -804,6 +845,71 @@ final class PageController: UIViewController {
     func lockPaging(_ locked: Bool) {
         guard let pager = parent as? UIPageViewController else { return }
         for case let scroll as UIScrollView in pager.view.subviews { scroll.isScrollEnabled = !locked }
+    }
+
+    private func addPullDown(_ kind: PullKind) {
+        pullKind = kind
+        guard pullDown == nil else { return }
+        let pull = UIPanGestureRecognizer(target: self, action: #selector(pulled(_:)))
+        pull.delegate = self
+        view.addGestureRecognizer(pull)
+        pullDown = pull
+    }
+    @objc private func pulled(_ pan: UIPanGestureRecognizer) {
+        let distance = pan.translation(in: view).y
+        switch pan.state {
+        case .began, .changed:
+            drag?(CGSize(width: 0, height: max(0, distance)))
+            pullFeedback.update(ZoomImageController.closesOnPullDown(distance: distance, speed: 0, height: view.bounds.height))
+        case .ended:
+            pullFeedback.reset()
+            if ZoomImageController.closesOnPullDown(distance: distance, speed: pan.velocity(in: view).y, height: view.bounds.height) { close?() }
+            else { drag?(nil) }
+        default:
+            pullFeedback.reset()
+            drag?(nil)
+        }
+    }
+    // The scroll view under the finger that scrolls up and down, if there is one.
+    private func verticalScroll(at point: CGPoint) -> UIScrollView? {
+        var hit = view.hitTest(point, with: nil)
+        while let current = hit, current !== view {
+            if let scroll = current as? UIScrollView, scroll.isScrollEnabled,
+               scroll.contentSize.height + scroll.adjustedContentInset.top + scroll.adjustedContentInset.bottom > scroll.bounds.height + 1 {
+                return scroll
+            }
+            hit = current.superview
+        }
+        return nil
+    }
+    /// Whether a drag starts a pull-down: mostly downwards, and only from the top where the page scrolls.
+    /// `scrollAtTop` is nil when it can't be read; then the drag has to start within `topBand` of the top.
+    nonisolated static func beginsPull(kind: PullKind, velocity: CGPoint, scrollAtTop: Bool?, startY: CGFloat, topBand: CGFloat) -> Bool {
+        guard kind != .none, velocity.y > 0, velocity.y > abs(velocity.x) * 1.5 else { return false }
+        switch kind {
+        case .none: return false
+        case .still: return scrollAtTop ?? true
+        case .scrolling: return scrollAtTop ?? true
+        case .document: return scrollAtTop ?? (startY <= topBand)
+        }
+    }
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pull = pullDown, gestureRecognizer === pull else { return true }
+        let start = pull.location(in: view)
+        let atTop = verticalScroll(at: start).map { $0.contentOffset.y <= -$0.adjustedContentInset.top + 1 }
+        return Self.beginsPull(kind: pullKind, velocity: pull.velocity(in: view), scrollAtTop: atTop,
+                               startY: start.y, topBand: view.safeAreaInsets.top + 140)
+    }
+    // Sliders and buttons (a video's scrubber) keep their drags.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === pullDown else { return true }
+        return !(touch.view is UIControl)
+    }
+    // Scrolling and the page swipe wait until a pull-down has failed, which happens at once when it can't start.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pull = pullDown, gestureRecognizer === pull else { return false }
+        return otherGestureRecognizer.view is UIScrollView
     }
 
     private func embed(_ child: UIViewController) {

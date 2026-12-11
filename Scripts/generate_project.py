@@ -19,7 +19,7 @@ def lst(k,settings):
                      DEBUG_INFORMATION_FORMAT='dwarf' if env=='Debug' else 'dwarf-with-dsym')
         ls.append(obj(k+env,'XCBuildConfiguration',name=env,buildSettings=d))
     return obj(k+'cfg','XCConfigurationList',buildConfigurations=ls,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
-rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='17.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))
+rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='18.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))
 packs=[]
 for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel/ZIPFoundation','0.9.20'),('PLzmaSDK','OlehKulykov/PLzmaSDK','1.6.2'),('Citadel','orlandos-nl/Citadel','0.12.1'),('LibArchive','kmworks/libarchive-swift','0.1.6')]:
     if n in ('Citadel', 'AMSMB2'):
@@ -113,7 +113,7 @@ for target,folder,ext,typ in targets:
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests', 'Widget': '.transferactivity'}[folder]
-    build_number = '43'
+    build_number = '44'
     marketing_version = f'1.0.{build_number}'
     cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':marketing_version,'CURRENT_PROJECT_VERSION':build_number}
     phases=[sources,fw,resourcePhase]

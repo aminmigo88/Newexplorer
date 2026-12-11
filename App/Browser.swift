@@ -1545,6 +1545,7 @@ struct EmptyStateLabel: View {
 }
 
 struct PaneView: View {
+    @Namespace private var viewerZoom
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var pane: Pane
@@ -2150,7 +2151,7 @@ struct PaneView: View {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true { Task { await pane.reload() } }
             viewerOutcome = nil
         }) { request in
-            ViewerView(request: request, other: other, transfers: transfers)
+            ViewerView(request: request, other: other, transfers: transfers, zoom: viewerZoom)
         }
         .sheet(item: $info) { InfoView($0) }
         .sheet(item: $sharing, onDismiss: {
@@ -2260,8 +2261,11 @@ struct PaneView: View {
         if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
-        if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+        Group {
+            if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
+            else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+        }
+        .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
     }
     @ViewBuilder private func rowView(_ row: Entry) -> some View {
         HStack {
@@ -2448,11 +2452,9 @@ struct PaneView: View {
                 }
 
     }
-    // The viewer fades and grows in by itself (see ViewerView), so the cover's slide-up is left out.
+    // The viewer zooms out of the tapped thumbnail (see ViewerZoom), so the cover's slide-up is replaced.
     private func present(_ request: ViewerRequest) {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { viewing = request }
+        viewing = request
     }
     private func activate(_ row: Entry) {
         if let folder = home(row) {

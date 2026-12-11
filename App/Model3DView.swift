@@ -1,5 +1,6 @@
 import UIKit
 import SceneKit
+import simd
 import SceneKit.ModelIO
 import ModelIO
 
@@ -127,6 +128,8 @@ final class Model3DViewController: UIViewController {
     private let sectionSlider = UISlider()
     private let previousButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
+    private var modelOrientation = simd_quatf(angle: 0, axis: [1, 0, 0])
+    private(set) var globe: AxisGlobeView?
     // One material per color; those in the foreground color follow light and dark mode.
     private var materials: [MaterialKey: SCNMaterial] = [:]
 
@@ -186,6 +189,7 @@ final class Model3DViewController: UIViewController {
         let holder = SCNNode()
         holder.addChildNode(model)
         if zUp { holder.eulerAngles = SCNVector3(-Float.pi / 2, 0, 0) }
+        modelOrientation = holder.simdOrientation
         scene.rootNode.addChildNode(holder)
 
         let ambient = SCNNode()
@@ -230,6 +234,7 @@ final class Model3DViewController: UIViewController {
         inspection?.install(after: doubleTap)
 
         setupSectionBar()
+        setupGlobe()
 
         setUpButton(previousButton, symbol: "chevron.left", action: #selector(showPrevious))
         setUpButton(nextButton, symbol: "chevron.right", action: #selector(showNext))
@@ -290,9 +295,45 @@ final class Model3DViewController: UIViewController {
 
             sectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             sectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            sectionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14)
+            // Above the tool bar, where the thumb already is.
+            sectionBar.bottomAnchor.constraint(equalTo: inspection?.toolbar.superview != nil ? inspection!.toolbar.topAnchor : view.safeAreaLayoutGuide.bottomAnchor,
+                                               constant: -10)
         ])
     }
+
+    // The X/Y/Z globe at the bottom right, beside the tool bar.
+    private func setupGlobe() {
+        let globe = AxisGlobeView(modelOrientation: modelOrientation)
+        globe.follow = sceneView
+        globe.onPick = { [weak self] direction in self?.look(fromWorldDirection: direction) }
+        globe.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(globe)
+        let anchor = inspection?.toolbar.superview != nil ? inspection!.toolbar.centerYAnchor : view.safeAreaLayoutGuide.bottomAnchor
+        NSLayoutConstraint.activate([
+            globe.widthAnchor.constraint(equalToConstant: 72),
+            globe.heightAnchor.constraint(equalToConstant: 72),
+            globe.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -4),
+            globe.centerYAnchor.constraint(equalTo: anchor, constant: inspection?.toolbar.superview != nil ? 0 : -44)
+        ])
+        self.globe = globe
+    }
+
+    /// Turns the camera, smoothly, to look at the model from a direction in scene space.
+    func look(fromWorldDirection direction: SIMD3<Float>) {
+        sceneView.defaultCameraController.stopInertia()
+        let viewpoint = sceneView.pointOfView ?? camera
+        let place = AxisGlobeView.placement(direction: direction, distance: cameraDistance)
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = Self.cameraGlide
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
+        viewpoint.simdPosition = place.position
+        viewpoint.simdLook(at: .zero, up: place.up, localFront: [0, 0, -1])
+        SCNTransaction.commit()
+        sceneView.defaultCameraController.target = SCNVector3(0, 0, 0)
+    }
+
+    /// How long the camera takes to glide to a new view; instant with Reduce Motion.
+    static var cameraGlide: CFTimeInterval { UIAccessibility.isReduceMotionEnabled ? 0 : 0.55 }
 
     private func setUpButton(_ button: UIButton, symbol: String, action: Selector) {
         var configuration = UIButton.Configuration.gray()
@@ -336,7 +377,8 @@ final class Model3DViewController: UIViewController {
         let viewpoint = sceneView.pointOfView ?? camera
         let d = cameraDistance
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.28
+        SCNTransaction.animationDuration = Self.cameraGlide
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
         viewpoint.camera?.fieldOfView = 45
         switch preset {
         case .iso:
@@ -376,7 +418,19 @@ final class Model3DViewController: UIViewController {
         }
         inspection?.activeSectionAxis = axis
         inspection?.refresh()
-        sectionBar.isHidden = (axis == .off)
+        let showing = axis != .off
+        if showing && sectionBar.isHidden {
+            sectionBar.alpha = 0
+            sectionBar.transform = CGAffineTransform(translationX: 0, y: 14)
+            sectionBar.isHidden = false
+        }
+        UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.sectionBar.alpha = showing ? 1 : 0
+            self.sectionBar.transform = showing ? .identity : CGAffineTransform(translationX: 0, y: 14)
+        } completion: { _ in
+            if self.sectionAxis == .off { self.sectionBar.isHidden = true }
+        }
         applySectionUniforms()
     }
 
