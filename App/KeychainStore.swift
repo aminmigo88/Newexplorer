@@ -10,7 +10,8 @@ struct KeychainStore: Sendable {
     static let sftp = KeychainStore(service: "Newexplorer.SFTP")
     static let webDAV = KeychainStore(service: "Newexplorer.WebDAV")
 
-    private func item(_ account: String) -> [String: Any] {
+    // The search keys for one secret; internal so tests can check them without a Keychain.
+    func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
     @discardableResult
