@@ -8,6 +8,8 @@ private enum MeshFind: Sendable {
     case face(SIMD3<Float>, [SIMD3<Float>])
     case circle(MeasuredCircle)
     case edge(MeasuredEdge)
+    /// A curved edge, such as a rim, followed all the way along.
+    case round(MeasuredRoundEdge)
     case nothing
 }
 
@@ -20,7 +22,10 @@ private enum MeshFind: Sendable {
     private weak var scene: SCNView?
     private weak var host: UIViewController?
     /// How far above the tool bar the measure and cut panels sit, clear of the 3D view's globe.
-    nonisolated static let aboveToolbar: CGFloat = 34
+    nonisolated static let aboveToolbar: CGFloat = 72
+    /// How far from an edge a tap still picks it, in marker sizes (a marker is 0.4% of the distance to the
+    /// camera, so this is about a fingertip on screen).
+    nonisolated static let snapMarkers: Float = 6
     // The tool bar at the bottom: one tap for each tool.
     let toolbar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let toolStack = UIStackView()
@@ -370,15 +375,21 @@ private enum MeshFind: Sendable {
         let rawIndex = MeshMeasure.rawTriangleIndex(starts: starts, geometryIndex: hit.geometryIndex, faceIndex: hit.faceIndex)
         let hitNormal = simd_normalize(root.simdConvertVector(hit.simdWorldNormal, from: nil))
         let world = hit.simdWorldCoordinates
+        // About a fingertip on screen: a tap this close to an edge still picks it.
+        let reach = size * Self.snapMarkers
         finding = Task { [weak self] in
             let result: (MeshMeasure.Mesh?, MeshFind) = await Task.detached(priority: .userInitiated) {
                 let mesh = cached?.mesh ?? raw.map { MeshMeasure.Mesh(positions: $0.positions, triangles: $0.triangles) }
                 guard let mesh, let start = mesh.tappedTriangle(rawIndex: rawIndex, at: tap) else { return (mesh, .nothing) }
                 switch mode {
                 case .circle:
-                    return (mesh, mesh.circle(around: start).map { MeshFind.circle($0) } ?? MeshFind.nothing)
+                    return (mesh, mesh.circle(near: tap, from: start, reach: reach).map { MeshFind.circle($0) } ?? MeshFind.nothing)
                 case .edge:
-                    return (mesh, mesh.edge(near: tap, from: start).map { MeshFind.edge($0) } ?? MeshFind.nothing)
+                    switch mesh.pickEdge(near: tap, from: start, reach: reach) {
+                    case let .straight(edge)?: return (mesh, MeshFind.edge(edge))
+                    case let .round(edge)?: return (mesh, MeshFind.round(edge))
+                    case nil: return (mesh, MeshFind.nothing)
+                    }
                 default:
                     guard let flat = mesh.flatFace(from: start) else { return (mesh, .nothing) }
                     var corners: [SIMD3<Float>] = []
@@ -408,6 +419,8 @@ private enum MeshFind: Sendable {
             showCircle(circle, size: size)
         case let (.edge, .edge(edge)):
             showEdge(edge, size: size)
+        case let (.edge, .round(edge)):
+            showRoundEdge(edge, size: size)
         case (.edge, _):
             status.text = "No sharp edge near there\nTap close to an edge of the model"
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -465,6 +478,19 @@ private enum MeshFind: Sendable {
             addLine(from: a, to: b, size: size * 1.4)
             refresh()
         }
+    }
+
+    /// A round edge stands on its own: it is lit up along its whole length, with its size.
+    private func showRoundEdge(_ edge: MeasuredRoundEdge, size: Float) {
+        clearMeasurement()
+        if marks.parent == nil { scene?.scene?.rootNode.addChildNode(marks) }
+        let points = edge.points.map { root.simdConvertPosition($0, to: nil) }
+        for i in points.indices.dropFirst() { addLine(from: points[i - 1], to: points[i], size: size * 1.4) }
+        if edge.closed, let first = points.first, let last = points.last { addLine(from: last, to: first, size: size * 1.4) }
+        addDot(at: root.simdConvertPosition(edge.circle.center, to: nil), size: size)
+        status.text = MeshMeasure.roundEdgeText(edge) + "\nA round edge is measured on its own"
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        refresh()
     }
 
     /// Lights up a whole flat face with a see-through orange layer, lifted a little off the face.

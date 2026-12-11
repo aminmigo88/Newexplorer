@@ -17,6 +17,22 @@
 
 ## Current work
 
+### Build 47 (1.0.47) — trackball globe, thinner lines, badge and globe placement, round edges in Circle and Edge (`dev/build47`, based on `30409dd`)
+
+Approved by Amine on 11 Dec 2026 after trying build 46. No PR and no merge until Amine decides.
+
+What changed:
+- Globe drag: `AxisGlobeView.trackball` turns the camera about its own up and right axes around the target (no elevation clamp, no `lookAt` with world up), used by `Model3DViewController.orbit(yaw:pitch:)`. The old `orbit(offset:yaw:pitch:)` stays for Build45Tests. The one-finger model drag is unchanged.
+- `ModelOutline.outlineWidth` 0.0006 (was 0.0012); edge lines use `Model3DViewController.edgeGrey` (0.4).
+- Badge: `PreviewTypeBadge.inset(side:)` (8% of the side, at least 3 pt) moves the badge inside the corner in `FileThumbnail` and `PhotoThumbnail`; the zoom transition source clips thumbnails to `Thumbnail.shape`, which cut the old outside offset.
+- Globe bottom pinned to the tool bar's bottom when the tool bar shows; `CADInspector.aboveToolbar` 72 (was 34).
+- `MeshMeasure`: `sharpEdge(near:from:reach:)`, `chain(_:_:)` (follows sharp links, turns under 40°, closed when it returns), `pickEdge` (straight → `MeasuredEdge`, round → `MeasuredRoundEdge` with a circle fit on the chain's plane), and `circle(near:from:reach:)` (round wall first, else the nearest round edge). `CADInspector.findOnMesh` uses a reach of `snapMarkers` (6) marker sizes; Edge shows a round edge with `showRoundEdge`.
+- Tests: `Tests/Build47Tests.swift`.
+
+Open:
+- On an iPhone: globe drag over the poles, line thickness, badge and globe placement, Circle and Edge on real STL and STEP rims.
+- Still unanswered: zoom open/close on list rows too, and which model gave a wrong Face number.
+
 ### Build 46 (1.0.46) — outline shading, springy tab and pane moves with haptics, bigger globe (`dev/build46`, based on `d2ec484`)
 
 Approved by Amine on 11 Dec 2026 after trying build 45. No PR and no merge until Amine decides.

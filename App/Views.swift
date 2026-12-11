@@ -290,7 +290,7 @@ struct PhotoThumbnail: View {
                     .clipShape(Thumbnail.shape(side))
                     .transition(.opacity)
                 PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
-                    .offset(x: 2, y: 2)
+                    .offset(x: -PreviewTypeBadge.inset(side: side), y: -PreviewTypeBadge.inset(side: side))
             } else {
                 FileTypeIconView(style: style, isFolder: false, side: side)
             }

@@ -142,6 +142,8 @@ final class Model3DViewController: UIViewController {
         _geometry.position = scn_node.inverseModelViewTransform * viewPosition;
         """
     private static let outlineColor = UIColor(white: 0.14, alpha: 1)
+    /// Edge lines are a lighter grey than the outline, so they read as fine lines.
+    nonisolated static let edgeGrey: CGFloat = 0.4
     /// Edge lines and the outline are left out when a tap picks or measures a part.
     nonisolated static let outlineMask = 4
 
@@ -393,12 +395,18 @@ final class Model3DViewController: UIViewController {
         globe.onDrag = { [weak self] yaw, pitch in self?.orbit(yaw: yaw, pitch: pitch) }
         globe.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(globe)
-        let anchor = inspection?.toolbar.superview != nil ? inspection!.toolbar.centerYAnchor : view.safeAreaLayoutGuide.bottomAnchor
+        // Its bottom lines up with the tool bar's bottom, inside the safe area, so nothing is cut off.
+        let bottom: NSLayoutConstraint
+        if let toolbar = inspection?.toolbar, toolbar.superview != nil {
+            bottom = globe.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor)
+        } else {
+            bottom = globe.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        }
         NSLayoutConstraint.activate([
             globe.widthAnchor.constraint(equalToConstant: Self.globeSize),
             globe.heightAnchor.constraint(equalToConstant: Self.globeSize),
             globe.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -Self.globeInset),
-            globe.centerYAnchor.constraint(equalTo: anchor, constant: inspection?.toolbar.superview != nil ? 0 : -(Self.globeSize / 2 + 8))
+            bottom
         ])
         // The tool bar moves left so it never runs under the globe.
         if let toolbar = inspection?.toolbar, toolbar.superview != nil {
@@ -427,11 +435,13 @@ final class Model3DViewController: UIViewController {
         controller.stopInertia()
         let viewpoint = sceneView.pointOfView ?? camera
         let target = SIMD3<Float>(controller.target)
-        let place = target + AxisGlobeView.orbit(offset: viewpoint.simdPosition - target, yaw: yaw, pitch: pitch)
+        // Free turning in every direction, with no stop over the top or bottom.
+        let place = AxisGlobeView.trackball(position: viewpoint.simdPosition, orientation: viewpoint.simdOrientation,
+                                            target: target, yaw: yaw, pitch: pitch)
         SCNTransaction.begin()
         SCNTransaction.animationDuration = 0
-        viewpoint.simdPosition = place
-        viewpoint.simdLook(at: target, up: [0, 1, 0], localFront: [0, 0, -1])
+        viewpoint.simdPosition = place.position
+        viewpoint.simdOrientation = place.orientation
         SCNTransaction.commit()
     }
 
@@ -631,7 +641,7 @@ final class Model3DViewController: UIViewController {
     private lazy var edgeMaterial: SCNMaterial = {
         let made = SCNMaterial()
         made.lightingModel = .constant
-        made.diffuse.contents = Model3DViewController.outlineColor
+        made.diffuse.contents = UIColor(white: Model3DViewController.edgeGrey, alpha: 1)
         made.isDoubleSided = true
         made.shaderModifiers = [.geometry: Model3DViewController.edgeLiftShader]
         return made

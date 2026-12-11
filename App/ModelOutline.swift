@@ -9,8 +9,8 @@ enum ModelOutline {
     static let sharpDegrees: Float = 30
     /// Models with more triangles than this get no lines, so they stay smooth to turn.
     static let maxTriangles = 300_000
-    /// How thick the outline is, as a share of the distance to the camera (about one point on a phone).
-    static let outlineWidth: Float = 0.0012
+    /// How thick the outline is, as a share of the distance to the camera (about half a point on a phone).
+    static let outlineWidth: Float = 0.0006
 
     struct Result: Sendable {
         /// The corners, welded, each with a smooth normal that points out of the shape.

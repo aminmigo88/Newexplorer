@@ -44,6 +44,17 @@ final class AxisGlobeView: SCNView, SCNSceneRendererDelegate {
         return SIMD3<Float>(flat * sin(azimuth), r * sin(elevation), flat * cos(azimuth))
     }
 
+    /// Turns a camera around its target like a trackball, the way Google Earth turns the globe: `yaw` turns
+    /// around the camera's own up direction and `pitch` around its own right direction, so a drag keeps
+    /// turning the same way on screen with no stop at the top or bottom.
+    nonisolated static func trackball(position: SIMD3<Float>, orientation: simd_quatf, target: SIMD3<Float>,
+                                      yaw: Float, pitch: Float) -> (position: SIMD3<Float>, orientation: simd_quatf) {
+        let up = orientation.act(SIMD3<Float>(0, 1, 0))
+        let right = orientation.act(SIMD3<Float>(1, 0, 0))
+        let turn = simd_quatf(angle: -yaw, axis: up) * simd_quatf(angle: -pitch, axis: right)
+        return (target + turn.act(position - target), simd_normalize(turn * orientation))
+    }
+
     /// `modelOrientation` is the turn the viewer gives the model (Z-up files are stood upright).
     init(modelOrientation: simd_quatf) {
         super.init(frame: CGRect(x: 0, y: 0, width: 84, height: 84), options: nil)

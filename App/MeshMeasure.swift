@@ -50,6 +50,20 @@ struct MeasuredEdge: Equatable, Sendable {
     }
 }
 
+/// A curved sharp edge picked by a tap, such as the rim of a disc or the edge of a hole: its points in order
+/// and the circle it follows. `closed` when it goes all the way round.
+struct MeasuredRoundEdge: Equatable, Sendable {
+    var points: [SIMD3<Float>]
+    var closed: Bool
+    var circle: MeasuredCircle
+}
+
+/// What a tap in Edge mode picks: a straight edge, or a round one.
+enum EdgePick: Equatable, Sendable {
+    case straight(MeasuredEdge)
+    case round(MeasuredRoundEdge)
+}
+
 enum MeshMeasure {
     /// Faces or edges that differ by less than 1° are parallel.
     static let parallelCosine: Float = cos(1 * .pi / 180)
@@ -401,6 +415,102 @@ enum MeshMeasure {
             return MeasuredEdge(start: positions[Int(begin)], end: positions[Int(end)])
         }
 
+        /// The sharp edge nearest a tap on triangle `start`. It looks at the triangles a few steps out, and
+        /// also at every triangle within `reach` of the tap, so a tap a fingertip away from an edge still finds it.
+        func sharpEdge(near point: SIMD3<Float>, from start: Int, reach: Float, sharpDegrees: Float = 30) -> (Int32, Int32)? {
+            guard triangles.indices.contains(start) else { return nil }
+            var seen: Set<Int> = [start]
+            var queue = [start]
+            var depth = [0]
+            var head = 0
+            while head < queue.count && queue.count < 6000 {
+                let current = queue[head]
+                let level = depth[head]
+                head += 1
+                for n in neighbours[current] where !seen.contains(Int(n)) {
+                    let i = Int(n)
+                    guard level < 4 || distance(from: point, toTriangle: i) <= reach else { continue }
+                    seen.insert(i)
+                    queue.append(i)
+                    depth.append(level + 1)
+                }
+            }
+            var best: (Int32, Int32, Float)?
+            for i in queue {
+                let t = triangles[i]
+                for (u, v) in [(t.x, t.y), (t.y, t.z), (t.z, t.x)] where isSharp(u, v, sharpDegrees: sharpDegrees) {
+                    let d = simd_distance(point, MeshMeasure.closestPoints(point, point, positions[Int(u)], positions[Int(v)]).1)
+                    if best == nil || d < best!.2 { best = (u, v, d) }
+                }
+            }
+            return best.map { ($0.0, $0.1) }
+        }
+
+        /// Follows sharp edges from the edge `u`–`v` both ways while each step bends by less than
+        /// `maxTurnDegrees`, so it goes round a curve but stops at a corner. `closed` when it comes back round.
+        func chain(_ u: Int32, _ v: Int32, sharpDegrees: Float = 30, maxTurnDegrees: Float = 40) -> (vertices: [Int32], closed: Bool) {
+            let minCosine = cos(maxTurnDegrees * .pi / 180)
+            var visited: Set<Int32> = [u, v]
+            func walk(from vertex: Int32, previous: Int32) -> (path: [Int32], backToStart: Bool) {
+                var path: [Int32] = []
+                var current = vertex
+                var before = previous
+                for _ in 0..<100_000 {
+                    let incoming = positions[Int(current)] - positions[Int(before)]
+                    let inLength = simd_length(incoming)
+                    guard inLength > 0 else { break }
+                    var step: (Int32, Float)?
+                    for other in links[Int(current)] where other != before && isSharp(current, other, sharpDegrees: sharpDegrees) {
+                        let d = positions[Int(other)] - positions[Int(current)]
+                        let length = simd_length(d)
+                        guard length > 0 else { continue }
+                        let c = simd_dot(d / length, incoming / inLength)
+                        if c >= minCosine && (step == nil || c > step!.1) { step = (other, c) }
+                    }
+                    guard let next = step?.0 else { break }
+                    if next == u || next == v { return (path, true) }
+                    guard !visited.contains(next) else { break }
+                    visited.insert(next)
+                    path.append(next)
+                    before = current
+                    current = next
+                }
+                return (path, false)
+            }
+            let forward = walk(from: v, previous: u)
+            if forward.backToStart { return ([u, v] + forward.path, true) }
+            let backward = walk(from: u, previous: v)
+            let back: [Int32] = Array(backward.path.reversed())
+            return (back + [u, v] + forward.path, false)
+        }
+
+        /// What a tap in Edge mode picks: the nearest sharp edge, followed end to end. A curved one that follows a
+        /// circle comes back round, with its circle; otherwise the straight edge under the tap.
+        func pickEdge(near point: SIMD3<Float>, from start: Int, reach: Float, sharpDegrees: Float = 30) -> EdgePick? {
+            guard let pair = sharpEdge(near: point, from: start, reach: reach, sharpDegrees: sharpDegrees) else { return nil }
+            let u = pair.0, v = pair.1
+            let found = chain(u, v, sharpDegrees: sharpDegrees)
+            let points = found.vertices.map { positions[Int($0)] }
+            if MeshMeasure.isStraight(points), let first = points.first, let last = points.last {
+                return .straight(MeasuredEdge(start: first, end: last))
+            }
+            if let round = MeshMeasure.roundEdge(points, closed: found.closed) { return .round(round) }
+            // A straight stretch running into a curve: just the straight part under the tap.
+            let direction = simd_normalize(positions[Int(v)] - positions[Int(u)])
+            let end = follow(from: v, previous: u, direction: direction, sharpDegrees: sharpDegrees)
+            let begin = follow(from: u, previous: v, direction: -direction, sharpDegrees: sharpDegrees)
+            return .straight(MeasuredEdge(start: positions[Int(begin)], end: positions[Int(end)]))
+        }
+
+        /// The circle under a tap: the round wall when the tap is on one, otherwise the round edge nearest the tap
+        /// (the rim of a disc or the edge of a hole, tapped on the edge itself or the flat face beside it).
+        func circle(near point: SIMD3<Float>, from start: Int, reach: Float) -> MeasuredCircle? {
+            if let wall = circle(around: start) { return wall }
+            guard let pair = sharpEdge(near: point, from: start, reach: reach) else { return nil }
+            let found = chain(pair.0, pair.1)
+            return MeshMeasure.roundEdge(found.vertices.map { positions[Int($0)] }, closed: found.closed)?.circle
+        }
+
         /// Walks along sharp edges that carry on in the same straight line, and returns the last vertex.
         private func follow(from vertex: Int32, previous: Int32, direction: SIMD3<Float>, sharpDegrees: Float) -> Int32 {
             let straight = cos(Float(2) * .pi / 180)
@@ -423,6 +533,46 @@ enum MeshMeasure {
     }
 
     /// The axis that a set of surface normals turn around: the direction they vary least in.
+    /// The direction square to the plane a set of points lies in: the one they spread out least along.
+    static func planeNormal(_ points: [SIMD3<Float>]) -> SIMD3<Float>? {
+        guard points.count >= 3 else { return nil }
+        let middle = points.reduce(SIMD3<Float>.zero, +) / Float(points.count)
+        var scatter = simd_float3x3()
+        for p in points {
+            let d = p - middle
+            scatter += simd_float3x3(columns: (d * d.x, d * d.y, d * d.z))
+        }
+        return leastEigenvector(scatter)
+    }
+
+    /// Whether points run along one straight line, within 0.5% of its length (at least 0.01 mm).
+    static func isStraight(_ points: [SIMD3<Float>]) -> Bool {
+        guard let first = points.first, let last = points.last else { return true }
+        let span = last - first
+        let length = simd_length(span)
+        guard length > 0 else { return false }
+        let direction = span / length
+        let allowed = max(0.01, length * 0.005)
+        for p in points {
+            let d = p - first
+            if simd_length(d - simd_dot(d, direction) * direction) > allowed { return false }
+        }
+        return true
+    }
+
+    /// The circle a curved edge follows, or nil when the edge is straight or not part of a circle.
+    static func roundEdge(_ points: [SIMD3<Float>], closed: Bool) -> MeasuredRoundEdge? {
+        guard points.count >= 5, !isStraight(points), let axis = planeNormal(points),
+              let circle = fitCircle(points, axis: axis) else { return nil }
+        return MeasuredRoundEdge(points: points, closed: closed, circle: circle)
+    }
+
+    static func roundEdgeText(_ edge: MeasuredRoundEdge) -> String {
+        edge.closed
+            ? circleText(edge.circle)
+            : String(format: "Arc radius %.3f mm\nDiameter %.3f mm", edge.circle.radius, edge.circle.diameter)
+    }
+
     static func normalAxis(_ normals: [SIMD3<Float>]) -> SIMD3<Float>? {
         var scatter = simd_float3x3()
         for n in normals {

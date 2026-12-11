@@ -200,6 +200,10 @@ struct PreviewTypeBadge: View {
     let symbol: String
     let color: Color
 
+    /// How far in from the picture's bottom-right corner the badge sits, so the picture's rounded corner
+    /// (which also clips the zoom into the viewer) never cuts it.
+    static func inset(side: CGFloat) -> CGFloat { max(3, (side * 0.08).rounded()) }
+
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 8, weight: .bold))
@@ -322,7 +326,7 @@ struct FileThumbnail: View {
                     .clipShape(Thumbnail.shape(side))
                     .transition(.opacity)
                 PreviewTypeBadge(symbol: style.badgeSymbol, color: style.color)
-                    .offset(x: 2, y: 2)
+                    .offset(x: -PreviewTypeBadge.inset(side: side), y: -PreviewTypeBadge.inset(side: side))
             } else {
                 FileTypeIconView(style: style, isFolder: row.isFolder, side: side)
             }

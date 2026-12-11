@@ -144,7 +144,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -158,14 +158,14 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
       - name: Wait for the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # The companion-windows job runs alongside this one and is normally done long before this step.
           for attempt in $(seq 1 60); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v1.0.46-windows-x86_64"; then
+                | grep -qx "newexplorer-companion-v1.0.47-windows-x86_64"; then
               exit 0
             fi
             sleep 10
@@ -173,20 +173,20 @@ jobs:
           echo "::error::The Windows Companion artifact did not appear; check the companion-windows job."
           exit 1
       - name: Get the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         uses: actions/download-artifact@v4
         with:
-          name: newexplorer-companion-v1.0.46-windows-x86_64
+          name: newexplorer-companion-v1.0.47-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         with:
-          name: NewExplorer-v1.0.46-unsigned
+          name: NewExplorer-v1.0.47-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
@@ -217,9 +217,9 @@ jobs:
           Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
           Get-Content "output-companion/SHA256.txt"
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build46'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build47'
         with:
-          name: newexplorer-companion-v1.0.46-windows-x86_64
+          name: newexplorer-companion-v1.0.47-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt
