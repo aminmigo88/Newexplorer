@@ -203,8 +203,21 @@ mod win {
         }
     }
 
+    /// Opens the native NewExplorer Companion window that the installer puts beside this engine, or the
+    /// built-in web window when it isn't there (the portable .exe on its own).
     pub fn open_dashboard(url: &str) {
+        if let Some(app) = native_app_path() {
+            if std::process::Command::new(&app).arg("--ui-url").arg(url).spawn().is_ok() {
+                return;
+            }
+        }
         crate::desktop_window::show(url);
+    }
+
+    fn native_app_path() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let app = exe.parent()?.join("NewExplorerCompanion.exe");
+        app.is_file().then_some(app)
     }
 
     // The first process owns the native window and USB server. A second launch

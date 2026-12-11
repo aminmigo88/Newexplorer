@@ -13,3 +13,7 @@ RustSMB/target/
 Companion/target/
 __pycache__/
 *.pyc
+Windows/**/bin/
+Windows/**/obj/
+output-companion/
+output-screenshots/
