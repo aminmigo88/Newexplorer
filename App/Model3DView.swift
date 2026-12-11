@@ -749,7 +749,7 @@ final class Model3DViewController: UIViewController {
     }
 
     // Triangles with one normal per face, so edges stay crisp.
-    private static func surfaceNode(_ coordinates: MeshPositions, _ material: SCNMaterial) -> SCNNode {
+    static func surfaceNode(_ coordinates: MeshPositions, _ material: SCNMaterial) -> SCNNode {
         let vertexCount = (coordinates.count / 9) * 3
         var normals = Data(count: vertexCount * 12)
         coordinates.withFloats { positions in

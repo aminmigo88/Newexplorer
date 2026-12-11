@@ -17,6 +17,19 @@
 
 ## Current work
 
+### Build 48 (1.0.48) — Edge and Circle read the drawn triangles, pick on screen, preview and miss distance (`dev/build48`, based on `108a349`)
+
+Approved by Amine on 11 Dec 2026 after Edge and Circle still failed in build 47. No PR and no merge until Amine decides.
+
+What changed:
+- Cause: `Model3DViewController.surfaceNode` makes `SCNGeometryElement(data: nil, bytesPerIndex: 0)`, and `MeshMeasure.raw(of:in:)` read only the index data, so it found no triangles and Face, Circle and Edge had no mesh. Tests built meshes directly and never went through the drawn geometry. `raw` now numbers corners in order when an element has no index list.
+- `MeshMeasure.Mesh.sharpEdges` (30°, open edges included), `pickEdge(_:_:)` by edge, `screenPoint` and `screenEdges` (perspective-correct spot on the edge), `missText`.
+- `CADInspector`: in Edge and Circle a tap calls `measureEdge`: a round wall under the tap still gives its circle; otherwise `edgeUnderFinger` projects every shown surface's sharp edges with the camera's clip matrix, keeps those the camera can see (`canSee`, a hit test at the edge's spot) and picks the nearest within `fingerReach` (22 pt). `TouchTracker` (never recognises, takes no touches) lights the edge up in yellow while the finger rests, and clears it when the finger lifts or moves 10 pt. `surfaceNode` is no longer private, for tests.
+- Tests: `Tests/Build48Tests.swift` with Amine's `Tests/HoleGauge.stl` (OpenSCAD plate with five holes, 6.1 to 6.5 mm), bundled by `generate_project.py`. Build45 hint test updated.
+
+Open:
+- On an iPhone: Edge and Circle on the hole gauge and on STEP parts, the yellow preview, and that one-finger turning still works in Edge and Circle.
+
 ### Build 47 (1.0.47) — trackball globe, thinner lines, badge and globe placement, round edges in Circle and Edge (`dev/build47`, based on `30409dd`)
 
 Approved by Amine on 11 Dec 2026 after trying build 46. No PR and no merge until Amine decides.

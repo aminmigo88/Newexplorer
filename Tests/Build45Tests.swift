@@ -158,7 +158,7 @@ import simd
 
     func testEdgeIsTheFourthMeasureMode() {
         XCTAssertEqual(MeasureMode.edge.title, "Edge")
-        XCTAssertEqual(MeasureMode.edge.hint, "Tap two edges of the model")
+        XCTAssertEqual(MeasureMode.edge.hint, "Touch an edge of the model")
     }
 
     // MARK: - Globe and shading

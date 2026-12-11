@@ -19,8 +19,8 @@ enum MeasureMode: Int, CaseIterable {
         switch self {
         case .point: return "Tap two points on the model"
         case .face: return "Tap two flat faces"
-        case .circle: return "Tap the wall of a hole or a round edge"
-        case .edge: return "Tap two edges of the model"
+        case .circle: return "Touch a round edge or the wall of a hole"
+        case .edge: return "Touch an edge of the model"
         }
     }
 }
@@ -56,6 +56,15 @@ struct MeasuredRoundEdge: Equatable, Sendable {
     var points: [SIMD3<Float>]
     var closed: Bool
     var circle: MeasuredCircle
+}
+
+/// A sharp edge seen on screen near a finger: its two vertices, how far it is from the finger in screen
+/// points, and the spot on it nearest the finger, in model millimetres.
+struct ScreenEdge: Equatable, Sendable {
+    var u: Int32
+    var v: Int32
+    var distance: Float
+    var point: SIMD3<Float>
 }
 
 /// What a tap in Edge mode picks: a straight edge, or a round one.
@@ -193,6 +202,8 @@ enum MeshMeasure {
         /// The triangles on each side of every edge, and the vertices each vertex shares an edge with.
         private var edgeFaces: [SIMD2<Int32>: [Int32]] = [:]
         private var links: [[Int32]] = []
+        /// Every sharp edge of the shape, as the two vertices at its ends.
+        private(set) var sharpEdges: [SIMD2<Int32>] = []
 
         /// Welds vertices that sit at the same spot (STL files repeat them for every triangle).
         init(positions raw: [SIMD3<Float>], triangles rawTriangles: [SIMD3<Int32>]) {
@@ -238,6 +249,11 @@ enum MeshMeasure {
                 for a in list { for b in list where a != b { neighbours[Int(a)].append(b) } }
             }
             edgeFaces = edges
+            let sharpCosine = cos(Float(30) * .pi / 180)
+            sharpEdges = edges.compactMap { key, faces in
+                if faces.count != 2 { return key }
+                return abs(simd_dot(normals[Int(faces[0])], normals[Int(faces[1])])) < sharpCosine ? key : nil
+            }
             links = Array(repeating: [], count: positions.count)
             for key in edges.keys {
                 links[Int(key.x)].append(key.y)
@@ -488,7 +504,13 @@ enum MeshMeasure {
         /// circle comes back round, with its circle; otherwise the straight edge under the tap.
         func pickEdge(near point: SIMD3<Float>, from start: Int, reach: Float, sharpDegrees: Float = 30) -> EdgePick? {
             guard let pair = sharpEdge(near: point, from: start, reach: reach, sharpDegrees: sharpDegrees) else { return nil }
-            let u = pair.0, v = pair.1
+            return pickEdge(pair.0, pair.1, sharpDegrees: sharpDegrees)
+        }
+
+        /// The edge that the sharp edge `u`–`v` belongs to, followed end to end: round with its circle when it
+        /// follows one, otherwise the straight edge through `u`–`v`.
+        func pickEdge(_ u: Int32, _ v: Int32, sharpDegrees: Float = 30) -> EdgePick? {
+            guard positions.indices.contains(Int(u)), positions.indices.contains(Int(v)) else { return nil }
             let found = chain(u, v, sharpDegrees: sharpDegrees)
             let points = found.vertices.map { positions[Int($0)] }
             if MeshMeasure.isStraight(points), let first = points.first, let last = points.last {
@@ -543,6 +565,54 @@ enum MeshMeasure {
             scatter += simd_float3x3(columns: (d * d.x, d * d.y, d * d.z))
         }
         return leastEigenvector(scatter)
+    }
+
+    /// Where a point lands on screen, in points from the top left, for a camera's `clip` matrix (model
+    /// millimetres to clip space). Nil behind the camera. `depth` is the clip w, for perspective-correct steps.
+    static func screenPoint(_ p: SIMD3<Float>, clip: simd_float4x4, viewport: SIMD2<Float>) -> (point: SIMD2<Float>, depth: Float)? {
+        let c = clip * SIMD4<Float>(p.x, p.y, p.z, 1)
+        guard c.w > 1e-6 else { return nil }
+        let x: Float = (c.x / c.w + 1) / 2 * viewport.x
+        let y: Float = (1 - c.y / c.w) / 2 * viewport.y
+        return (SIMD2(x, y), c.w)
+    }
+
+    /// The sharp edges nearest a finger on screen, nearest first, at most `limit` of them. Each carries how far
+    /// it is from the finger in screen points and the spot on the edge (in model millimetres) closest to it.
+    static func screenEdges(_ mesh: Mesh, clip: simd_float4x4, viewport: SIMD2<Float>, touch: SIMD2<Float>,
+                            limit: Int = 12) -> [ScreenEdge] {
+        var found: [ScreenEdge] = []
+        var worst: Float = .infinity
+        for key in mesh.sharpEdges {
+            let a = mesh.positions[Int(key.x)], b = mesh.positions[Int(key.y)]
+            guard let sa = screenPoint(a, clip: clip, viewport: viewport),
+                  let sb = screenPoint(b, clip: clip, viewport: viewport) else { continue }
+            let span = sb.point - sa.point
+            let lengthSquared = simd_length_squared(span)
+            var t: Float = 0
+            if lengthSquared > 0 { t = min(1, max(0, simd_dot(touch - sa.point, span) / lengthSquared)) }
+            let distance = simd_distance(touch, sa.point + span * t)
+            if found.count >= limit && distance >= worst { continue }
+            // A step along the screen is not the same step along the edge when one end is nearer the camera.
+            let weight: Float = t * sa.depth + (1 - t) * sb.depth
+            let s: Float = weight > 0 ? t * sa.depth / weight : t
+            found.append(ScreenEdge(u: key.x, v: key.y, distance: distance, point: a + (b - a) * s))
+            if found.count > limit * 4 {
+                found.sort { $0.distance < $1.distance }
+                found.removeLast(found.count - limit)
+                worst = found.last?.distance ?? .infinity
+            }
+        }
+        found.sort { $0.distance < $1.distance }
+        if found.count > limit { found.removeLast(found.count - limit) }
+        return found
+    }
+
+    /// What a tap that finds nothing says, with how far the nearest edge is from the tap when it is known.
+    static func missText(mode: MeasureMode, nearestMillimetres: Float?) -> String {
+        let first = mode == .circle ? "No round edge under your finger" : "No edge under your finger"
+        guard let nearestMillimetres else { return first + "\nTouch the model on or right next to an edge" }
+        return first + String(format: "\nThe nearest edge is %.2f mm from where you touched", nearestMillimetres)
     }
 
     /// Whether points run along one straight line, within 0.5% of its length (at least 0.01 mm).
@@ -716,6 +786,17 @@ enum MeshMeasure {
             starts.append(triangles.count)
             guard element.primitiveType == .triangles else { continue }
             let size = element.bytesPerIndex
+            let wanted = element.primitiveCount * 3
+            // The 3D view draws its surfaces with no index list: corners 0, 1, 2 make the first triangle,
+            // 3, 4, 5 the next, and so on. Reading only the index list found no triangles at all.
+            if size <= 0 || element.data.count < wanted * size {
+                var k = 0
+                while k + 2 < min(wanted, positions.count) {
+                    triangles.append(SIMD3(Int32(k), Int32(k + 1), Int32(k + 2)))
+                    k += 3
+                }
+                continue
+            }
             element.data.withUnsafeBytes { raw in
                 func index(_ k: Int) -> Int32 {
                     switch size {

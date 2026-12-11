@@ -1,4 +1,5 @@
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import SceneKit
 import simd
 
@@ -26,6 +27,8 @@ private enum MeshFind: Sendable {
     /// How far from an edge a tap still picks it, in marker sizes (a marker is 0.4% of the distance to the
     /// camera, so this is about a fingertip on screen).
     nonisolated static let snapMarkers: Float = 6
+    /// How far from a finger an edge line on screen is still picked, in points: half of a comfortable touch target.
+    nonisolated static let fingerReach: Float = 22
     // The tool bar at the bottom: one tap for each tool.
     let toolbar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let toolStack = UIStackView()
@@ -48,6 +51,11 @@ private enum MeshFind: Sendable {
     private var meshes: [ObjectIdentifier: (mesh: MeshMeasure.Mesh, starts: [Int])] = [:]
     private var finding: Task<Void, Never>?
     private let marks = SCNNode()
+    /// The edge under a resting finger, lit up before the finger lifts.
+    private let preview = SCNNode()
+    private var previewing: Task<Void, Never>?
+    private var press = 0
+    private let tracker = TouchTracker(target: nil, action: nil)
     private var highlighted: [(SCNGeometry, SCNMaterial)] = []
     private let haptic = UISelectionFeedbackGenerator()
 
@@ -190,6 +198,12 @@ private enum MeshFind: Sendable {
         let tap = UITapGestureRecognizer(target: self, action: #selector(pick(_:)))
         tap.require(toFail: doubleTap)
         scene.addGestureRecognizer(tap)
+        tracker.cancelsTouchesInView = false
+        tracker.delaysTouchesBegan = false
+        tracker.delaysTouchesEnded = false
+        tracker.onBegan = { [weak self] location in self?.startPreview(at: location) }
+        tracker.onEnded = { [weak self] in self?.endPreview() }
+        scene.addGestureRecognizer(tracker)
         refresh()
     }
 
@@ -321,7 +335,14 @@ private enum MeshFind: Sendable {
 
     @objc private func pick(_ gesture: UITapGestureRecognizer) {
         guard let scene else { return }
-        guard let hit = scene.hitTest(gesture.location(in: scene), options: [.categoryBitMask: 1]).first else {
+        let location = gesture.location(in: scene)
+        let found = scene.hitTest(location, options: [.categoryBitMask: 1]).first
+        // Edge and Circle pick the edge line nearest the finger on screen, on the model or just beside it.
+        if measuring && (mode == .edge || mode == .circle) {
+            measureEdge(at: location, hit: found)
+            return
+        }
+        guard let hit = found else {
             if !measuring && selected != nil { select(nil) }
             return
         }
@@ -428,6 +449,200 @@ private enum MeshFind: Sendable {
             status.text = "That spot isn’t round\nTap the wall of a hole or a round edge"
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
         }
+    }
+
+    // MARK: - Edges picked on screen
+
+    /// Every surface the measuring tool can pick on: shown parts with triangles, not the dark lines or marks.
+    private func surfaceNodes() -> [SCNNode] {
+        var found: [SCNNode] = []
+        let top = root
+        top.enumerateHierarchy { node, _ in
+            guard node.geometry != nil, node.categoryBitMask & 1 != 0 else { return }
+            var current: SCNNode? = node
+            while let n = current {
+                if n.isHidden { return }
+                if n === top { break }
+                current = n.parent
+            }
+            found.append(node)
+        }
+        return found
+    }
+
+    /// The welded triangles of one surface, made once and kept.
+    private func mesh(for node: SCNNode) async -> MeshMeasure.Mesh? {
+        let key = ObjectIdentifier(node)
+        if let cached = meshes[key] { return cached.mesh }
+        guard let raw = MeshMeasure.raw(of: node, in: root) else { return nil }
+        let positions = raw.positions
+        let triangles = raw.triangles
+        let made: MeshMeasure.Mesh = await Task.detached(priority: .userInitiated) {
+            MeshMeasure.Mesh(positions: positions, triangles: triangles)
+        }.value
+        if meshes[key] == nil { meshes[key] = (made, raw.starts) }
+        return made
+    }
+
+    /// Whether the camera sees a spot on an edge, rather than a face in front of it.
+    private func canSee(_ point: SIMD3<Float>) -> Bool {
+        guard let scene, let eye = scene.pointOfView?.simdWorldPosition else { return true }
+        let world = root.simdConvertPosition(point, to: nil)
+        let projected = scene.projectPoint(SCNVector3(world.x, world.y, world.z))
+        let spot = CGPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
+        guard let hit = scene.hitTest(spot, options: [.categoryBitMask: 1]).first else { return true }
+        let far = simd_distance(eye, world)
+        let near = simd_distance(eye, hit.simdWorldCoordinates)
+        return near >= far - max(far * 0.02, 0.0001)
+    }
+
+    private struct FingerEdge {
+        let mesh: MeshMeasure.Mesh
+        let edge: ScreenEdge
+    }
+
+    /// The edge line nearest the finger on screen that the camera can see, within a fingertip's reach, and the
+    /// nearest one the camera can see at any distance (to say how far a miss was).
+    private func edgeUnderFinger(_ location: CGPoint) async -> (picked: FingerEdge?, nearest: FingerEdge?) {
+        guard let scene, let eye = scene.pointOfView, let lens = eye.camera else { return (nil, nil) }
+        let size = scene.bounds.size
+        guard size.width > 0, size.height > 0 else { return (nil, nil) }
+        let projection = simd_float4x4(lens.projectionTransform(withViewportSize: size))
+        let clip: simd_float4x4 = projection * eye.simdWorldTransform.inverse * root.simdWorldTransform
+        let viewport = SIMD2<Float>(Float(size.width), Float(size.height))
+        let touch = SIMD2<Float>(Float(location.x), Float(location.y))
+        var surfaces: [MeshMeasure.Mesh] = []
+        for node in surfaceNodes() {
+            if let made = await mesh(for: node) { surfaces.append(made) }
+        }
+        let all = surfaces
+        let candidates: [FingerEdge] = await Task.detached(priority: .userInitiated) { () -> [FingerEdge] in
+            var list: [FingerEdge] = []
+            for one in all {
+                for edge in MeshMeasure.screenEdges(one, clip: clip, viewport: viewport, touch: touch) {
+                    list.append(FingerEdge(mesh: one, edge: edge))
+                }
+            }
+            list.sort { $0.edge.distance < $1.edge.distance }
+            return list
+        }.value
+        var nearest: FingerEdge?
+        for candidate in candidates.prefix(16) where canSee(candidate.edge.point) {
+            nearest = candidate
+            break
+        }
+        guard let nearest, nearest.edge.distance <= Self.fingerReach else { return (nil, nearest) }
+        return (nearest, nearest)
+    }
+
+    /// Marker size for a spot: 0.4% of its distance from the camera, so marks look the same size at any zoom.
+    private func markerSize(at point: SIMD3<Float>) -> Float {
+        let world = root.simdConvertPosition(point, to: nil)
+        let eye = scene?.pointOfView?.simdWorldPosition ?? .zero
+        return max(0.0001, simd_distance(eye, world) * 0.004)
+    }
+
+    /// Edge and Circle: a round wall under the finger gives its circle as before; otherwise the edge line
+    /// nearest the finger on screen is followed and measured.
+    private func measureEdge(at location: CGPoint, hit: SCNHitTestResult?) {
+        let mode = self.mode
+        status.text = mode == .circle ? "Finding the circle…" : "Finding the edge…"
+        finding?.cancel()
+        let tap: SIMD3<Float>? = hit.map { root.simdConvertPosition($0.simdWorldCoordinates, from: nil) }
+        finding = Task { [weak self] in
+            guard let self else { return }
+            if mode == .circle, let hit, let tap, let wall = await self.wallCircle(hit: hit, tap: tap) {
+                guard !Task.isCancelled, self.measuring, self.mode == mode else { return }
+                self.showCircle(wall, size: self.markerSize(at: tap))
+                return
+            }
+            let found = await self.edgeUnderFinger(location)
+            guard !Task.isCancelled, self.measuring, self.mode == mode else { return }
+            guard let picked = found.picked else {
+                var away: Float?
+                if let tap, let nearest = found.nearest { away = simd_distance(tap, nearest.edge.point) }
+                self.status.text = MeshMeasure.missText(mode: mode, nearestMillimetres: away)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                return
+            }
+            let mesh = picked.mesh
+            let edge = picked.edge
+            let result: EdgePick? = await Task.detached(priority: .userInitiated) { mesh.pickEdge(edge.u, edge.v) }.value
+            guard !Task.isCancelled, self.measuring, self.mode == mode else { return }
+            let size = self.markerSize(at: edge.point)
+            switch (mode, result) {
+            case let (.edge, .straight(line)?): self.showEdge(line, size: size)
+            case let (.edge, .round(round)?): self.showRoundEdge(round, size: size)
+            case let (.circle, .round(round)?): self.showCircle(round.circle, size: size)
+            default:
+                self.status.text = mode == .circle
+                    ? "That edge isn’t round\nTouch a round edge or the wall of a hole"
+                    : "No edge under your finger\nTouch the model on or right next to an edge"
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+        }
+    }
+
+    /// The circle of a round wall under the tap, when the tap is on one.
+    private func wallCircle(hit: SCNHitTestResult, tap: SIMD3<Float>) async -> MeasuredCircle? {
+        let node = hit.node
+        guard let mesh = await mesh(for: node) else { return nil }
+        let starts = meshes[ObjectIdentifier(node)]?.starts ?? []
+        let rawIndex = MeshMeasure.rawTriangleIndex(starts: starts, geometryIndex: hit.geometryIndex, faceIndex: hit.faceIndex)
+        return await Task.detached(priority: .userInitiated) { () -> MeasuredCircle? in
+            guard let start = mesh.tappedTriangle(rawIndex: rawIndex, at: tap) else { return nil }
+            return mesh.circle(around: start)
+        }.value
+    }
+
+    /// While a finger rests on the model in Edge or Circle, the edge it would pick lights up.
+    private func startPreview(at location: CGPoint) {
+        press += 1
+        let current = press
+        previewing?.cancel()
+        clearPreview()
+        guard measuring, mode == .edge || mode == .circle else { return }
+        previewing = Task { [weak self] in
+            guard let self else { return }
+            guard let picked = await self.edgeUnderFinger(location).picked else { return }
+            let mesh = picked.mesh
+            let edge = picked.edge
+            let result: EdgePick? = await Task.detached(priority: .userInitiated) { mesh.pickEdge(edge.u, edge.v) }.value
+            guard !Task.isCancelled, self.press == current, self.measuring else { return }
+            let size = self.markerSize(at: edge.point) * 1.2
+            var points: [SIMD3<Float>] = []
+            var closed = false
+            switch result {
+            case let .straight(line)?: points = [line.start, line.end]
+            case let .round(round)?: points = round.points; closed = round.closed
+            case nil: return
+            }
+            if self.preview.parent == nil { self.scene?.scene?.rootNode.addChildNode(self.preview) }
+            let world = points.map { self.root.simdConvertPosition($0, to: nil) }
+            for i in world.indices.dropFirst() { self.addPreviewLine(from: world[i - 1], to: world[i], size: size) }
+            if closed, let first = world.first, let last = world.last { self.addPreviewLine(from: last, to: first, size: size) }
+        }
+    }
+
+    private func endPreview() {
+        press += 1
+        previewing?.cancel()
+        previewing = nil
+        clearPreview()
+    }
+
+    private func clearPreview() {
+        preview.childNodes.forEach { $0.removeFromParentNode() }
+    }
+
+    private func addPreviewLine(from a: SIMD3<Float>, to b: SIMD3<Float>, size: Float) {
+        let length = simd_distance(a, b)
+        guard length > 0 else { return }
+        let line = marker(SCNCylinder(radius: CGFloat(size * 0.35), height: CGFloat(length)))
+        line.geometry?.firstMaterial?.diffuse.contents = UIColor.systemYellow
+        line.simdPosition = (a + b) / 2
+        line.simdOrientation = simd_quatf(from: [0, 1, 0], to: simd_normalize(b - a))
+        preview.addChildNode(line)
     }
 
     private func showFace(_ face: MeasuredFace, corners: [SIMD3<Float>], world: SIMD3<Float>, size: Float) {
@@ -615,5 +830,48 @@ final class PaddedLabel: UILabel {
     override func textRect(forBounds bounds: CGRect, limitedToNumberOfLines lines: Int) -> CGRect {
         let inner = super.textRect(forBounds: bounds.inset(by: insets), limitedToNumberOfLines: lines)
         return inner.inset(by: UIEdgeInsets(top: -insets.top, left: -insets.left, bottom: -insets.bottom, right: -insets.right))
+    }
+}
+
+/// Follows one finger resting on the 3D view without taking the touch from the other gestures: it reports where
+/// the finger came down, and when it lifted, moved away or a second finger joined.
+final class TouchTracker: UIGestureRecognizer {
+    var onBegan: ((CGPoint) -> Void)?
+    var onEnded: (() -> Void)?
+    private var start: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard start == nil, touches.count == 1, (event.allTouches?.count ?? 1) == 1, let touch = touches.first else {
+            finish()
+            return
+        }
+        let point = touch.location(in: view)
+        start = point
+        onBegan?(point)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let start, let touch = touches.first else { return }
+        let point = touch.location(in: view)
+        if hypot(point.x - start.x, point.y - start.y) > 10 { finish() }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finish() }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finish() }
+
+    override func reset() {
+        super.reset()
+        if start != nil {
+            start = nil
+            onEnded?()
+        }
+    }
+
+    private func finish() {
+        if start != nil {
+            start = nil
+            onEnded?()
+        }
+        state = .failed
     }
 }
