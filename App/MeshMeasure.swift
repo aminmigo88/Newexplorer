@@ -235,12 +235,18 @@ enum MeshMeasure {
             }
         }
         guard let sol = solve3(ata, atb) else { return nil }
-        let cx = -sol[0] / 2, cy = -sol[1] / 2
-        let r2 = cx * cx + cy * cy - sol[2]
+        let cx: Double = -sol[0] / 2, cy: Double = -sol[1] / 2
+        let r2: Double = cx * cx + cy * cy - sol[2]
         guard r2 > 0 else { return nil }
         let r = r2.squareRoot()
         // Every point should sit on the circle: allow 3% of the radius, at least 0.02 mm.
-        let worst = flat.map { abs((($0.0 - cx) * ($0.0 - cx) + ($0.1 - cy) * ($0.1 - cy)).squareRoot() - r) }.max() ?? 0
+        var worst = 0.0
+        for (x, y) in flat {
+            let dx: Double = x - cx
+            let dy: Double = y - cy
+            let off: Double = abs((dx * dx + dy * dy).squareRoot() - r)
+            worst = max(worst, off)
+        }
         guard worst <= max(r * 0.03, 0.02) else { return nil }
         let center3 = origin + u * Float(cx) + v * Float(cy)
         // Put the centre halfway along the round surface's length.

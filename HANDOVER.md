@@ -17,6 +17,22 @@
 
 ## Current work
 
+### Build 44 (1.0.44) — Inspect bar, measure modes, XYZ globe, pull-down close, zoom open (`dev/build44`, based on `9bdc3e6`)
+
+Approved by Amine on 11 Dec 2026 after trying build 43. No PR and no merge until Amine decides.
+
+What changed:
+- Minimum iOS 18 (`generate_project.py`); `build_rust_smb.sh` and `build_occt.sh` stay at 17.0 so the cached libraries aren't rebuilt.
+- `App/CADInspector.swift`: bottom glass tool bar `cad-inspect` with `cad-measure`, `cad-section`, `cad-views`, `cad-parts`, `cad-visibility`; a measure panel above it (`cad-measure-mode`, `cad-measure-done`); the status label stays first in the top stack view (CADTests reads it there).
+- `App/MeshMeasure.swift`: Point, Face and Circle modes. Circle welds the tapped part's triangles, grows the smooth surface around the tap (stops at bends over 40°), takes the axis from the normals and fits a circle; flat or uneven surfaces are refused.
+- `App/AxisGlobe.swift` and `Model3DViewController.look(fromWorldDirection:)`: the globe copies the camera's turn every frame; a tap glides the camera (0.55 s, none with Reduce Motion). The section bar now sits above the tool bar and animates in and out.
+- `PageController`: one pull-down for video (anywhere), text, Markdown and G-code (only when scrolled to the top) and Quick Look documents (only when the drag starts within 140 pt of the top, because Quick Look runs in another process and its scrolling can't be read). Photos keep their own pull-down.
+- `ViewerZoom` and `PaneView.viewerZoom`: files opened from a pane's list or grid zoom out of their thumbnail and back into the thumbnail of the file shown. The incoming-preview and storage-review viewers keep the fade.
+
+Open:
+- CI on `1db73a6`.
+- On an iPhone: Circle mode on real holes, the globe's labels, pull-down on PDFs and videos, and whether the system's own zoom drag clashes with the pull-down.
+
 ### Build 43 (1.0.43) — premium look, gestures and features (`dev/build43-premium`, based on `cdbba93`)
 
 Approved by Amine on 10 Dec 2026 after the build 42 review: all review fixes, gestures and animations, the premium-look points, features 1 to 8, and the app icon on the Companion. No PR and no merge until Amine decides.
@@ -29,7 +45,7 @@ Commits:
 Decisions:
 - The Close button still dismisses the viewer directly (UI tests depend on it); swipe and pull-down close animate the viewer off screen first.
 - Delete keeps its confirmation, then hides the rows for 5 s with Undo; leaving the app runs the pending delete. Moves have no undo.
-- The viewer opens with a fade and scale, not the iOS 18 zoom transition, because the app targets iOS 17.
+- The viewer opens with a fade and scale, not the iOS 18 zoom transition, because the app targets iOS 17 (changed in build 44).
 - The Live Activity isn't started while iOS 26's continued-processing task holds the transfer, to avoid two progress views.
 - Signing: the extension's bundle ID is `<BUNDLE_ID>.transferactivity`. A re-signing tool must sign the appex too; if it can't, drop `2fbb5c1`.
 

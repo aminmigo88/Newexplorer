@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.43 (build 43)** · iPhone with iOS 17 or later · SwiftUI
+**Version 1.0.44 (build 44)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -286,13 +286,13 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **NewExplorer-v1.0.43-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.43-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **NewExplorer-v1.0.44-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.44-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
 ### Xcode
 
-You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 17 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
+You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 18 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
 
 1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh`, `bash Scripts/prepare_manifold.sh` and `bash Scripts/build_rust_smb.sh` to prepare the pinned AMSMB2 client, SFTP client, Manifold + Clipper2 CSG sources, and pure-Rust `smb2` static library (`Vendor/rust-smb`).
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
@@ -358,12 +358,20 @@ Notes:
 
 ## Version history
 
+### 1.0.44 (build 44) — development candidate
+
+- 3D viewer: the Inspect menu is now a tool bar at the bottom (Measure, Section, Views, Parts, Hide and Show).
+- Measure has three modes: Point, Face (the gap between two parallel faces, or the angle between them) and Circle (the diameter of a hole or round edge, and the distance between two centres). Results show ΔX, ΔY and ΔZ.
+- An X/Y/Z globe at the bottom right turns with the model; tap an axis and the view glides to it. Camera presets glide too.
+- Pull down to close now works for videos, documents and text, not only photos. Pages that scroll close only when pulled down from the top.
+- Files open out of their thumbnail and shrink back into it when closed (needs iOS 18, now the minimum).
+
 ### 1.0.43 (build 43) — development candidate
 
 - Photo and file viewer: pull a photo down to close it, tap to hide or show the bars, and the back swipe now follows your finger and springs back if you let go early. Send from the viewer copies the file it already loaded.
 - File lists: swipe a row to Send, Delete or see Info, pull down to refresh, and long-press for a preview. Delete waits 5 seconds with an Undo bar; Rename can be undone too.
 - New: grid view per pane, Recent files, drag files from one pane to the other, and a Shortcuts action that opens a favorite folder.
-- Live Activity: a running copy or move shows on the Lock Screen and in the Dynamic Island (iOS 17 to 25; iOS 26 shows its own progress there).
+- Live Activity: a running copy or move shows on the Lock Screen and in the Dynamic Island (iOS 18 to 25; iOS 26 shows its own progress there).
 - Smoother animations that follow Reduce Motion, larger thumbnails, and one surface style for the transfer and progress bars.
 - Windows Companion: the NewExplorer icon on the .exe, the tray and the window; Cancel on a PC upload shows as cancelled, not as an error.
 
