@@ -60,7 +60,7 @@ final class Build44Tests: XCTestCase {
         let a = MeasuredCircle(center: [0, 0, 0], axis: [0, 0, 1], radius: 2)
         let b = MeasuredCircle(center: [10, 0, 0], axis: [0, 0, 1], radius: 1.5)
         XCTAssertEqual(MeshMeasure.twoCirclesText(a, b), "Centre distance 10.000 mm · Ø 4.00 / 3.00\nΔX 10.00 · ΔY 0.00 · ΔZ 0.00 mm")
-        XCTAssertEqual(MeasureMode.allCases.map(\.title), ["Point", "Face", "Circle"])
+        XCTAssertEqual(MeasureMode.allCases.map(\.title), ["Point", "Face", "Circle", "Edge"])
     }
 
     // The tapped part's own triangles are read in model millimetres, with the part's move applied.

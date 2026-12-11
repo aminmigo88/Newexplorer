@@ -2,15 +2,16 @@ import Foundation
 import SceneKit
 import simd
 
-/// The three measuring modes of the 3D viewer, as in Bambu Studio's measure tool.
+/// The measuring modes of the 3D viewer, as in Bambu Studio's measure tool.
 enum MeasureMode: Int, CaseIterable {
-    case point, face, circle
+    case point, face, circle, edge
 
     var title: String {
         switch self {
         case .point: return "Point"
         case .face: return "Face"
         case .circle: return "Circle"
+        case .edge: return "Edge"
         }
     }
 
@@ -19,6 +20,7 @@ enum MeasureMode: Int, CaseIterable {
         case .point: return "Tap two points on the model"
         case .face: return "Tap two flat faces"
         case .circle: return "Tap the wall of a hole or a round edge"
+        case .edge: return "Tap two edges of the model"
         }
     }
 }
@@ -37,9 +39,20 @@ struct MeasuredCircle: Equatable, Sendable {
     var diameter: Float { radius * 2 }
 }
 
+/// A straight edge picked by a tap, from end to end, in model millimetres.
+struct MeasuredEdge: Equatable, Sendable {
+    var start: SIMD3<Float>
+    var end: SIMD3<Float>
+    var direction: SIMD3<Float> {
+        let d = end - start
+        let length = simd_length(d)
+        return length > 0 ? d / length : [1, 0, 0]
+    }
+}
+
 enum MeshMeasure {
-    /// Faces whose normals differ by less than this are parallel (about 1.8°).
-    static let parallelCosine: Float = 0.9995
+    /// Faces or edges that differ by less than 1° are parallel.
+    static let parallelCosine: Float = cos(1 * .pi / 180)
 
     /// "ΔX 1.20 · ΔY 0.00 · ΔZ 3.40 mm" between two points.
     static func deltaText(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> String {
@@ -53,9 +66,11 @@ enum MeshMeasure {
 
     /// Parallel faces give the gap between their planes; other faces give the angle between them.
     static func faceText(_ a: MeasuredFace, _ b: MeasuredFace) -> String {
-        let cosine = abs(simd_dot(a.normal, b.normal))
-        if cosine >= parallelCosine {
-            let gap = abs(simd_dot(b.point - a.point, a.normal))
+        let cosine = simd_dot(a.normal, b.normal)
+        if abs(cosine) >= parallelCosine {
+            // Nearly parallel faces are measured square to their shared direction.
+            let shared = simd_normalize(a.normal + (cosine < 0 ? -b.normal : b.normal))
+            let gap = abs(simd_dot(b.point - a.point, shared))
             return String(format: "Gap between faces %.3f mm\nParallel faces", gap)
         }
         let angle = acos(min(max(simd_dot(a.normal, b.normal), -1), 1)) * 180 / .pi
@@ -64,6 +79,86 @@ enum MeshMeasure {
 
     static func circleText(_ circle: MeasuredCircle) -> String {
         String(format: "Diameter %.3f mm\nRadius %.3f mm", circle.diameter, circle.radius)
+    }
+
+    /// Where the measurement between two edges runs: square across for parallel edges, otherwise
+    /// between the closest points of the two edges.
+    static func edgeLink(_ a: MeasuredEdge, _ b: MeasuredEdge) -> (from: SIMD3<Float>, to: SIMD3<Float>, parallel: Bool) {
+        if abs(simd_dot(a.direction, b.direction)) >= parallelCosine {
+            let offset = b.start - a.start
+            let across = offset - a.direction * simd_dot(offset, a.direction)
+            return (a.start, a.start + across, true)
+        }
+        let pair = closestPoints(a.start, a.end, b.start, b.end)
+        return (pair.0, pair.1, false)
+    }
+
+    /// Parallel edges give the distance between them; other edges give the closest distance and the angle.
+    static func edgeText(_ a: MeasuredEdge, _ b: MeasuredEdge) -> String {
+        let link = edgeLink(a, b)
+        let distance = simd_distance(link.from, link.to)
+        if link.parallel {
+            return String(format: "Distance between edges %.3f mm · parallel\n", distance) + deltaText(link.from, link.to)
+        }
+        let cosine = min(abs(simd_dot(a.direction, b.direction)), 1)
+        let angle = acos(cosine) * 180 / .pi
+        return String(format: "Closest distance %.3f mm · angle %.1f°\n", distance, angle) + deltaText(link.from, link.to)
+    }
+
+    /// The closest points between the segments p1–q1 and p2–q2.
+    static func closestPoints(_ p1: SIMD3<Float>, _ q1: SIMD3<Float>, _ p2: SIMD3<Float>, _ q2: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
+        let d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2
+        let a: Float = simd_dot(d1, d1), e: Float = simd_dot(d2, d2), f: Float = simd_dot(d2, r)
+        let tiny: Float = 1e-12
+        func clamp(_ x: Float) -> Float { min(max(x, 0), 1) }
+        if a <= tiny && e <= tiny { return (p1, p2) }
+        var s: Float = 0
+        var t: Float = 0
+        if a <= tiny {
+            t = clamp(f / e)
+        } else {
+            let c: Float = simd_dot(d1, r)
+            if e <= tiny {
+                s = clamp(-c / a)
+            } else {
+                let b: Float = simd_dot(d1, d2)
+                let denominator: Float = a * e - b * b
+                s = denominator > tiny ? clamp((b * f - c * e) / denominator) : 0
+                t = (b * s + f) / e
+                if t < 0 {
+                    t = 0
+                    s = clamp(-c / a)
+                } else if t > 1 {
+                    t = 1
+                    s = clamp((b - c) / a)
+                }
+            }
+        }
+        return (p1 + d1 * s, p2 + d2 * t)
+    }
+
+    /// The point of triangle abc nearest to p.
+    static func closestPoint(_ p: SIMD3<Float>, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) -> SIMD3<Float> {
+        let ab = b - a, ac = c - a, ap = p - a
+        let d1: Float = simd_dot(ab, ap), d2: Float = simd_dot(ac, ap)
+        if d1 <= 0 && d2 <= 0 { return a }
+        let bp = p - b
+        let d3: Float = simd_dot(ab, bp), d4: Float = simd_dot(ac, bp)
+        if d3 >= 0 && d4 <= d3 { return b }
+        let vc: Float = d1 * d4 - d3 * d2
+        if vc <= 0 && d1 >= 0 && d3 <= 0 { return a + ab * (d1 / (d1 - d3)) }
+        let cp = p - c
+        let d5: Float = simd_dot(ab, cp), d6: Float = simd_dot(ac, cp)
+        if d6 >= 0 && d5 <= d6 { return c }
+        let vb: Float = d5 * d2 - d1 * d6
+        if vb <= 0 && d2 >= 0 && d6 <= 0 { return a + ac * (d2 / (d2 - d6)) }
+        let va: Float = d3 * d6 - d5 * d4
+        let e1: Float = d4 - d3
+        let e2: Float = d5 - d6
+        if va <= 0 && e1 >= 0 && e2 >= 0 { return b + (c - b) * (e1 / (e1 + e2)) }
+        let sum: Float = va + vb + vc
+        guard sum != 0 else { return a }
+        return a + ab * (vb / sum) + ac * (vc / sum)
     }
 
     static func twoCirclesText(_ a: MeasuredCircle, _ b: MeasuredCircle) -> String {
@@ -79,6 +174,11 @@ enum MeshMeasure {
         let triangles: [SIMD3<Int32>]
         private(set) var normals: [SIMD3<Float>] = []
         private var neighbours: [[Int32]] = []
+        /// For each triangle as the file has it, its welded triangle, or -1 when welding dropped it.
+        private var weldedFromRaw: [Int32] = []
+        /// The triangles on each side of every edge, and the vertices each vertex shares an edge with.
+        private var edgeFaces: [SIMD2<Int32>: [Int32]] = [:]
+        private var links: [[Int32]] = []
 
         /// Welds vertices that sit at the same spot (STL files repeat them for every triangle).
         init(positions raw: [SIMD3<Float>], triangles rawTriangles: [SIMD3<Int32>]) {
@@ -96,11 +196,17 @@ enum MeshMeasure {
                 }
             }
             positions = welded
-            triangles = rawTriangles.compactMap { t in
-                guard raw.indices.contains(Int(t.x)), raw.indices.contains(Int(t.y)), raw.indices.contains(Int(t.z)) else { return nil }
+            var kept: [SIMD3<Int32>] = []
+            var mapping = [Int32](repeating: -1, count: rawTriangles.count)
+            for (i, t) in rawTriangles.enumerated() {
+                guard raw.indices.contains(Int(t.x)), raw.indices.contains(Int(t.y)), raw.indices.contains(Int(t.z)) else { continue }
                 let w = SIMD3<Int32>(remap[Int(t.x)], remap[Int(t.y)], remap[Int(t.z)])
-                return (w.x == w.y || w.y == w.z || w.x == w.z) ? nil : w
+                if w.x == w.y || w.y == w.z || w.x == w.z { continue }
+                mapping[i] = Int32(kept.count)
+                kept.append(w)
             }
+            triangles = kept
+            weldedFromRaw = mapping
             normals = triangles.map { t in
                 let a = positions[Int(t.x)], b = positions[Int(t.y)], c = positions[Int(t.z)]
                 let n = simd_cross(b - a, c - a)
@@ -117,23 +223,52 @@ enum MeshMeasure {
             for list in edges.values where list.count > 1 {
                 for a in list { for b in list where a != b { neighbours[Int(a)].append(b) } }
             }
+            edgeFaces = edges
+            links = Array(repeating: [], count: positions.count)
+            for key in edges.keys {
+                links[Int(key.x)].append(key.y)
+                links[Int(key.y)].append(key.x)
+            }
         }
 
-        /// The triangle nearest to a point (used to find the tapped one).
+        /// The corners of a triangle.
+        func corners(_ i: Int) -> (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {
+            let t = triangles[i]
+            return (positions[Int(t.x)], positions[Int(t.y)], positions[Int(t.z)])
+        }
+
+        /// How far a point is from a triangle.
+        func distance(from point: SIMD3<Float>, toTriangle i: Int) -> Float {
+            let (a, b, c) = corners(i)
+            return simd_distance(point, MeshMeasure.closestPoint(point, a, b, c))
+        }
+
+        /// The triangle nearest to a point, measured to the triangle itself rather than its middle, so
+        /// long thin triangles (common in STL files) are found correctly.
         func triangle(nearest point: SIMD3<Float>) -> Int? {
             var best: (Int, Float)?
-            for (i, t) in triangles.enumerated() {
-                let c = (positions[Int(t.x)] + positions[Int(t.y)] + positions[Int(t.z)]) / 3
-                let d = simd_distance_squared(c, point)
+            for i in triangles.indices {
+                let d = distance(from: point, toTriangle: i)
                 if best == nil || d < best!.1 { best = (i, d) }
             }
             return best?.0
         }
 
-        /// The smooth surface around a triangle: neighbours are added while the surface bends by less than
-        /// `maxBendDegrees` from one triangle to the next, so the search stops at sharp edges.
-        func smoothRegion(from start: Int, maxBendDegrees: Float = 40, limit: Int = 60_000) -> [Int] {
-            guard triangles.indices.contains(start) else { return [] }
+        /// The tapped triangle: the one SceneKit reports when it is really under the tap, otherwise the nearest.
+        /// `rawIndex` counts triangles across all of the geometry's parts, before welding.
+        func tappedTriangle(rawIndex: Int?, at point: SIMD3<Float>) -> Int? {
+            if let rawIndex, weldedFromRaw.indices.contains(rawIndex) {
+                let welded = Int(weldedFromRaw[rawIndex])
+                if welded >= 0 && distance(from: point, toTriangle: welded) <= 0.05 { return welded }
+            }
+            return triangle(nearest: point)
+        }
+
+        /// Triangles joined to `start` while the surface bends by less than `maxBendDegrees` from one triangle
+        /// to the next and `keep` allows them. Normals are compared either way round, as STL files don't
+        /// always wind their triangles the same way.
+        func region(from start: Int, maxBendDegrees: Float, limit: Int = 60_000, keep: (Int) -> Bool = { _ in true }) -> [Int] {
+            guard triangles.indices.contains(start), keep(start) else { return [] }
             let minCosine = cos(maxBendDegrees * .pi / 180)
             var seen: Set<Int> = [start]
             var queue = [start]
@@ -143,7 +278,7 @@ enum MeshMeasure {
                 head += 1
                 for next in neighbours[current] {
                     let n = Int(next)
-                    guard !seen.contains(n), simd_dot(normals[current], normals[n]) >= minCosine else { continue }
+                    guard !seen.contains(n), abs(simd_dot(normals[current], normals[n])) >= minCosine, keep(n) else { continue }
                     seen.insert(n)
                     queue.append(n)
                 }
@@ -151,28 +286,156 @@ enum MeshMeasure {
             return queue
         }
 
+        /// The smooth surface around a triangle: the search stops at sharp edges.
+        func smoothRegion(from start: Int, maxBendDegrees: Float = 40, limit: Int = 60_000) -> [Int] {
+            region(from: start, maxBendDegrees: maxBendDegrees, limit: limit)
+        }
+
         /// Fits a circle to the round surface around `start`. Nil when the surface is flat or isn't round.
         func circle(around start: Int) -> MeasuredCircle? {
-            let region = smoothRegion(from: start)
-            guard region.count >= 3 else { return nil }
-            // Normals of a cylinder all lie across its axis: the axis is the direction they vary least in.
-            var scatter = simd_float3x3()
-            for i in region {
-                let n = normals[i]
-                scatter += simd_float3x3(columns: (n * n.x, n * n.y, n * n.z))
-            }
-            guard let axis = MeshMeasure.leastEigenvector(scatter) else { return nil }
-            // A flat face has every normal on its axis; that isn't a circle.
-            let along = region.map { abs(simd_dot(normals[$0], axis)) }
+            let rough = smoothRegion(from: start)
+            guard rough.count >= 3, let roughAxis = turningAxis(of: rough) else { return nil }
+            // Keep only the round wall itself, where normals are square to the axis (within about 6°), so
+            // fillets and the flat faces around a hole don't spoil the fit.
+            let wall = region(from: start, maxBendDegrees: 60) { abs(simd_dot(self.normals[$0], roughAxis)) < 0.1 }
+            guard wall.count >= 3, let axis = MeshMeasure.normalAxis(wall.map { normals[$0] }) else { return nil }
+            // A flat face has every normal the same; a round wall turns.
+            let first = normals[start]
+            let turns = wall.contains { simd_length(simd_cross(normals[$0], first)) > 0.09 }
+            guard turns else { return nil }
+            let along = wall.map { abs(simd_dot(normals[$0], axis)) }
             guard along.reduce(0, +) / Float(along.count) < 0.35 else { return nil }
             var used: Set<Int32> = []
-            for i in region {
+            for i in wall {
                 let t = triangles[i]
                 used.insert(t.x); used.insert(t.y); used.insert(t.z)
             }
             let points = used.map { positions[Int($0)] }
             return MeshMeasure.fitCircle(points, axis: axis)
         }
+
+        /// The line a round surface turns around. Each pair of neighbouring triangles that bends turns around
+        /// some line; around a round wall nearly all of them turn around its axis, while a fillet or chamfer
+        /// beside it turns around lines that point every which way. The line most pairs agree on wins.
+        func turningAxis(of region: [Int]) -> SIMD3<Float>? {
+            let inside = Set(region)
+            var turns: [SIMD3<Float>] = []
+            for i in region {
+                for next in neighbours[i] where Int(next) > i && inside.contains(Int(next)) {
+                    let c = simd_cross(normals[i], normals[Int(next)])
+                    let length = simd_length(c)
+                    if length > 0.017 { turns.append(c / length) }
+                }
+            }
+            guard !turns.isEmpty else { return nil }
+            let close = cos(Float(3) * .pi / 180)
+            let voters = Array(turns.enumerated().filter { $0.offset % max(1, turns.count / 3000) == 0 }.map(\.element))
+            let choices = Array(turns.enumerated().filter { $0.offset % max(1, turns.count / 300) == 0 }.map(\.element))
+            var best: (SIMD3<Float>, Int)?
+            for choice in choices {
+                var votes = 0
+                for other in voters where abs(simd_dot(choice, other)) >= close { votes += 1 }
+                if best == nil || votes > best!.1 { best = (choice, votes) }
+            }
+            guard let winner = best?.0 else { return nil }
+            var sum = SIMD3<Float>.zero
+            for other in turns {
+                let d = simd_dot(winner, other)
+                if abs(d) >= close { sum += d < 0 ? -other : other }
+            }
+            let length = simd_length(sum)
+            return length > 0 ? sum / length : winner
+        }
+
+        /// The whole flat face around a triangle, and its normal averaged over the face by area.
+        /// Triangles count as the same face while they are within `toleranceDegrees` of the tapped one.
+        func flatFace(from start: Int, toleranceDegrees: Float = 1) -> (normal: SIMD3<Float>, triangles: [Int])? {
+            guard triangles.indices.contains(start) else { return nil }
+            let base = normals[start]
+            guard simd_length(base) > 0 else { return nil }
+            let minCosine = cos(toleranceDegrees * .pi / 180)
+            let face = region(from: start, maxBendDegrees: toleranceDegrees) { abs(simd_dot(self.normals[$0], base)) >= minCosine }
+            var sum = SIMD3<Float>.zero
+            for i in face {
+                let (a, b, c) = corners(i)
+                let n = simd_cross(b - a, c - a)
+                sum += simd_dot(n, base) < 0 ? -n : n
+            }
+            let length = simd_length(sum)
+            return length > 0 ? (sum / length, face) : nil
+        }
+
+        /// Whether the edge between two vertices is a sharp edge of the shape: the open edge of a surface,
+        /// or a fold of more than `sharpDegrees`.
+        func isSharp(_ u: Int32, _ v: Int32, sharpDegrees: Float = 30) -> Bool {
+            guard let faces = edgeFaces[SIMD2(min(u, v), max(u, v))] else { return false }
+            if faces.count != 2 { return true }
+            return abs(simd_dot(normals[Int(faces[0])], normals[Int(faces[1])])) < cos(sharpDegrees * .pi / 180)
+        }
+
+        /// The straight sharp edge nearest to a tap on the triangle `start`, followed from end to end.
+        func edge(near point: SIMD3<Float>, from start: Int, sharpDegrees: Float = 30) -> MeasuredEdge? {
+            guard triangles.indices.contains(start) else { return nil }
+            // The triangles around the tap, a few steps out.
+            var seen: Set<Int> = [start]
+            var ring = [start]
+            for _ in 0..<4 where seen.count < 400 {
+                var next: [Int] = []
+                for i in ring { for n in neighbours[i] where !seen.contains(Int(n)) { seen.insert(Int(n)); next.append(Int(n)) } }
+                ring = next
+            }
+            var best: (Int32, Int32, Float)?
+            for i in seen {
+                let t = triangles[i]
+                for (u, v) in [(t.x, t.y), (t.y, t.z), (t.z, t.x)] where isSharp(u, v, sharpDegrees: sharpDegrees) {
+                    let a = positions[Int(u)], b = positions[Int(v)]
+                    let d = simd_distance(point, MeshMeasure.closestPoints(point, point, a, b).1)
+                    if best == nil || d < best!.2 { best = (u, v, d) }
+                }
+            }
+            guard let found = best else { return nil }
+            let a = positions[Int(found.0)], b = positions[Int(found.1)]
+            let direction = simd_normalize(b - a)
+            let end = follow(from: found.1, previous: found.0, direction: direction, sharpDegrees: sharpDegrees)
+            let begin = follow(from: found.0, previous: found.1, direction: -direction, sharpDegrees: sharpDegrees)
+            return MeasuredEdge(start: positions[Int(begin)], end: positions[Int(end)])
+        }
+
+        /// Walks along sharp edges that carry on in the same straight line, and returns the last vertex.
+        private func follow(from vertex: Int32, previous: Int32, direction: SIMD3<Float>, sharpDegrees: Float) -> Int32 {
+            let straight = cos(Float(2) * .pi / 180)
+            var current = vertex
+            var visited: Set<Int32> = [previous, vertex]
+            for _ in 0..<100_000 {
+                let here = positions[Int(current)]
+                var step: Int32?
+                for other in links[Int(current)] where !visited.contains(other) && isSharp(current, other, sharpDegrees: sharpDegrees) {
+                    let d = positions[Int(other)] - here
+                    let length = simd_length(d)
+                    if length > 0 && simd_dot(d / length, direction) >= straight { step = other; break }
+                }
+                guard let next = step else { break }
+                visited.insert(next)
+                current = next
+            }
+            return current
+        }
+    }
+
+    /// The axis that a set of surface normals turn around: the direction they vary least in.
+    static func normalAxis(_ normals: [SIMD3<Float>]) -> SIMD3<Float>? {
+        var scatter = simd_float3x3()
+        for n in normals {
+            scatter += simd_float3x3(columns: (n * n.x, n * n.y, n * n.z))
+        }
+        return leastEigenvector(scatter)
+    }
+
+    /// Where triangle `faceIndex` of part `geometryIndex` sits among all of a geometry's triangles, as
+    /// `raw(of:in:)` lists them. `starts` is the first triangle of each part.
+    static func rawTriangleIndex(starts: [Int], geometryIndex: Int, faceIndex: Int) -> Int? {
+        guard starts.indices.contains(geometryIndex), faceIndex >= 0 else { return nil }
+        return starts[geometryIndex] + faceIndex
     }
 
     /// The eigenvector of the smallest eigenvalue of a symmetric 3×3 matrix (Jacobi rotations).
@@ -278,7 +541,8 @@ enum MeshMeasure {
     }
 
     /// The positions and triangle indices of one geometry, before welding.
-    static func raw(of node: SCNNode, in root: SCNNode) -> (positions: [SIMD3<Float>], triangles: [SIMD3<Int32>])? {
+    /// `starts` is where each of the geometry's parts begins in `triangles`, to find a tapped triangle.
+    static func raw(of node: SCNNode, in root: SCNNode) -> (positions: [SIMD3<Float>], triangles: [SIMD3<Int32>], starts: [Int])? {
         guard let geometry = node.geometry,
               let source = geometry.sources(for: .vertex).first,
               source.usesFloatComponents, source.bytesPerComponent == 4, source.componentsPerVector >= 3 else { return nil }
@@ -297,7 +561,10 @@ enum MeshMeasure {
             }
         }
         var triangles: [SIMD3<Int32>] = []
-        for element in geometry.elements where element.primitiveType == .triangles {
+        var starts: [Int] = []
+        for element in geometry.elements {
+            starts.append(triangles.count)
+            guard element.primitiveType == .triangles else { continue }
             let size = element.bytesPerIndex
             element.data.withUnsafeBytes { raw in
                 func index(_ k: Int) -> Int32 {
@@ -316,6 +583,6 @@ enum MeshMeasure {
             }
         }
         guard !triangles.isEmpty else { return nil }
-        return (positions, triangles)
+        return (positions, triangles, starts)
     }
 }

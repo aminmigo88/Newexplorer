@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.44 (build 44)** · iPhone with iOS 18 or later · SwiftUI
+**Version 1.0.45 (build 45)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -286,7 +286,7 @@ The workflow in `.github/workflows/simulator.yml` runs on every push and pull re
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
 3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **NewExplorer-v1.0.44-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.44-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+4. It uploads the artifacts **NewExplorer-v1.0.45-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.45-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
@@ -357,6 +357,15 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.45 (build 45) — development candidate
+
+- Switching between two panes and tabs is animated: pane A grows to fill the screen while pane B slides away, and back. Changing tabs slides the pages left or right with a spring.
+- 3D models are shaded by a main light, a softer second light and soft shadows in corners, so faces turned different ways look different. The lights turn with the camera.
+- The X/Y/Z globe is now a see-through ball: drag it to turn the model, or tap an axis to look along it.
+- Circle finds the triangle actually under your tap and uses only the round wall, so fillets and long STL triangles no longer give "That spot isn't round".
+- Face lights up the whole flat face, takes its direction from the whole face, and counts faces within 1° as parallel.
+- New Edge mode: tap two edges. Parallel edges give the distance between them; other edges give the closest distance and the angle, with ΔX, ΔY and ΔZ.
 
 ### 1.0.44 (build 44) — development candidate
 

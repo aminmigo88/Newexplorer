@@ -152,7 +152,8 @@ final class Model3DViewController: UIViewController {
         sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         sceneView.backgroundColor = UIColor.systemBackground.resolvedColor(with: traitCollection)
         sceneView.allowsCameraControl = true
-        sceneView.autoenablesDefaultLighting = true
+        // Our own lights below shade each side of the model differently, so the default headlight is off.
+        sceneView.autoenablesDefaultLighting = false
         sceneView.antialiasingMode = .multisampling4X
         sceneView.accessibilityIdentifier = "model-3d"
         view.addSubview(sceneView)
@@ -192,12 +193,7 @@ final class Model3DViewController: UIViewController {
         modelOrientation = holder.simdOrientation
         scene.rootNode.addChildNode(holder)
 
-        let ambient = SCNNode()
-        let light = SCNLight()
-        light.type = .ambient
-        light.intensity = 350
-        ambient.light = light
-        scene.rootNode.addChildNode(ambient)
+        addLights(to: scene)
 
         // The camera looks at the whole model from the front, a little from the right and above.
         let dx = max(high.x - low.x, 0.001)
@@ -210,6 +206,11 @@ final class Model3DViewController: UIViewController {
         let lens = SCNCamera()
         lens.fieldOfView = 45
         lens.automaticallyAdjustsZRange = true
+        // Soft shadows in corners and creases, sized to the model.
+        lens.screenSpaceAmbientOcclusionIntensity = 0.7
+        lens.screenSpaceAmbientOcclusionRadius = CGFloat(radius * 0.06)
+        lens.screenSpaceAmbientOcclusionNormalThreshold = 0.3
+        lens.screenSpaceAmbientOcclusionDepthThreshold = CGFloat(radius * 0.02)
         camera.camera = lens
         let distance = radius / sin(22.5 * Float.pi / 180) * 1.15
         cameraDistance = distance
@@ -301,11 +302,55 @@ final class Model3DViewController: UIViewController {
         ])
     }
 
+    /// Where the main and the soft lights shine, in the camera's own space (the camera looks along -Z).
+    /// The main light comes from the upper left, the soft one from the lower right, so faces turned
+    /// different ways get different brightness from every angle.
+    nonisolated static let keyLightDirection = simd_normalize(SIMD3<Float>(0.45, -0.6, -1))
+    nonisolated static let fillLightDirection = simd_normalize(SIMD3<Float>(-0.55, 0.35, -1))
+
+    /// How bright a face is under our lights, from 0 to about 1, for a normal in the camera's space.
+    nonisolated static func brightness(normal: SIMD3<Float>) -> Float {
+        let n = simd_normalize(normal)
+        let key = max(simd_dot(n, -keyLightDirection), 0) * 0.85
+        let fill = max(simd_dot(n, -fillLightDirection), 0) * 0.3
+        return 0.25 + key + fill
+    }
+
+    private func addLights(to scene: SCNScene) {
+        let ambient = SCNNode()
+        let soft = SCNLight()
+        soft.type = .ambient
+        soft.intensity = 250
+        ambient.light = soft
+        scene.rootNode.addChildNode(ambient)
+
+        // The lights turn with the camera, so the model is never lit only from behind.
+        let rig = SCNNode()
+        rig.name = "light-rig"
+        let constraint = SCNTransformConstraint.orientationConstraint(inWorldSpace: true) { [weak view = sceneView] node, _ in
+            view?.pointOfView?.presentation.worldOrientation ?? node.worldOrientation
+        }
+        rig.constraints = [constraint]
+        scene.rootNode.addChildNode(rig)
+        for (name, direction, intensity) in [("key-light", Self.keyLightDirection, CGFloat(850)),
+                                             ("fill-light", Self.fillLightDirection, CGFloat(300))] {
+            let node = SCNNode()
+            node.name = name
+            let light = SCNLight()
+            light.type = .directional
+            light.intensity = intensity
+            node.light = light
+            node.simdLook(at: direction, up: [0, 1, 0], localFront: [0, 0, -1])
+            rig.addChildNode(node)
+        }
+    }
+
     // The X/Y/Z globe at the bottom right, beside the tool bar.
     private func setupGlobe() {
         let globe = AxisGlobeView(modelOrientation: modelOrientation)
         globe.follow = sceneView
         globe.onPick = { [weak self] direction in self?.look(fromWorldDirection: direction) }
+        globe.onDrag = { [weak self] yaw, pitch in self?.orbit(yaw: yaw, pitch: pitch) }
         globe.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(globe)
         let anchor = inspection?.toolbar.superview != nil ? inspection!.toolbar.centerYAnchor : view.safeAreaLayoutGuide.bottomAnchor
@@ -330,6 +375,20 @@ final class Model3DViewController: UIViewController {
         viewpoint.simdLook(at: .zero, up: place.up, localFront: [0, 0, -1])
         SCNTransaction.commit()
         sceneView.defaultCameraController.target = SCNVector3(0, 0, 0)
+    }
+
+    /// Turns the camera around the point it looks at, as dragging the globe does.
+    func orbit(yaw: Float, pitch: Float) {
+        let controller = sceneView.defaultCameraController
+        controller.stopInertia()
+        let viewpoint = sceneView.pointOfView ?? camera
+        let target = SIMD3<Float>(controller.target)
+        let place = target + AxisGlobeView.orbit(offset: viewpoint.simdPosition - target, yaw: yaw, pitch: pitch)
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0
+        viewpoint.simdPosition = place
+        viewpoint.simdLook(at: target, up: [0, 1, 0], localFront: [0, 0, -1])
+        SCNTransaction.commit()
     }
 
     /// How long the camera takes to glide to a new view; instant with Reduce Motion.

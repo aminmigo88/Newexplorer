@@ -711,6 +711,8 @@ struct ExplorerView: View {
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
+    // Panes A and B grow and shrink in place when the view switches between two panes and tabs.
+    @Namespace private var paneSwitch
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     // A delete or rename that can still be undone for a few seconds.
@@ -734,7 +736,7 @@ struct ExplorerView: View {
                     }
                     .accessibilityLabel("USB Cable Mode")
                     .accessibilityIdentifier("usb-mode-button")
-                    Button { tabMode.toggle() } label: {
+                    Button { withAnimation(Motion.spring(reduceMotion)) { tabMode.toggle() } } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
@@ -796,21 +798,23 @@ struct ExplorerView: View {
                     // Both panes stay loaded, so each tab keeps its folder and scroll position.
                     // Inactive tabs move off-screen inside the clipped ZStack so their accessibility
                     // elements never overlap or intercept hit-testing on the active pane.
-                    let hiddenOffset = max(geo.size.width, 1000) + 100
+                    // Tabs sit side by side in order, one screen width apart, so changing tab slides the panes.
+                    let hiddenOffset = geo.size.width + 40
                     ZStack {
-                        tabPane(first, label: "A", visible: activeTab == 0, hiddenOffset: hiddenOffset)
-                        tabPane(second, label: "B", visible: activeTab == 1, hiddenOffset: hiddenOffset)
+                        tabPane(first, label: "A", index: 0, hiddenOffset: hiddenOffset)
+                        tabPane(second, label: "B", index: 1, hiddenOffset: hiddenOffset)
                         ForEach(tabs.entries) { entry in
-                            tabPane(entry.pane, label: String(entry.index + 1), visible: activeTab == entry.index, hiddenOffset: hiddenOffset)
+                            tabPane(entry.pane, label: String(entry.index + 1), index: entry.index, hiddenOffset: hiddenOffset)
                         }
                     }
                     .clipped()
+                    .animation(Motion.spring(reduceMotion), value: activeTab)
                     .disabled(working)
                 } else {
                     let layout = geo.size.width > geo.size.height ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
                     layout {
-                        pane(first, label: "A")
-                        pane(second, label: "B")
+                        pane(first, label: "A").matchedGeometryEffect(id: "A", in: paneSwitch)
+                        pane(second, label: "B").matchedGeometryEffect(id: "B", in: paneSwitch)
                     }.disabled(working)
                 }
                 // Bars slide up from the bottom when they appear and slide away when they finish.
@@ -1007,13 +1011,18 @@ struct ExplorerView: View {
         + tabs.entries.map { SendTarget(id: String($0.index + 1), label: "Tab \($0.index + 1)", pane: $0.pane) }
     }
 
-    private func tabPane(_ model: Pane, label: String, visible: Bool, hiddenOffset: CGFloat) -> some View {
+    private func tabPane(_ model: Pane, label: String, index: Int, hiddenOffset: CGFloat) -> some View {
         // Keep inactive panes off-screen inside the clipped ZStack without toggling
         // opacity, allowsHitTesting, or accessibilityHidden: on iOS 26 SwiftUI, transitioning
         // those modifiers from hidden to visible re-wraps icon-only Buttons around orphaned
         // child Images (parent == nil), breaking hit-testing on the active tab.
         pane(model, label: label)
-            .offset(x: visible ? 0 : hiddenOffset)
+            .matchedGeometryEffect(id: label, in: paneSwitch)
+            .offset(x: Self.tabOffset(index: index, active: activeTab, width: hiddenOffset))
+    }
+    /// Where a tab sits: the active one on screen, earlier ones to the left and later ones to the right.
+    nonisolated static func tabOffset(index: Int, active: Int, width: CGFloat) -> CGFloat {
+        index == active ? 0 : (index < active ? -width : width)
     }
 
     private func pane(_ model: Pane, label: String) -> some View {

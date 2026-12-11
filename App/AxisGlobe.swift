@@ -2,8 +2,8 @@ import SceneKit
 import UIKit
 import simd
 
-/// The small X/Y/Z globe in the corner of the 3D viewer. It turns with the model; tapping an axis
-/// turns the view to look along it.
+/// The small X/Y/Z globe in the corner of the 3D viewer: a see-through ball with the axes inside.
+/// It turns with the model; dragging it turns the model, and tapping an axis looks along it.
 final class AxisGlobeView: SCNView, SCNSceneRendererDelegate {
     /// The model's axes as SceneKit sees them, so +Z points up for files with Z up.
     static let axes: [(name: String, direction: SIMD3<Float>, color: UIColor)] = [
@@ -28,6 +28,21 @@ final class AxisGlobeView: SCNView, SCNSceneRendererDelegate {
     private let eye = SCNNode()
     weak var follow: SCNView?
     var onPick: ((SIMD3<Float>) -> Void)?
+    /// Called while the ball is dragged, with the turn in radians: sideways, then up and down.
+    var onDrag: ((Float, Float) -> Void)?
+
+    /// How far a drag of one point turns the model, in radians.
+    nonisolated static let dragTurn: Float = 0.02
+
+    /// Moves a camera around its target: `yaw` turns around the up axis and `pitch` tips it up or down,
+    /// stopping just short of straight above or below. `offset` is the camera's place relative to the target.
+    nonisolated static func orbit(offset: SIMD3<Float>, yaw: Float, pitch: Float) -> SIMD3<Float> {
+        let r = max(simd_length(offset), 0.0001)
+        let azimuth = atan2(offset.x, offset.z) - yaw
+        let elevation = max(-1.55, min(1.55, asin(max(-1, min(1, offset.y / r))) + pitch))
+        let flat = r * cos(elevation)
+        return SIMD3<Float>(flat * sin(azimuth), r * sin(elevation), flat * cos(azimuth))
+    }
 
     /// `modelOrientation` is the turn the viewer gives the model (Z-up files are stood upright).
     init(modelOrientation: simd_quatf) {
@@ -40,6 +55,7 @@ final class AxisGlobeView: SCNView, SCNSceneRendererDelegate {
         let scene = SCNScene()
         axisRoot.simdOrientation = modelOrientation
         scene.rootNode.addChildNode(axisRoot)
+        addBall(to: scene)
         let hub = SCNNode(geometry: SCNSphere(radius: 0.12))
         hub.geometry?.firstMaterial?.diffuse.contents = UIColor.secondaryLabel
         axisRoot.addChildNode(hub)
@@ -65,8 +81,59 @@ final class AxisGlobeView: SCNView, SCNSceneRendererDelegate {
         rendersContinuously = true
         preferredFramesPerSecond = 60
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragged(_:))))
+        accessibilityHint = "Drag to turn the model. Tap an axis to look along it."
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    private func addBall(to scene: SCNScene) {
+        // A faint glass ball, with an outline that always faces you and a few lines of latitude
+        // and longitude that turn with the model, so it reads as a globe.
+        let ball = SCNNode(geometry: SCNSphere(radius: 1.08))
+        ball.name = "globe-ball"
+        let glass = ball.geometry?.firstMaterial
+        glass?.diffuse.contents = UIColor.systemGray.withAlphaComponent(0.16)
+        glass?.lightingModel = .constant
+        glass?.writesToDepthBuffer = false
+        glass?.isDoubleSided = false
+        ball.renderingOrder = -1
+        scene.rootNode.addChildNode(ball)
+
+        let outline = SCNNode()
+        outline.constraints = [SCNBillboardConstraint()]
+        outline.addChildNode(line(radius: 1.08, thickness: 0.025, alpha: 0.55, turn: simd_quatf(angle: .pi / 2, axis: [1, 0, 0])))
+        scene.rootNode.addChildNode(outline)
+
+        let grid: [simd_quatf] = [
+            simd_quatf(angle: 0, axis: [0, 1, 0]),
+            simd_quatf(angle: .pi / 2, axis: [1, 0, 0]),
+            simd_quatf(angle: .pi / 2, axis: [0, 0, 1])
+        ]
+        for turn in grid { axisRoot.addChildNode(line(radius: 1.08, thickness: 0.012, alpha: 0.28, turn: turn)) }
+    }
+
+    private func line(radius: CGFloat, thickness: CGFloat, alpha: CGFloat, turn: simd_quatf) -> SCNNode {
+        let node = SCNNode(geometry: SCNTorus(ringRadius: radius, pipeRadius: thickness))
+        let material = node.geometry?.firstMaterial
+        material?.diffuse.contents = UIColor.secondaryLabel.withAlphaComponent(alpha)
+        material?.lightingModel = .constant
+        material?.writesToDepthBuffer = false
+        node.simdOrientation = turn
+        node.renderingOrder = 0
+        return node
+    }
+
+    private var lastDrag = CGPoint.zero
+
+    @objc private func dragged(_ gesture: UIPanGestureRecognizer) {
+        let point = gesture.translation(in: self)
+        if gesture.state == .began { lastDrag = .zero }
+        let dx = Float(point.x - lastDrag.x)
+        let dy = Float(point.y - lastDrag.y)
+        lastDrag = point
+        guard gesture.state == .began || gesture.state == .changed else { return }
+        onDrag?(dx * Self.dragTurn, dy * Self.dragTurn)
+    }
 
     private func cap(_ name: String, at position: SIMD3<Float>, color: UIColor, label: String?, radius: CGFloat) -> SCNNode {
         // A round badge that always faces the camera, with the axis letter on it.

@@ -17,6 +17,22 @@
 
 ## Current work
 
+### Build 45 (1.0.45) — pane and tab animation, model shading, draggable globe, Circle/Face fixes, Edge mode (`dev/build45`, based on `1a0eef4`)
+
+Approved by Amine on 11 Dec 2026 after trying build 44. No PR and no merge until Amine decides.
+
+What changed:
+- `ExplorerView` (Browser.swift): `tabMode.toggle()` runs in `withAnimation(Motion.spring)`, panes A and B carry `matchedGeometryEffect(id: "A"/"B", in: paneSwitch)` in both layouts, and tab panes sit left or right of the active tab (`ExplorerView.tabOffset`) with `.animation(Motion.spring, value: activeTab)` on the ZStack. Still offset only: no opacity or hit-testing toggles (they broke hit-testing on iOS 26).
+- `Model3DViewController.addLights`: default headlight off; ambient 250, a key light (850) and fill light (300) on a rig that copies the camera's turn through an `SCNTransformConstraint`; SSAO on the camera, radius 6% of the model's radius. `brightness(normal:)` mirrors the rig for tests.
+- `AxisGlobeView`: glass ball (`globe-ball`), outline and three grid rings; a pan turns the main camera with `AxisGlobeView.orbit` (yaw around up, pitch stops at ±1.55 rad) through `Model3DViewController.orbit(yaw:pitch:)`. Taps on axis caps still work.
+- `MeshMeasure`: `raw` also returns where each geometry element's triangles start; `Mesh` maps file triangles to welded ones, and `tappedTriangle` uses SceneKit's `geometryIndex`/`faceIndex` when that triangle is within 0.05 mm of the tap, else the nearest triangle by true distance (not by its middle). Circle finds the axis by voting over neighbouring triangle pairs (`turningAxis`), keeps only wall triangles within ~6° of square to it, and refuses flat surfaces. `flatFace` grows the coplanar face (1°) and area-averages its normal; `parallelCosine` is now cos 1°. Edge mode: `edge(near:from:)` snaps to the nearest sharp edge (fold over 30° or open edge) within four rings of the tapped triangle and follows it in a straight line; `edgeLink`/`edgeText` give parallel distance or closest distance and angle.
+- `CADInspector`: Face, Circle and Edge run on the mesh off the main thread (`findOnMesh`, `show`); Face lights up the whole face (`addPatch`); a fourth segment "Edge".
+- Tests: `Tests/Build45Tests.swift`; the Build44 mode-titles test now expects Edge too.
+
+Open:
+- CI on `dev/build45`.
+- On an iPhone: the pane morph and tab slide, shading on real models, the globe drag, Circle/Face/Edge on real STL and STEP parts.
+
 ### Build 44 (1.0.44) — Inspect bar, measure modes, XYZ globe, pull-down close, zoom open (`dev/build44`, based on `9bdc3e6`)
 
 Approved by Amine on 11 Dec 2026 after trying build 43. No PR and no merge until Amine decides.

@@ -2,6 +2,15 @@ import UIKit
 import SceneKit
 import simd
 
+/// What the measuring tool found on the tapped part's triangles.
+private enum MeshFind: Sendable {
+    /// A flat face: its fitted normal and the corners of its triangles, to light it up.
+    case face(SIMD3<Float>, [SIMD3<Float>])
+    case circle(MeasuredCircle)
+    case edge(MeasuredEdge)
+    case nothing
+}
+
 // The imported vertices already include occurrence placement in millimetres. The
 // identity-transform hierarchy lets SceneKit hide whole branches independently.
 @MainActor final class CADInspector: NSObject {
@@ -28,7 +37,8 @@ import simd
     private var firstPoint: SIMD3<Float>?
     private var firstFace: MeasuredFace?
     private var firstCircle: MeasuredCircle?
-    private var meshes: [ObjectIdentifier: MeshMeasure.Mesh] = [:]
+    private var firstEdge: MeasuredEdge?
+    private var meshes: [ObjectIdentifier: (mesh: MeshMeasure.Mesh, starts: [Int])] = [:]
     private var finding: Task<Void, Never>?
     private let marks = SCNNode()
     private var highlighted: [(SCNGeometry, SCNMaterial)] = []
@@ -202,6 +212,7 @@ import simd
         setActive(visibilityButton, selected != nil)
         if measuring {
             if firstPoint != nil || firstFace != nil { status.text = mode == .point ? "Tap the second point" : "Tap the second flat face" }
+            else if firstEdge != nil { status.text = "Tap the second edge" }
             else if firstCircle == nil { status.text = mode.hint }
         } else {
             let target = node(for: selected) ?? root
@@ -287,6 +298,7 @@ import simd
         firstPoint = nil
         firstFace = nil
         firstCircle = nil
+        firstEdge = nil
         finding?.cancel()
         finding = nil
         marks.removeFromParentNode()
@@ -326,58 +338,148 @@ import simd
                 status.text = MeshMeasure.pointText(start, p)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } else { firstPoint = p; refresh() }
-        case .face:
-            let normal = simd_normalize(root.simdConvertVector(hit.simdWorldNormal, from: nil))
-            let face = MeasuredFace(point: p, normal: normal)
-            if firstFace == nil { clearMeasurement(); if marks.parent == nil { scene.scene?.rootNode.addChildNode(marks) } }
-            addDot(at: hit.simdWorldCoordinates, size: size)
-            if let first = firstFace {
-                firstFace = nil
-                addLine(from: root.simdConvertPosition(first.point, to: nil), to: hit.simdWorldCoordinates, size: size)
-                status.text = MeshMeasure.faceText(first, face)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } else { firstFace = face; refresh() }
-        case .circle:
-            findCircle(hit: hit, tap: p, size: size)
+        case .face, .circle, .edge:
+            findOnMesh(hit: hit, tap: p, size: size)
         }
     }
 
-    private func findCircle(hit: SCNHitTestResult, tap: SIMD3<Float>, size: Float) {
+    /// Face, Circle and Edge work on the tapped part's own triangles. Reading the geometry is quick;
+    /// welding and searching a large model runs off the main thread.
+    private func findOnMesh(hit: SCNHitTestResult, tap: SIMD3<Float>, size: Float) {
         let key = ObjectIdentifier(hit.node)
         let cached = meshes[key]
-        let source = cached == nil ? hit.node : nil
         let root = self.root
-        status.text = "Finding the circle…"
-        finding?.cancel()
-        // Reading the geometry is quick; welding and fitting a large model runs off the main thread.
-        let raw = source.flatMap { MeshMeasure.raw(of: $0, in: root) }
-        finding = Task { [weak self] in
-            let result: (MeshMeasure.Mesh?, MeasuredCircle?) = await Task.detached(priority: .userInitiated) {
-                let mesh = cached ?? raw.map { MeshMeasure.Mesh(positions: $0.positions, triangles: $0.triangles) }
-                guard let mesh, let start = mesh.triangle(nearest: tap) else { return (mesh, nil) }
-                return (mesh, mesh.circle(around: start))
-            }.value
-            guard let self, !Task.isCancelled, self.measuring, self.mode == .circle else { return }
-            if let mesh = result.0, self.meshes[key] == nil { self.meshes[key] = mesh }
-            guard let circle = result.1 else {
-                self.status.text = "That spot isn’t round\nTap the wall of a hole or a round edge"
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
-                return
-            }
-            if self.marks.parent == nil { self.scene?.scene?.rootNode.addChildNode(self.marks) }
-            if let first = self.firstCircle {
-                self.firstCircle = nil
-                self.addRing(circle, size: size)
-                self.addLine(from: root.simdConvertPosition(first.center, to: nil), to: root.simdConvertPosition(circle.center, to: nil), size: size)
-                self.status.text = MeshMeasure.twoCirclesText(first, circle)
-            } else {
-                self.marks.childNodes.forEach { $0.removeFromParentNode() }
-                self.firstCircle = circle
-                self.addRing(circle, size: size)
-                self.status.text = MeshMeasure.circleText(circle) + "\nTap another circle for the distance between centres"
-            }
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        let mode = self.mode
+        switch mode {
+        case .circle: status.text = "Finding the circle…"
+        case .edge: status.text = "Finding the edge…"
+        default: status.text = "Finding the face…"
         }
+        finding?.cancel()
+        let raw = cached == nil ? MeshMeasure.raw(of: hit.node, in: root) : nil
+        let starts: [Int] = cached?.starts ?? raw?.starts ?? []
+        let rawIndex = MeshMeasure.rawTriangleIndex(starts: starts, geometryIndex: hit.geometryIndex, faceIndex: hit.faceIndex)
+        let hitNormal = simd_normalize(root.simdConvertVector(hit.simdWorldNormal, from: nil))
+        let world = hit.simdWorldCoordinates
+        finding = Task { [weak self] in
+            let result: (MeshMeasure.Mesh?, MeshFind) = await Task.detached(priority: .userInitiated) {
+                let mesh = cached?.mesh ?? raw.map { MeshMeasure.Mesh(positions: $0.positions, triangles: $0.triangles) }
+                guard let mesh, let start = mesh.tappedTriangle(rawIndex: rawIndex, at: tap) else { return (mesh, .nothing) }
+                switch mode {
+                case .circle:
+                    return (mesh, mesh.circle(around: start).map { MeshFind.circle($0) } ?? MeshFind.nothing)
+                case .edge:
+                    return (mesh, mesh.edge(near: tap, from: start).map { MeshFind.edge($0) } ?? MeshFind.nothing)
+                default:
+                    guard let flat = mesh.flatFace(from: start) else { return (mesh, .nothing) }
+                    var corners: [SIMD3<Float>] = []
+                    for i in flat.triangles.prefix(20_000) {
+                        let c = mesh.corners(i)
+                        corners.append(c.0); corners.append(c.1); corners.append(c.2)
+                    }
+                    return (mesh, .face(flat.normal, corners))
+                }
+            }.value
+            guard let self, !Task.isCancelled, self.measuring, self.mode == mode else { return }
+            if let mesh = result.0, self.meshes[key] == nil { self.meshes[key] = (mesh, starts) }
+            self.show(result.1, tap: tap, world: world, hitNormal: hitNormal, size: size)
+        }
+    }
+
+    private func show(_ found: MeshFind, tap: SIMD3<Float>, world: SIMD3<Float>, hitNormal: SIMD3<Float>, size: Float) {
+        if marks.parent == nil { scene?.scene?.rootNode.addChildNode(marks) }
+        switch (mode, found) {
+        case let (.face, .face(normal, corners)):
+            // Keep the fitted normal pointing the same way as the face SceneKit hit.
+            let aligned = simd_dot(normal, hitNormal) < 0 ? -normal : normal
+            showFace(MeasuredFace(point: tap, normal: aligned), corners: corners, world: world, size: size)
+        case (.face, _):
+            showFace(MeasuredFace(point: tap, normal: hitNormal), corners: [], world: world, size: size)
+        case let (.circle, .circle(circle)):
+            showCircle(circle, size: size)
+        case let (.edge, .edge(edge)):
+            showEdge(edge, size: size)
+        case (.edge, _):
+            status.text = "No sharp edge near there\nTap close to an edge of the model"
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        default:
+            status.text = "That spot isn’t round\nTap the wall of a hole or a round edge"
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+    }
+
+    private func showFace(_ face: MeasuredFace, corners: [SIMD3<Float>], world: SIMD3<Float>, size: Float) {
+        if firstFace == nil { clearMeasurement(); if marks.parent == nil { scene?.scene?.rootNode.addChildNode(marks) } }
+        addPatch(corners, normal: face.normal, size: size)
+        addDot(at: world, size: size)
+        if let first = firstFace {
+            firstFace = nil
+            addLine(from: root.simdConvertPosition(first.point, to: nil), to: world, size: size)
+            status.text = MeshMeasure.faceText(first, face)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else { firstFace = face; refresh() }
+    }
+
+    private func showCircle(_ circle: MeasuredCircle, size: Float) {
+        if let first = firstCircle {
+            firstCircle = nil
+            addRing(circle, size: size)
+            addLine(from: root.simdConvertPosition(first.center, to: nil), to: root.simdConvertPosition(circle.center, to: nil), size: size)
+            status.text = MeshMeasure.twoCirclesText(first, circle)
+        } else {
+            marks.childNodes.forEach { $0.removeFromParentNode() }
+            firstCircle = circle
+            addRing(circle, size: size)
+            status.text = MeshMeasure.circleText(circle) + "\nTap another circle for the distance between centres"
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private func showEdge(_ edge: MeasuredEdge, size: Float) {
+        let a = root.simdConvertPosition(edge.start, to: nil)
+        let b = root.simdConvertPosition(edge.end, to: nil)
+        if let first = firstEdge {
+            firstEdge = nil
+            addLine(from: a, to: b, size: size * 1.4)
+            let link = MeshMeasure.edgeLink(first, edge)
+            let from = root.simdConvertPosition(link.from, to: nil)
+            let to = root.simdConvertPosition(link.to, to: nil)
+            addDot(at: from, size: size)
+            addDot(at: to, size: size)
+            addLine(from: from, to: to, size: size)
+            status.text = MeshMeasure.edgeText(first, edge)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else {
+            clearMeasurement()
+            if marks.parent == nil { scene?.scene?.rootNode.addChildNode(marks) }
+            firstEdge = edge
+            addLine(from: a, to: b, size: size * 1.4)
+            refresh()
+        }
+    }
+
+    /// Lights up a whole flat face with a see-through orange layer, lifted a little off the face.
+    private func addPatch(_ corners: [SIMD3<Float>], normal: SIMD3<Float>, size: Float) {
+        guard corners.count >= 3 else { return }
+        let transform = root.simdWorldTransform
+        let lift = simd_normalize(root.simdConvertVector(normal, to: nil)) * size * 0.3
+        let vertices: [SCNVector3] = corners.map { corner in
+            let p = transform * SIMD4<Float>(corner.x, corner.y, corner.z, 1)
+            return SCNVector3(p.x + lift.x, p.y + lift.y, p.z + lift.z)
+        }
+        let indices = (0..<UInt32(vertices.count)).map { $0 }
+        let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: vertices)],
+                                   elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
+        let material = SCNMaterial()
+        material.diffuse.contents = UIColor.systemOrange.withAlphaComponent(0.38)
+        material.lightingModel = .constant
+        material.isDoubleSided = true
+        material.writesToDepthBuffer = false
+        geometry.materials = [material]
+        let patch = SCNNode(geometry: geometry)
+        patch.categoryBitMask = 2
+        patch.renderingOrder = 99
+        marks.addChildNode(patch)
     }
 
     private func marker(_ geometry: SCNGeometry) -> SCNNode {

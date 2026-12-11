@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion"
-version = "1.0.44"
+version = "1.0.45"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Portable USB + WebDAV Fast Companion for NewExplorer on iPhone (Windows window uses the WebView2 Runtime)"
