@@ -172,7 +172,7 @@ What you can do in each:
 ### WebDAV & Fast Companion
 
 - **Connect to WebDAV / Companion** works with any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) over HTTP on your local network or HTTPS with strict trust-on-first-use (TOFU) SHA-256 certificate pinning for self-signed LAN certificates. Supports **Companion Token**, **Username & Password** (HTTP Basic), or **No Authentication**, with Keychain saved servers and Bonjour LAN discovery (`_newexplorer._tcp`, `_webdav._tcp`, `_webdavs._tcp`).
-- For maximum LAN transfer speed to a Windows PC without SMB overhead, run the portable zero-dependency Rust companion binary (`newexplorer-companion.exe`, ~500 KB, no runtime or DLLs needed):
+- For maximum LAN transfer speed to a Windows PC without SMB overhead, run the portable zero-dependency Rust companion binary (`newexplorer-companion.exe`, about 1 MB zipped, no runtime or DLLs needed):
 
   ```powershell
   .\newexplorer-companion.exe --root D:\Shared
