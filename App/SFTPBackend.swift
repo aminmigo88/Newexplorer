@@ -144,31 +144,6 @@ private final class SFTPHostKeyVerifier: NIOSSHClientServerAuthenticationDelegat
     }
 }
 
-private enum SFTPKeychain {
-    static let service = "Newexplorer.SFTP"
-    private static func item(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-    }
-    static func set(_ value: String, account: String) -> Bool {
-        SecItemDelete(item(account) as CFDictionary)
-        var added = item(account)
-        added[kSecValueData as String] = Data(value.utf8)
-        added[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(added as CFDictionary, nil) == errSecSuccess
-    }
-    static func get(account: String) -> String? {
-        var query = item(account)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-    static func remove(account: String) {
-        SecItemDelete(item(account) as CFDictionary)
-    }
-}
-
 @MainActor
 final class SavedSFTPServers: ObservableObject {
     static let shared = SavedSFTPServers()
@@ -188,11 +163,11 @@ final class SavedSFTPServers: ObservableObject {
 
     @discardableResult
     func remember(_ server: SavedSFTPServer, secret: String, passphrase: String? = nil) -> Bool {
-        let stored = SFTPKeychain.set(secret, account: server.id + ".secret")
+        let stored = KeychainStore.sftp.set(secret, account: server.id + ".secret")
         if let passphrase, !passphrase.isEmpty {
-            _ = SFTPKeychain.set(passphrase, account: server.id + ".passphrase")
+            _ = KeychainStore.sftp.set(passphrase, account: server.id + ".passphrase")
         } else {
-            SFTPKeychain.remove(account: server.id + ".passphrase")
+            KeychainStore.sftp.remove(account: server.id + ".passphrase")
         }
         all.removeAll { $0.id == server.id }
         all.append(server)
@@ -202,18 +177,18 @@ final class SavedSFTPServers: ObservableObject {
     }
 
     func auth(for server: SavedSFTPServer) -> SFTPAuth? {
-        guard let secret = SFTPKeychain.get(account: server.id + ".secret") else { return nil }
+        guard let secret = KeychainStore.sftp.get(account: server.id + ".secret") else { return nil }
         switch server.authKind {
         case .password:
             return .password(secret)
         case .privateKey:
-            return .privateKey(pem: secret, passphrase: SFTPKeychain.get(account: server.id + ".passphrase"))
+            return .privateKey(pem: secret, passphrase: KeychainStore.sftp.get(account: server.id + ".passphrase"))
         }
     }
 
     func forget(_ server: SavedSFTPServer) {
-        SFTPKeychain.remove(account: server.id + ".secret")
-        SFTPKeychain.remove(account: server.id + ".passphrase")
+        KeychainStore.sftp.remove(account: server.id + ".secret")
+        KeychainStore.sftp.remove(account: server.id + ".passphrase")
         all.removeAll { $0.id == server.id }
         persist()
     }
@@ -458,16 +433,10 @@ final class SFTPSession: @unchecked Sendable {
                 try await client.withFile(filePath: remotePath, flags: .read) { file in
                     let writer = try FileHandle(forWritingTo: output)
                     defer { try? writer.close() }
-                    var offset: UInt64 = 0
-                    while true {
+                    try meter.check()
+                    try await SFTPPipeline.download(file, into: writer) { count in
+                        meter.add(Int64(count))
                         try meter.check()
-                        try Task.checkCancellation()
-                        let buffer = try await file.read(from: offset, length: 65536)
-                        if buffer.readableBytes == 0 { break }
-                        let chunk = Data(buffer.readableBytesView)
-                        try writer.write(contentsOf: chunk)
-                        offset += UInt64(chunk.count)
-                        meter.add(Int64(chunk.count))
                     }
                     try writer.synchronize()
                 }
@@ -532,13 +501,8 @@ final class SFTPSession: @unchecked Sendable {
             do {
                 let reader = try FileHandle(forReadingFrom: localURL)
                 defer { try? reader.close() }
-                var offset: UInt64 = 0
-                while let data = try reader.read(upToCount: 65536), !data.isEmpty {
-                    try meter.check()
-                    try Task.checkCancellation()
-                    try await remote.write(ByteBuffer(bytes: data), at: offset)
-                    offset += UInt64(data.count)
-                    meter.add(Int64(data.count))
+                try await SFTPPipeline.upload(from: reader, to: remote, before: { try meter.check() }) { count in
+                    meter.add(Int64(count))
                 }
                 try await remote.close()
                 try meter.check()

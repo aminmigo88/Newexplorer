@@ -204,6 +204,10 @@ enum MeshMeasure {
         private var links: [[Int32]] = []
         /// Every sharp edge of the shape, as the two vertices at its ends.
         private(set) var sharpEdges: [SIMD2<Int32>] = []
+        /// The vertices at the ends of sharp edges, each once, and each sharp edge as two places in that list,
+        /// in the same order as `sharpEdges`. A tap projects each of these vertices once, not once per edge.
+        private(set) var sharpVertices: [Int32] = []
+        private(set) var sharpEnds: [SIMD2<Int32>] = []
 
         /// Welds vertices that sit at the same spot (STL files repeat them for every triangle).
         init(positions raw: [SIMD3<Float>], triangles rawTriangles: [SIMD3<Int32>]) {
@@ -254,6 +258,27 @@ enum MeshMeasure {
                 if faces.count != 2 { return key }
                 return abs(simd_dot(normals[Int(faces[0])], normals[Int(faces[1])])) < sharpCosine ? key : nil
             }
+            var place: [Int32: Int32] = [:]
+            var ends: [SIMD2<Int32>] = []
+            var endVertices: [Int32] = []
+            ends.reserveCapacity(sharpEdges.count)
+            for key in sharpEdges {
+                var pair = SIMD2<Int32>(0, 0)
+                for side in 0..<2 {
+                    let vertex = key[side]
+                    if let known = place[vertex] {
+                        pair[side] = known
+                    } else {
+                        let id = Int32(endVertices.count)
+                        endVertices.append(vertex)
+                        place[vertex] = id
+                        pair[side] = id
+                    }
+                }
+                ends.append(pair)
+            }
+            sharpVertices = endVertices
+            sharpEnds = ends
             links = Array(repeating: [], count: positions.count)
             for key in edges.keys {
                 links[Int(key.x)].append(key.y)
@@ -581,21 +606,35 @@ enum MeshMeasure {
     /// it is from the finger in screen points and the spot on the edge (in model millimetres) closest to it.
     static func screenEdges(_ mesh: Mesh, clip: simd_float4x4, viewport: SIMD2<Float>, touch: SIMD2<Float>,
                             limit: Int = 12) -> [ScreenEdge] {
+        // Each end vertex is projected once; depth 0 marks one behind the camera.
+        var projected = [SIMD3<Float>](repeating: .zero, count: mesh.sharpVertices.count)
+        for (i, vertex) in mesh.sharpVertices.enumerated() {
+            if let s = screenPoint(mesh.positions[Int(vertex)], clip: clip, viewport: viewport) {
+                projected[i] = SIMD3(s.point.x, s.point.y, s.depth)
+            }
+        }
         var found: [ScreenEdge] = []
         var worst: Float = .infinity
-        for key in mesh.sharpEdges {
-            let a = mesh.positions[Int(key.x)], b = mesh.positions[Int(key.y)]
-            guard let sa = screenPoint(a, clip: clip, viewport: viewport),
-                  let sb = screenPoint(b, clip: clip, viewport: viewport) else { continue }
-            let span = sb.point - sa.point
+        for (index, ends) in mesh.sharpEnds.enumerated() {
+            let pa = projected[Int(ends.x)], pb = projected[Int(ends.y)]
+            guard pa.z > 0, pb.z > 0 else { continue }
+            let sa = SIMD2(pa.x, pa.y), sb = SIMD2(pb.x, pb.y)
+            if found.count >= limit {
+                // The edge lies inside the box around its ends, so it is at least this far from the touch.
+                let gap = simd_max(simd_max(simd_min(sa, sb) - touch, touch - simd_max(sa, sb)), .zero)
+                if simd_length(gap) >= worst { continue }
+            }
+            let span = sb - sa
             let lengthSquared = simd_length_squared(span)
             var t: Float = 0
-            if lengthSquared > 0 { t = min(1, max(0, simd_dot(touch - sa.point, span) / lengthSquared)) }
-            let distance = simd_distance(touch, sa.point + span * t)
+            if lengthSquared > 0 { t = min(1, max(0, simd_dot(touch - sa, span) / lengthSquared)) }
+            let distance = simd_distance(touch, sa + span * t)
             if found.count >= limit && distance >= worst { continue }
             // A step along the screen is not the same step along the edge when one end is nearer the camera.
-            let weight: Float = t * sa.depth + (1 - t) * sb.depth
-            let s: Float = weight > 0 ? t * sa.depth / weight : t
+            let weight: Float = t * pa.z + (1 - t) * pb.z
+            let s: Float = weight > 0 ? t * pa.z / weight : t
+            let key = mesh.sharpEdges[index]
+            let a = mesh.positions[Int(key.x)], b = mesh.positions[Int(key.y)]
             found.append(ScreenEdge(u: key.x, v: key.y, distance: distance, point: a + (b - a) * s))
             if found.count > limit * 4 {
                 found.sort { $0.distance < $1.distance }

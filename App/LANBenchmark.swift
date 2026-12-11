@@ -40,27 +40,16 @@ enum LANBenchmark {
 
     private static func waitReady(_ connection: NWConnection, queue: DispatchQueue, timeout: TimeInterval) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let lock = NSLock()
-            var finished = false
+            let wait = ReadyWait(continuation)
             let timer = DispatchWorkItem {
-                lock.lock()
-                let shouldFail = !finished
-                finished = true
-                lock.unlock()
-                if shouldFail {
+                wait.finish(.failure(ExplorerError("LAN peer didn’t answer on port 49729. Check that Scripts/lan_peer.py is running and allowed by Windows Firewall."))) {
                     connection.stateUpdateHandler = nil
                     connection.cancel()
-                    continuation.resume(throwing: ExplorerError("LAN peer didn’t answer on port 49729. Check that Scripts/lan_peer.py is running and allowed by Windows Firewall."))
                 }
             }
-            func finish(_ result: Result<Void, Error>) {
-                lock.lock()
-                guard !finished else { lock.unlock(); return }
-                finished = true
-                lock.unlock()
-                timer.cancel()
-                connection.stateUpdateHandler = nil
-                continuation.resume(with: result)
+            wait.arm(timer)
+            let finish: @Sendable (Result<Void, Error>) -> Void = { result in
+                wait.finish(result) { connection.stateUpdateHandler = nil }
             }
             connection.stateUpdateHandler = { state in
                 switch state {
@@ -100,5 +89,28 @@ enum LANBenchmark {
                 else { continuation.resume(throwing: ExplorerError("LAN peer disconnected.")) }
             }
         }
+    }
+}
+
+// Waits for a connection to be ready, a failure or the timeout, whichever comes first,
+// from callbacks that run on any thread. Only the first one resumes the caller.
+private final class ReadyWait: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var timer: DispatchWorkItem?
+    init(_ continuation: CheckedContinuation<Void, Error>) { self.continuation = continuation }
+    func arm(_ timer: DispatchWorkItem) { lock.withLock { self.timer = timer } }
+    // Runs `cleanup` and resumes, the first time only.
+    func finish(_ result: Result<Void, Error>, cleanup: () -> Void = {}) {
+        lock.lock()
+        let waiting = continuation
+        let pending = timer
+        continuation = nil
+        timer = nil
+        lock.unlock()
+        guard let waiting else { return }
+        pending?.cancel()
+        cleanup()
+        waiting.resume(with: result)
     }
 }

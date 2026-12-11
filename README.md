@@ -48,7 +48,7 @@ What you can do in each:
 | Photos | ✅ | ✅ ³ | ❌ | ✅ ⁴ | ❌ | ❌ | ✅ |
 | Windows share | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | SFTP server | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| WebDAV / Companion | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| WebDAV / Companion | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ⁶ |
 | Archive | ✅ ⁵ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 
 1. Paste and New folder act on the top level. Inside an added app folder, the pane works like a Files folder.
@@ -56,6 +56,7 @@ What you can do in each:
 3. Images and videos only. Pasting into an album folder also adds them to that album.
 4. iOS asks you to confirm. With iCloud Photos on, they're deleted on your other devices too.
 5. Copy then Paste unpacks only the selected items.
+6. NewExplorer Companion folders only: the PC makes the thumbnails. Other WebDAV servers show file icons.
 
 ### On My iPhone and iCloud Drive
 

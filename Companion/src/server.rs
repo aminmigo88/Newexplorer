@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::collections::HashMap;
 use std::thread;
@@ -138,6 +138,7 @@ pub struct CompanionServer {
     listener: TcpListener,
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    slots: ConnectionSlots,
 }
 
 impl CompanionServer {
@@ -159,7 +160,15 @@ impl CompanionServer {
             listener,
             addr,
             shutdown: Arc::new(AtomicBool::new(false)),
+            slots: ConnectionSlots::new(MAX_CONNECTIONS),
         })
+    }
+
+    /// Changes the connection limit; tests use a small one.
+    #[cfg(test)]
+    pub(crate) fn with_connection_limit(mut self, limit: usize) -> Self {
+        self.slots = ConnectionSlots::new(limit);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -188,9 +197,16 @@ impl CompanionServer {
                             continue;
                         }
                     }
+                    // Each connection gets its own thread, so a flood of connections could tie up the PC.
+                    // Past the limit, answer "busy, try again" and close.
+                    let Some(slot) = self.slots.try_acquire() else {
+                        refuse_busy(stream);
+                        continue;
+                    };
                     let config = self.config.clone();
                     let uploads = self.uploads.clone();
                     thread::spawn(move || {
+                        let _slot = slot;
                         let _ = handle_connection(stream, config, uploads);
                     });
                 }
@@ -206,6 +222,59 @@ impl CompanionServer {
         }
         Ok(())
     }
+}
+
+/// Most connections open at once. The app uses up to 4 transfer streams plus listings and thumbnails,
+/// and Windows Explorer a few more, so this leaves plenty of room.
+pub(crate) const MAX_CONNECTIONS: usize = 64;
+
+/// Counts open connections. A slot is freed when its guard is dropped, however the thread ends.
+#[derive(Clone)]
+pub(crate) struct ConnectionSlots {
+    open: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+pub(crate) struct ConnectionSlot {
+    open: Arc<AtomicUsize>,
+}
+
+impl ConnectionSlots {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { open: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) }
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<ConnectionSlot> {
+        let mut current = self.open.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.open.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConnectionSlot { open: self.open.clone() }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn refuse_busy(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 fn handle_connection(
@@ -1496,6 +1565,78 @@ mod tests {
         fast_extensions: bool,
     ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
         start_configured_server("127.0.0.1:0", auth, fast_extensions, true, None)
+    }
+
+    #[test]
+    fn connection_slots_cap_and_free_on_drop() {
+        let slots = ConnectionSlots::new(2);
+        let a = slots.try_acquire().expect("first slot");
+        let b = slots.try_acquire().expect("second slot");
+        assert!(slots.try_acquire().is_none(), "third connection must be refused");
+        assert_eq!(slots.open_count(), 2);
+        drop(a);
+        assert_eq!(slots.open_count(), 1);
+        let c = slots.try_acquire().expect("a freed slot is reused");
+        drop(b);
+        drop(c);
+        assert_eq!(slots.open_count(), 0);
+    }
+
+    #[test]
+    fn server_answers_busy_past_the_connection_limit() {
+        let dir = std::env::temp_dir().join(format!("nx-cap-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: Arc::new(RwLock::new(dir.clone())),
+            hostname: "test-pc".to_string(),
+            auth: AuthMode::Anonymous,
+            fast_extensions: false,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
+        let addr = server.local_addr();
+        let flag = server.shutdown_handle();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+
+        // The first connection holds the only slot while it sits idle.
+        let first = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let mut second = TcpStream::connect(addr).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reply = String::new();
+        let _ = second.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 503"), "got {reply:?}");
+        assert!(reply.contains("Retry-After: 1"));
+
+        // Closing the first frees its slot for the next connection.
+        drop(first);
+        let mut answered = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(100));
+            let Ok(mut probe) = TcpStream::connect(addr) else { continue };
+            let _ = probe.set_read_timeout(Some(Duration::from_secs(5)));
+            if probe.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").is_err() {
+                continue;
+            }
+            let mut text = String::new();
+            let _ = probe.read_to_string(&mut text);
+            if text.starts_with("HTTP/1.1 200") {
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "a freed slot should serve the next request");
+
+        flag.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn start_configured_server(

@@ -395,41 +395,6 @@ struct SavedWebDAVServer: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-enum WebDAVKeychain {
-    static let service = "Newexplorer.WebDAV"
-
-    private static func item(_ account: String) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
-    @discardableResult
-    static func set(_ secret: String, account: String) -> Bool {
-        SecItemDelete(item(account) as CFDictionary)
-        var added = item(account)
-        added[kSecValueData as String] = Data(secret.utf8)
-        added[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(added as CFDictionary, nil) == errSecSuccess
-    }
-
-    static func get(account: String) -> String? {
-        var query = item(account)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    static func remove(account: String) {
-        SecItemDelete(item(account) as CFDictionary)
-    }
-}
-
 @MainActor
 final class SavedWebDAVServers: ObservableObject {
     static let shared = SavedWebDAVServers()
@@ -452,12 +417,12 @@ final class SavedWebDAVServers: ObservableObject {
         let stored: Bool
         switch auth {
         case .none:
-            WebDAVKeychain.remove(account: server.id)
+            KeychainStore.webDAV.remove(account: server.id)
             stored = true
         case let .token(t):
-            stored = WebDAVKeychain.set(t, account: server.id)
+            stored = KeychainStore.webDAV.set(t, account: server.id)
         case let .basic(_, p):
-            stored = WebDAVKeychain.set(p, account: server.id)
+            stored = KeychainStore.webDAV.set(p, account: server.id)
         }
         all.removeAll { $0.id == server.id }
         all.append(server)
@@ -471,16 +436,16 @@ final class SavedWebDAVServers: ObservableObject {
         case .none:
             return WebDAVAuth.none
         case .token:
-            guard let tok = WebDAVKeychain.get(account: server.id), !tok.isEmpty else { return nil }
+            guard let tok = KeychainStore.webDAV.get(account: server.id), !tok.isEmpty else { return nil }
             return .token(tok)
         case .basic:
-            guard let pw = WebDAVKeychain.get(account: server.id) else { return nil }
+            guard let pw = KeychainStore.webDAV.get(account: server.id) else { return nil }
             return .basic(username: server.username, password: pw)
         }
     }
 
     func forget(_ server: SavedWebDAVServer) {
-        WebDAVKeychain.remove(account: server.id)
+        KeychainStore.webDAV.remove(account: server.id)
         all.removeAll { $0.id == server.id }
         persist()
     }

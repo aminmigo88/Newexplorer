@@ -56,6 +56,8 @@ private enum MeshFind: Sendable {
     private var previewing: Task<Void, Never>?
     private var press = 0
     private let tracker = TouchTracker(target: nil, action: nil)
+    /// A tap and a held finger lifting can both report the same pick; the second is dropped.
+    private var picks = PickDebounce()
     private var highlighted: [(SCNGeometry, SCNMaterial)] = []
     private let haptic = UISelectionFeedbackGenerator()
 
@@ -160,7 +162,15 @@ private enum MeshFind: Sendable {
         done.baseBackgroundColor = Seaglass.uiAccent
         let doneButton = UIButton(configuration: done, primaryAction: UIAction { [weak self] _ in self?.toggleMeasurement() })
         doneButton.accessibilityIdentifier = "cad-measure-done"
-        let row = UIStackView(arrangedSubviews: [modePicker, doneButton])
+        var shot = UIButton.Configuration.plain()
+        shot.image = UIImage(systemName: "camera", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
+        shot.baseForegroundColor = Seaglass.uiAccent
+        shot.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        let shotButton = UIButton(configuration: shot)
+        shotButton.addAction(UIAction { [weak self, weak shotButton] _ in self?.shareMeasurement(from: shotButton) }, for: .touchUpInside)
+        shotButton.accessibilityLabel = "Share a picture of the measurement"
+        shotButton.accessibilityIdentifier = "cad-measure-share"
+        let row = UIStackView(arrangedSubviews: [modePicker, shotButton, doneButton])
         row.spacing = 10
         row.alignment = .center
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -202,7 +212,11 @@ private enum MeshFind: Sendable {
         tracker.delaysTouchesBegan = false
         tracker.delaysTouchesEnded = false
         tracker.onBegan = { [weak self] location in self?.startPreview(at: location) }
-        tracker.onEnded = { [weak self] in self?.endPreview() }
+        tracker.onEnded = { [weak self] lifted, held in
+            self?.endPreview()
+            // A finger held on the model shows the edge it would pick; lifting it picks that edge.
+            if let lifted, PickDebounce.liftPicks(held: held) { self?.commit(at: lifted) }
+        }
         scene.addGestureRecognizer(tracker)
         refresh()
     }
@@ -335,7 +349,15 @@ private enum MeshFind: Sendable {
 
     @objc private func pick(_ gesture: UITapGestureRecognizer) {
         guard let scene else { return }
-        let location = gesture.location(in: scene)
+        commit(at: gesture.location(in: scene))
+    }
+
+    /// A tap, or a held finger lifting, at a point on the 3D view.
+    private func commit(at location: CGPoint) {
+        guard let scene else { return }
+        if measuring {
+            guard picks.accept(at: location, time: CACurrentMediaTime()) else { return }
+        }
         let found = scene.hitTest(location, options: [.categoryBitMask: 1]).first
         // Edge and Circle pick the edge line nearest the finger on screen, on the model or just beside it.
         if measuring && (mode == .edge || mode == .circle) {
@@ -343,11 +365,23 @@ private enum MeshFind: Sendable {
             return
         }
         guard let hit = found else {
-            if !measuring && selected != nil { select(nil) }
+            if measuring { clearOnMiss() } else if selected != nil { select(nil) }
             return
         }
         handle(hit)
     }
+
+    /// A tap off the model takes the measurement away and starts again.
+    func clearOnMiss() {
+        finding?.cancel()
+        clearMeasurement()
+        status.text = mode.hint
+        refresh()
+    }
+
+    /// The marks on screen, for tests: nil when they aren't shown.
+    var shownMarks: Int? { marks.parent == nil ? nil : marks.childNodes.count }
+    var statusText: String? { status.text }
 
     func handle(_ hit: SCNHitTestResult) {
         guard let scene else { return }
@@ -559,6 +593,11 @@ private enum MeshFind: Sendable {
             let found = await self.edgeUnderFinger(location)
             guard !Task.isCancelled, self.measuring, self.mode == mode else { return }
             guard let picked = found.picked else {
+                // Nothing under the finger and no edge near it: the tap was off the model.
+                if hit == nil {
+                    self.clearOnMiss()
+                    return
+                }
                 var away: Float?
                 if let tap, let nearest = found.nearest { away = simd_distance(tap, nearest.edge.point) }
                 self.status.text = MeshMeasure.missText(mode: mode, nearestMillimetres: away)
@@ -657,7 +696,7 @@ private enum MeshFind: Sendable {
         } else { firstFace = face; refresh() }
     }
 
-    private func showCircle(_ circle: MeasuredCircle, size: Float) {
+    func showCircle(_ circle: MeasuredCircle, size: Float) {
         if let first = firstCircle {
             firstCircle = nil
             addRing(circle, size: size)
@@ -732,7 +771,14 @@ private enum MeshFind: Sendable {
         marks.addChildNode(patch)
     }
 
+    /// Every mark is drawn on `marks`, which a new measurement takes off the scene; drawing puts it back,
+    /// so a pick stays on screen until the next one or a tap off the model.
+    private func attachMarks() {
+        if marks.parent == nil { scene?.scene?.rootNode.addChildNode(marks) }
+    }
+
     private func marker(_ geometry: SCNGeometry) -> SCNNode {
+        attachMarks()
         geometry.firstMaterial?.diffuse.contents = UIColor.systemOrange
         geometry.firstMaterial?.lightingModel = .constant
         geometry.firstMaterial?.readsFromDepthBuffer = false
@@ -772,6 +818,49 @@ private enum MeshFind: Sendable {
         ring.simdOrientation = simd_quatf(from: [0, 1, 0], to: worldAxis)
         marks.addChildNode(ring)
         addDot(at: worldCenter, size: size)
+    }
+
+    // MARK: - Picture of the measurement
+
+    /// Shares a picture of the 3D view with the marks and the measurement written under it.
+    private func shareMeasurement(from button: UIView?) {
+        guard let scene, let host else { return }
+        let picture = Self.measurementPicture(scene.snapshot(), text: status.text ?? "")
+        let share = UIActivityViewController(activityItems: [picture], applicationActivities: nil)
+        share.popoverPresentationController?.sourceView = button ?? scene
+        host.present(share, animated: true)
+        haptic.selectionChanged()
+    }
+
+    /// The view's picture with the text in a rounded box along the bottom, the same size as the view's picture.
+    static func measurementPicture(_ base: UIImage, text: String) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = base.scale
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: base.size, format: format).image { context in
+            UIColor.systemBackground.setFill()
+            context.fill(CGRect(origin: .zero, size: base.size))
+            base.draw(at: .zero)
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !words.isEmpty, base.size.width > 40, base.size.height > 40 else { return }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: max(12, min(base.size.width / 26, 22)), weight: .semibold),
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: paragraph
+            ]
+            let margin: CGFloat = 16
+            let width = base.size.width - margin * 4
+            let room = (words as NSString).boundingRect(with: CGSize(width: width, height: base.size.height / 2),
+                                                        options: [.usesLineFragmentOrigin], attributes: attributes, context: nil)
+            let box = CGRect(x: margin, y: base.size.height - room.height - margin * 3,
+                             width: base.size.width - margin * 2, height: room.height + margin * 2)
+            UIColor.black.withAlphaComponent(0.72).setFill()
+            UIBezierPath(roundedRect: box, cornerRadius: 14).fill()
+            (words as NSString).draw(with: box.insetBy(dx: margin, dy: margin), options: [.usesLineFragmentOrigin],
+                                     attributes: attributes, context: nil)
+        }
     }
 
     private func tree() {
@@ -837,8 +926,10 @@ final class PaddedLabel: UILabel {
 /// the finger came down, and when it lifted, moved away or a second finger joined.
 final class TouchTracker: UIGestureRecognizer {
     var onBegan: ((CGPoint) -> Void)?
-    var onEnded: (() -> Void)?
+    /// Where the finger lifted (nil when it moved away or the touch was cancelled) and how long it was down.
+    var onEnded: ((CGPoint?, TimeInterval) -> Void)?
     private var start: CGPoint?
+    private var began: TimeInterval = 0
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard start == nil, touches.count == 1, (event.allTouches?.count ?? 1) == 1, let touch = touches.first else {
@@ -847,6 +938,7 @@ final class TouchTracker: UIGestureRecognizer {
         }
         let point = touch.location(in: view)
         start = point
+        began = touch.timestamp
         onBegan?(point)
     }
 
@@ -856,22 +948,46 @@ final class TouchTracker: UIGestureRecognizer {
         if hypot(point.x - start.x, point.y - start.y) > 10 { finish() }
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finish() }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = touches.first else { return finish() }
+        finish(liftedAt: touch.location(in: view), held: touch.timestamp - began)
+    }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finish() }
 
     override func reset() {
         super.reset()
         if start != nil {
             start = nil
-            onEnded?()
+            onEnded?(nil, 0)
         }
     }
 
-    private func finish() {
+    private func finish(liftedAt point: CGPoint? = nil, held: TimeInterval = 0) {
         if start != nil {
             start = nil
-            onEnded?()
+            onEnded?(point, held)
         }
         state = .failed
+    }
+}
+
+/// A held finger lifting and the tap that may follow report the same pick; only the first one counts.
+struct PickDebounce {
+    /// A finger held this long has shown its edge, so lifting it picks.
+    static let holdToPick: TimeInterval = 0.35
+    /// The tap that follows a lift comes once double-tap has failed; this covers it.
+    static let window: TimeInterval = 0.6
+    static let reach: CGFloat = 16
+    private var last: (at: CGPoint, time: TimeInterval)?
+
+    static func liftPicks(held: TimeInterval) -> Bool { held >= holdToPick }
+
+    /// True for a new pick; false when the same pick was already taken a moment ago.
+    mutating func accept(at point: CGPoint, time: TimeInterval) -> Bool {
+        if let last, time - last.time < Self.window, hypot(point.x - last.at.x, point.y - last.at.y) <= Self.reach {
+            return false
+        }
+        last = (point, time)
+        return true
     }
 }

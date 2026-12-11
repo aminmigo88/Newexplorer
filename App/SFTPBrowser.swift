@@ -160,14 +160,7 @@ enum SFTPFiles {
         try await session.withFile(filePath: path, flags: .read) { file in
             let writer = try FileHandle(forWritingTo: output)
             defer { try? writer.close() }
-            var offset: UInt64 = 0
-            while true {
-                try Task.checkCancellation()
-                let buffer = try await file.read(from: offset, length: 32768)
-                if buffer.readableBytes == 0 { break }
-                try writer.write(contentsOf: Data(buffer.readableBytesView))
-                offset += UInt64(buffer.readableBytes)
-            }
+            try await SFTPPipeline.download(file, into: writer)
             try writer.synchronize()
         }
         try Task.checkCancellation()
@@ -198,12 +191,7 @@ enum SFTPFiles {
         do {
             let reader = try FileHandle(forReadingFrom: localCopy)
             defer { try? reader.close() }
-            var offset: UInt64 = 0
-            while let data = try reader.read(upToCount: 32768), !data.isEmpty {
-                try Task.checkCancellation()
-                try await remote.write(ByteBuffer(bytes: data), at: offset)
-                offset += UInt64(data.count)
-            }
+            try await SFTPPipeline.upload(from: reader, to: remote)
             try await remote.close()
             try await session.rename(at: temporary, to: target)
         } catch {

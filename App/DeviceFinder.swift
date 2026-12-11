@@ -178,7 +178,7 @@ enum LocalNetwork {
         await withCheckedContinuation { continuation in
             let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 445, using: .tcp)
             let once = Once(continuation)
-            let timeoutItem = DispatchWorkItem {
+            let timeoutItem = Timeout {
                 once.finish(false)
                 connection.stateUpdateHandler = nil
                 connection.cancel()
@@ -210,7 +210,7 @@ enum LocalNetwork {
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+            timeoutItem.start(on: queue, after: timeout)
         }
     }
 
@@ -221,7 +221,7 @@ enum LocalNetwork {
             if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
             let connection = NWConnection(to: endpoint, using: parameters)
             let once = Once<String?>(continuation)
-            let timeoutItem = DispatchWorkItem {
+            let timeoutItem = Timeout {
                 once.finish(nil)
                 connection.stateUpdateHandler = nil
                 connection.cancel()
@@ -257,7 +257,7 @@ enum LocalNetwork {
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+            timeoutItem.start(on: queue, after: timeout)
         }
     }
 
@@ -296,7 +296,7 @@ enum LocalNetwork {
         await withCheckedContinuation { continuation in
             let once = Once<String?>(continuation)
             let connection = NWConnection(host: NWEndpoint.Host(host), port: 137, using: .udp)
-            let timeoutItem = DispatchWorkItem {
+            let timeoutItem = Timeout {
                 once.finish(nil)
                 connection.stateUpdateHandler = nil
                 connection.cancel()
@@ -331,12 +331,21 @@ enum LocalNetwork {
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+            timeoutItem.start(on: queue, after: timeout)
         }
     }
 }
 
 // Resumes a continuation once, whichever callback comes first.
+// A timeout that the connection's own callbacks can cancel. DispatchWorkItem isn't marked Sendable,
+// though cancelling it from any thread is safe, so it's wrapped here.
+private final class Timeout: @unchecked Sendable {
+    private let item: DispatchWorkItem
+    init(_ fire: @escaping @Sendable () -> Void) { item = DispatchWorkItem(block: fire) }
+    func start(on queue: DispatchQueue, after seconds: TimeInterval) { queue.asyncAfter(deadline: .now() + seconds, execute: item) }
+    func cancel() { item.cancel() }
+}
+
 private final class Once<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Never>?

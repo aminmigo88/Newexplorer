@@ -32,10 +32,10 @@ final class SavedShares: ObservableObject {
     @discardableResult
     func remember(_ share: SavedShare, password: String) -> Bool {
         for existing in all where existing.id == share.id && existing.legacyID != share.id {
-            Keychain.remove(account: existing.legacyID)
+            KeychainStore.windowsShares.remove(account: existing.legacyID)
         }
-        if share.legacyID != share.id { Keychain.remove(account: share.legacyID) }
-        let stored = Keychain.set(password, account: share.id)
+        if share.legacyID != share.id { KeychainStore.windowsShares.remove(account: share.legacyID) }
+        let stored = KeychainStore.windowsShares.set(password, account: share.id)
         all.removeAll { $0.id == share.id }
         all.append(share)
         all.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -43,7 +43,7 @@ final class SavedShares: ObservableObject {
         return stored
     }
     func password(for share: SavedShare) -> String? {
-        Keychain.get(account: share.id) ?? (share.legacyID != share.id ? Keychain.get(account: share.legacyID) : nil)
+        KeychainStore.windowsShares.get(account: share.id) ?? (share.legacyID != share.id ? KeychainStore.windowsShares.get(account: share.legacyID) : nil)
     }
     // Keeps a PC name learned later, such as from a NetBIOS answer, without touching the password.
     func update(_ share: SavedShare) {
@@ -53,10 +53,10 @@ final class SavedShares: ObservableObject {
     }
     func forget(_ share: SavedShare) {
         for existing in all where existing.id == share.id && existing.legacyID != share.id {
-            Keychain.remove(account: existing.legacyID)
+            KeychainStore.windowsShares.remove(account: existing.legacyID)
         }
-        Keychain.remove(account: share.id)
-        if share.legacyID != share.id { Keychain.remove(account: share.legacyID) }
+        KeychainStore.windowsShares.remove(account: share.id)
+        if share.legacyID != share.id { KeychainStore.windowsShares.remove(account: share.legacyID) }
         all.removeAll { $0.id == share.id }
         persist()
     }
@@ -69,30 +69,5 @@ final class SavedShares: ObservableObject {
     }
     private func persist() {
         if let data = try? JSONEncoder().encode(all) { UserDefaults.standard.set(data, forKey: Self.storeKey) }
-    }
-}
-
-enum Keychain {
-    static let service = "Newexplorer.WindowsShare"
-    private static func item(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-    }
-    static func set(_ password: String, account: String) -> Bool {
-        SecItemDelete(item(account) as CFDictionary)
-        var added = item(account)
-        added[kSecValueData as String] = Data(password.utf8)
-        added[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(added as CFDictionary, nil) == errSecSuccess
-    }
-    static func get(account: String) -> String? {
-        var query = item(account)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-    static func remove(account: String) {
-        SecItemDelete(item(account) as CFDictionary)
     }
 }

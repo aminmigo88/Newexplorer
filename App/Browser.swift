@@ -695,6 +695,7 @@ struct ExplorerView: View {
     @State private var reportSession: ReportSession?
     @State private var reportOtherPane: Pane?
     @State private var working = false
+    @State private var actionLine = ActionLine()
     @State private var receiving: Receiving?
     @State private var incomingPreview: IncomingPreview?
     @State private var incomingPreviewDiscard: [URL]?
@@ -863,9 +864,13 @@ struct ExplorerView: View {
         .onChange(of: working) { _, isWorking in
             if isWorking {
                 if workingWakeToken == nil { workingWakeToken = wakeLock.acquire() }
-            } else if let token = workingWakeToken {
-                wakeLock.release(token)
-                workingWakeToken = nil
+            } else {
+                if let token = workingWakeToken {
+                    wakeLock.release(token)
+                    workingWakeToken = nil
+                }
+                // Other work (a speed test, a sync) also sets `working`; a file action waiting for it goes next.
+                actionLine.wake()
             }
         }
         .task {
@@ -1254,10 +1259,13 @@ struct ExplorerView: View {
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
     private func run(_ action: FileAction, at location: Location, then finished: (@MainActor (Bool) -> Void)? = nil) {
         Task {
-            while working { try? await Task.sleep(nanoseconds: 100_000_000) }
+            await actionLine.turn { working }
             working = true
             transferStatus = nil
-            defer { working = false }
+            defer {
+                working = false
+                actionLine.wake()
+            }
             var done = false
             do {
                 if let note = try await FileActions.perform(action, at: location) { notice = note }

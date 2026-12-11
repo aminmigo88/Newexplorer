@@ -58,53 +58,51 @@ final class SMBTransferTests: XCTestCase {
         func contentsOfDirectory(atPath path: String) async throws -> [SMBRemoteEntry] {
             let base = norm(path)
             let prefix = base == "/" ? "/" : base + "/"
-            lock.lock()
-            defer { lock.unlock() }
-            var entries: [SMBRemoteEntry] = []
-            for dir in dirs where dir != base && dir.hasPrefix(prefix) {
-                let rest = String(dir.dropFirst(prefix.count))
-                if !rest.contains("/") {
-                    entries.append(SMBRemoteEntry(name: rest, isDirectory: true, size: nil, modified: nil))
+            return lock.withLock {
+                var entries: [SMBRemoteEntry] = []
+                for dir in dirs where dir != base && dir.hasPrefix(prefix) {
+                    let rest = String(dir.dropFirst(prefix.count))
+                    if !rest.contains("/") {
+                        entries.append(SMBRemoteEntry(name: rest, isDirectory: true, size: nil, modified: nil))
+                    }
                 }
-            }
-            for (filePath, data) in files where filePath.hasPrefix(prefix) {
-                let rest = String(filePath.dropFirst(prefix.count))
-                if !rest.contains("/") {
-                    entries.append(SMBRemoteEntry(name: rest, isDirectory: false, size: Int64(data.count), modified: nil))
+                for (filePath, data) in files where filePath.hasPrefix(prefix) {
+                    let rest = String(filePath.dropFirst(prefix.count))
+                    if !rest.contains("/") {
+                        entries.append(SMBRemoteEntry(name: rest, isDirectory: false, size: Int64(data.count), modified: nil))
+                    }
                 }
+                return entries
             }
-            return entries
         }
 
         func fileSize(atPath path: String) async throws -> Int64? {
-            lock.lock()
-            defer { lock.unlock() }
-            return files[norm(path)].map { Int64($0.count) }
+            let key = norm(path)
+            return lock.withLock { files[key].map { Int64($0.count) } }
         }
 
         func createDirectory(atPath path: String) async throws {
-            lock.lock()
-            defer { lock.unlock() }
-            dirs.insert(norm(path))
+            let key = norm(path)
+            _ = lock.withLock { dirs.insert(key) }
         }
 
         func moveItem(atPath source: String, toPath destination: String) async throws {
             let src = norm(source), dst = norm(destination)
-            lock.lock()
-            defer { lock.unlock() }
-            guard let data = files.removeValue(forKey: src) else {
-                throw ExplorerError("Missing remote item \(src)")
+            try lock.withLock {
+                guard let data = files.removeValue(forKey: src) else {
+                    throw ExplorerError("Missing remote item \(src)")
+                }
+                files[dst] = data
             }
-            files[dst] = data
         }
 
         func removeItem(atPath path: String) async throws {
             let key = norm(path)
-            lock.lock()
-            defer { lock.unlock() }
-            if files.removeValue(forKey: key) != nil { return }
-            if dirs.remove(key) != nil { return }
-            throw ExplorerError("Missing remote item \(key)")
+            try lock.withLock {
+                if files.removeValue(forKey: key) != nil { return }
+                if dirs.remove(key) != nil { return }
+                throw ExplorerError("Missing remote item \(key)")
+            }
         }
 
         func downloadItem(atPath path: String, to localURL: URL,
@@ -112,19 +110,13 @@ final class SMBTransferTests: XCTestCase {
                           trace: (@Sendable (String) -> Void)?,
                           progress: @Sendable @escaping (_ bytes: Int64, _ total: Int64) -> Bool) async throws {
             let key = norm(path)
-            let data: Data
-            let override: Int64?
-            let currentEngine: SMBEngine
-            lock.lock()
-            observedReadCaps.append(maximumReadSize)
-            currentEngine = engine
-            guard let existing = files[key] else {
-                lock.unlock()
+            let (found, override, currentEngine) = lock.withLock { () -> (Data?, Int64?, SMBEngine) in
+                observedReadCaps.append(maximumReadSize)
+                return (files[key], reportedDownloadSizeOverride, engine)
+            }
+            guard let data = found else {
                 throw ExplorerError("Remote file not found: \(key)")
             }
-            data = existing
-            override = reportedDownloadSizeOverride
-            lock.unlock()
 
             let payload = override.map { Data(repeating: 0xAA, count: max(Int($0), 0)) } ?? data
             let half = payload.count / 2
@@ -141,12 +133,10 @@ final class SMBTransferTests: XCTestCase {
                         progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws {
             let data = try Data(contentsOf: localURL)
             let key = norm(path)
-            lock.lock()
-            let currentEngine = engine
-            files[key] = Data(data.prefix(min(data.count, 4096)))
-            let shouldCancel = cancelDuringUploadAfterFirstChunk
-            let hook = cancelHook
-            lock.unlock()
+            let (currentEngine, shouldCancel, hook) = lock.withLock { () -> (SMBEngine, Bool, (() -> Void)?) in
+                files[key] = Data(data.prefix(min(data.count, 4096)))
+                return (engine, cancelDuringUploadAfterFirstChunk, cancelHook)
+            }
 
             if shouldCancel {
                 hook?()
@@ -158,9 +148,7 @@ final class SMBTransferTests: XCTestCase {
             if half > 0, !progress(Int64(half)) {
                 return
             }
-            lock.lock()
-            files[key] = data
-            lock.unlock()
+            lock.withLock { files[key] = data }
             _ = progress(Int64(data.count))
             trace?("Mock upload · \(currentEngine.title)")
         }

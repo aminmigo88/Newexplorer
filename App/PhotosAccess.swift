@@ -225,41 +225,23 @@ enum PhotosAccess {
         let handle = try FileHandle(forWritingTo: url)
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
-        let lock = NSLock()
-        var requestID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
-        var writeError: Error?
-        var finished = false
+        let state = PhotoExportState()
         do {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { chunk in
-                        lock.lock()
-                        defer { lock.unlock() }
-                        guard !finished, writeError == nil else { return }
                         if meter?.isCancelled == true {
-                            writeError = CancellationError()
-                            if requestID != PHInvalidAssetResourceDataRequestID {
-                                PHAssetResourceManager.default().cancelDataRequest(requestID)
-                            }
+                            if let id = state.stop(CancellationError()) { PHAssetResourceManager.default().cancelDataRequest(id) }
                             return
                         }
-                        do {
-                            try handle.write(contentsOf: chunk)
-                        } catch {
-                            writeError = error
-                            if requestID != PHInvalidAssetResourceDataRequestID {
-                                PHAssetResourceManager.default().cancelDataRequest(requestID)
-                            }
+                        if let id = state.write({ try handle.write(contentsOf: chunk) }) {
+                            PHAssetResourceManager.default().cancelDataRequest(id)
                         }
                     }, completionHandler: { error in
-                        lock.lock()
-                        guard !finished else { lock.unlock(); return }
-                        finished = true
-                        let captured = writeError
-                        lock.unlock()
+                        guard let outcome = state.finish() else { return }
                         try? handle.close()
-                        if let captured {
-                            continuation.resume(throwing: captured)
+                        if case .failure(let reason) = outcome {
+                            continuation.resume(throwing: reason)
                         } else if meter?.isCancelled == true {
                             continuation.resume(throwing: CancellationError())
                         } else if let error {
@@ -268,19 +250,14 @@ enum PhotosAccess {
                             continuation.resume()
                         }
                     })
-                    lock.lock()
-                    requestID = id
-                    if meter?.isCancelled == true {
+                    // A cancel or a failed write may come before Photos hands back the request ID.
+                    if state.started(id) || meter?.isCancelled == true {
                         PHAssetResourceManager.default().cancelDataRequest(id)
                     }
-                    lock.unlock()
                 }
             } onCancel: {
                 meter?.cancel()
-                lock.lock()
-                let id = requestID
-                lock.unlock()
-                if id != PHInvalidAssetResourceDataRequestID {
+                if let id = state.stop(CancellationError()) {
                     PHAssetResourceManager.default().cancelDataRequest(id)
                 }
             }
@@ -371,6 +348,56 @@ enum PhotosAccess {
         guard CGImageDestinationFinalize(dest) else {
             try? Files.fm.removeItem(at: destinationURL)
             throw ExplorerError("Couldn’t convert “\(sourceURL.lastPathComponent)” to JPEG.")
+        }
+    }
+}
+
+// One Photos export, shared by Photos' callbacks and task cancellation, which can arrive on any thread
+// and in any order. A stop that comes before Photos returns the request ID is kept, so the request is
+// still cancelled once the ID arrives.
+final class PhotoExportState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+    private var stopped = false
+    private var finished = false
+    private var failure: Error?
+
+    // Records Photos' request ID. True when a stop came first, so the request must be cancelled now.
+    func started(_ id: PHAssetResourceDataRequestID) -> Bool {
+        lock.withLock {
+            requestID = id
+            return stopped && !finished
+        }
+    }
+    // Stops the export and keeps the first reason. Returns the request to cancel once Photos has given its ID.
+    func stop(_ reason: Error) -> PHAssetResourceDataRequestID? {
+        lock.withLock {
+            if failure == nil { failure = reason }
+            stopped = true
+            return finished || requestID == PHInvalidAssetResourceDataRequestID ? nil : requestID
+        }
+    }
+    // Writes one piece unless the export has stopped or ended. A failed write stops it and returns the request to cancel.
+    func write(_ body: () throws -> Void) -> PHAssetResourceDataRequestID? {
+        lock.withLock {
+            guard !stopped, !finished else { return nil }
+            do {
+                try body()
+                return nil
+            } catch {
+                failure = error
+                stopped = true
+                return requestID == PHInvalidAssetResourceDataRequestID ? nil : requestID
+            }
+        }
+    }
+    // Marks the end, once. Nil when it had already ended; otherwise why it stopped, if it did.
+    func finish() -> Result<Void, Error>? {
+        lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            if let failure { return .failure(failure) }
+            return .success(())
         }
     }
 }
