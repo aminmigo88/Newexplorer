@@ -1798,7 +1798,8 @@ struct PaneView: View {
             EmptyStateLabel(symbol: "folder", text: "This folder is empty.")
         }
     }
-    var body: some View {
+    // The pane is split into three parts because one `body` this long is past the type checker's limit on iOS 18.
+    private var paneStack: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Menu {
@@ -2122,6 +2123,9 @@ struct PaneView: View {
                     .accessibilityIdentifier("paste-" + label)
             }.font(.subheadline.weight(.semibold)).padding(10)
         }
+    }
+    private var framedPane: some View {
+        paneStack
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Seaglass.panel)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -2147,6 +2151,9 @@ struct PaneView: View {
                   pane.message != nil || pane.rows.isEmpty else { return }
             Task { await pane.refresh() }
         }
+    }
+    var body: some View {
+        framedPane
         .fullScreenCover(item: $viewing, onDismiss: {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true { Task { await pane.reload() } }
             viewerOutcome = nil
