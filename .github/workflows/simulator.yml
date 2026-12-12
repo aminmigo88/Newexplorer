@@ -144,7 +144,7 @@ jobs:
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -158,7 +158,7 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
       - name: Wait for the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -173,18 +173,18 @@ jobs:
           echo "::error::The Windows Companion artifact did not appear; check the companion-windows job."
           exit 1
       - name: Get the Windows Companion
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         uses: actions/download-artifact@v4
         with:
           name: newexplorer-companion-v1.0.51-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: python3 Scripts/package_ipa.py
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         with:
           name: NewExplorer-v1.0.51-unsigned
           path: |
@@ -217,7 +217,7 @@ jobs:
           Get-Item "output-companion/newexplorer-companion.exe" | Format-List Name, Length
           Get-Content "output-companion/SHA256.txt"
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         with:
           name: newexplorer-companion-v1.0.51-windows-x86_64
           path: |
@@ -262,7 +262,7 @@ jobs:
           path: output-screenshots/*.png
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build50'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/build51'
         with:
           name: NewExplorer-Companion-Setup-v1.0.51
           path: |
