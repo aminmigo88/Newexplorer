@@ -22,7 +22,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <Version>1.0.51</Version>
+    <Version>1.0.52</Version>
     <Product>NewExplorer Companion</Product>
     <Company>NewExplorer</Company>
     <Description>NewExplorer Companion</Description>

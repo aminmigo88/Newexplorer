@@ -160,6 +160,14 @@ public sealed class HomePage : UserControl
                         Ui.Button("Files", Ui.Glyph.Folder, click: (_, _) => _win.Navigate("files")),
                         Ui.Button("Lock", Ui.Glyph.Lock, click: async (_, _) => await _s.LockAsync()));
                     break;
+                case var _ when Visitors().Count > 0:
+                    // The iPhone browses this PC over Wi-Fi, but hasn't let the PC browse it yet.
+                    title = "Your iPhone is browsing this PC";
+                    detail = "To see its photos and files here too, open USB Cable Mode in NewExplorer on the iPhone and turn on Let my PC browse over Wi‑Fi.";
+                    pill = "One more step";
+                    dot = "SystemFillColorSuccessBrush";
+                    glyph = Ui.Glyph.Wifi;
+                    break;
                 default:
                     title = "Connect your iPhone";
                     detail = "Plug it in with a USB‑C cable and open USB Cable Mode in NewExplorer. Without a cable: scan the QR code below in NewExplorer, then turn on Let my PC browse over Wi‑Fi in USB Cable Mode.";

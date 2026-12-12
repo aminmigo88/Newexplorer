@@ -832,6 +832,19 @@ final class WebDAVSession: @unchecked Sendable {
         return version.compare("1.0.42", options: .numeric) != .orderedAscending
     }
 
+    /// Over Wi-Fi: a small request that tells NewExplorer Companion this iPhone still shows the PC,
+    /// so the PC's "Your iPhone is browsing this PC" stays steady. Not sent over the USB cable.
+    func companionPing() async {
+        guard capabilities.isCompanion, !Self.isLoopbackHost(baseURL.host) else { return }
+        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5)
+        _ = try? await sendData(req)
+    }
+
+    static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+    }
+
     func publishTransferStatus(_ query: [URLQueryItem]) async {
         guard supportsTransferStatus else { return }
         let url = companionAPIURL("transfer/status", queryItems: query)
@@ -2042,6 +2055,9 @@ struct WebDAVConnectionSheet: View {
     @State private var connectTask: Task<Void, Never>?
     @State private var scanning = false
     @State private var scannedCode: CompanionPairingCode?
+    /// Connected from a scanned code: asks whether the PC may see this iPhone too.
+    @State private var fromScan = false
+    @State private var offerWiFi: (session: WebDAVSession, serverID: String)?
 
     let connected: (WebDAVSession) -> Void
 
@@ -2218,7 +2234,30 @@ struct WebDAVConnectionSheet: View {
             } message: { cert in
                 Text("\(cert.host):\(cert.port)\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
             }
+            .alert(
+                "Also let this PC see your iPhone's photos and files?",
+                isPresented: Binding(get: { offerWiFi != nil }, set: { _ in })
+            ) {
+                Button("Yes") { finishOfferWiFi(allow: true) }
+                    .accessibilityIdentifier("webdav-offer-wifi-yes")
+                Button("Not now", role: .cancel) { finishOfferWiFi(allow: false) }
+            } message: {
+                Text("This turns on Let my PC browse over Wi-Fi in USB Cable Mode. You can turn it off there.")
+            }
         }
+    }
+
+    private func finishOfferWiFi(allow: Bool) {
+        guard let offer = offerWiFi else { return }
+        offerWiFi = nil
+        if allow {
+            let settings = USBSettings.shared
+            settings.wifiLinkServerID = offer.serverID
+            settings.wifiLink = true
+            USBBridgeService.shared.refreshWiFiLink()
+        }
+        connected(offer.session)
+        dismiss()
     }
 
     // A scanned code carries everything: the address, the token and the certificate to trust.
@@ -2230,6 +2269,7 @@ struct WebDAVConnectionSheet: View {
         token = code.token
         if displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { displayName = code.pcName }
         remember = true
+        fromScan = true
         startConnect(trustFingerprint: code.fingerprint)
     }
 
@@ -2292,7 +2332,13 @@ struct WebDAVConnectionSheet: View {
                         isCompanion: session.capabilities.isCompanion
                     )
                     saved.remember(record, auth: auth)
+                    if fromScan, record.isCompanion, !USBSettings.shared.wifiLink, PhoneWiFiLinkTarget.eligible(record) {
+                        fromScan = false
+                        offerWiFi = (session, record.id)
+                        return
+                    }
                 }
+                fromScan = false
                 connected(session)
                 dismiss()
             } catch let cert as WebDAVCertificateChallenge {

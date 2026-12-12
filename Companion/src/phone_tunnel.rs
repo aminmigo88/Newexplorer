@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// dashboard doesn't flicker while it replaces one.
 const PRESENT_GRACE: Duration = Duration::from_secs(12);
 /// Most waiting connections kept for one iPhone; extra ones are refused.
-pub(crate) const MAX_IDLE_PER_PHONE: usize = 6;
+pub(crate) const MAX_IDLE_PER_PHONE: usize = 10;
+/// When every waiting connection is in use, how long `open` waits for the iPhone to send a new
+/// one before giving up, so a burst of requests (like a page of photo thumbnails) doesn't fail.
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(6);
 
 pub type SharedPhoneTunnels = Arc<PhoneTunnels>;
 
@@ -66,13 +69,17 @@ struct Inner {
 #[derive(Default)]
 pub struct PhoneTunnels {
     inner: Mutex<Inner>,
+    /// Signalled whenever the iPhone sends a new waiting connection.
+    arrived: Condvar,
     /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
     /// of their last request, so the dashboard can show that the iPhone is connected.
     visitors: Mutex<HashMap<IpAddr, Instant>>,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
-const VISITOR_GRACE: Duration = Duration::from_secs(45);
+/// NewExplorer sends a small request about every 15 seconds while it shows this PC, so this covers
+/// two missed ones and the label goes away soon after the iPhone stops browsing or locks.
+pub(crate) const VISITOR_GRACE: Duration = Duration::from_secs(40);
 
 /// An iPhone that can be reached over Wi-Fi now.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,16 +136,37 @@ impl PhoneTunnels {
     /// Takes a waiting connection and asks the iPhone to connect it to its own server. Tries the
     /// waiting connections newest first, since an older one is likelier to have gone stale.
     pub fn open(&self) -> Option<TcpStream> {
+        self.open_within(OPEN_WAIT)
+    }
+
+    /// Like `open`, waiting up to `wait` for a free connection while an iPhone is connected.
+    pub fn open_within(&self, wait: Duration) -> Option<TcpStream> {
         let preferred = self.present_phone().map(|p| p.name);
+        let deadline = Instant::now() + wait;
         loop {
             let next = {
                 let mut inner = self.inner.lock().unwrap();
-                let pick = inner
-                    .waiting
-                    .iter()
-                    .rposition(|w| preferred.as_ref().is_none_or(|name| inner.phones.get(&w.phone).is_some_and(|p| &p.name == name)))
-                    .or_else(|| if inner.waiting.is_empty() { None } else { Some(inner.waiting.len() - 1) });
-                let index = pick?;
+                let index = loop {
+                    let pick = inner
+                        .waiting
+                        .iter()
+                        .rposition(|w| preferred.as_ref().is_none_or(|name| inner.phones.get(&w.phone).is_some_and(|p| &p.name == name)))
+                        .or_else(|| if inner.waiting.is_empty() { None } else { Some(inner.waiting.len() - 1) });
+                    if let Some(index) = pick {
+                        break index;
+                    }
+                    // Wait only while an iPhone is connected: it sends a fresh connection right after
+                    // each one is used. With no iPhone there is nothing to wait for.
+                    let phone_here = inner
+                        .phones
+                        .values()
+                        .any(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE);
+                    let now = Instant::now();
+                    if !phone_here || now >= deadline {
+                        return None;
+                    }
+                    inner = self.arrived.wait_timeout(inner, deadline - now).unwrap().0;
+                };
                 let w = inner.waiting.remove(index);
                 if let Some(p) = inner.phones.get_mut(&w.phone) {
                     p.idle = p.idle.saturating_sub(1);
@@ -179,6 +207,8 @@ impl PhoneTunnels {
         let tunnel = inner.next_tunnel;
         let (ask_tx, ask_rx) = mpsc::sync_channel(1);
         inner.waiting.push(Waiting { tunnel, phone: phone.id.clone(), ask: ask_tx });
+        drop(inner);
+        self.arrived.notify_all();
         Some((tunnel, ask_rx))
     }
 
@@ -478,7 +508,7 @@ mod tests {
         assert!(back[5..].iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
         parker.join().unwrap();
         // Used tunnels aren't reused.
-        assert!(tunnels.open().is_none());
+        assert!(tunnels.open_within(Duration::from_millis(200)).is_none());
     }
 
     #[test]
@@ -496,7 +526,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let started = Instant::now();
-        assert!(tunnels.open().is_none());
+        assert!(tunnels.open_within(Duration::from_millis(500)).is_none());
         assert!(started.elapsed() < Duration::from_secs(8));
         parker.join().unwrap();
     }
@@ -517,7 +547,50 @@ mod tests {
         drop(phone_end);
         parker.join().unwrap();
         assert!(tunnels.inner.lock().unwrap().waiting.is_empty());
+        assert!(tunnels.open_within(Duration::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn open_waits_for_the_iphone_to_send_a_new_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            for s in server.incoming().take(2) {
+                let mut s = s.unwrap();
+                s.write_all(b"ok").unwrap();
+            }
+        });
+        let tunnels = PhoneTunnels::new();
+        let first = fake_phone_tunnel(tunnels.clone(), addr, phone("p4", "Busy phone"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnels.present_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut a = tunnels.open().expect("first opens");
+        let mut got = Vec::new();
+        a.read_to_end(&mut got).unwrap();
+        first.join().unwrap();
+        // No connection waits now; the iPhone sends the next one a moment later.
+        let t2 = tunnels.clone();
+        let later = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            fake_phone_tunnel(t2, addr, phone("p4", "Busy phone"))
+        });
+        let started = Instant::now();
+        let mut b = tunnels.open().expect("waits for the next connection");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let mut got2 = Vec::new();
+        b.read_to_end(&mut got2).unwrap();
+        assert_eq!(got2, b"ok");
+        later.join().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn open_does_not_wait_without_an_iphone() {
+        let tunnels = PhoneTunnels::new();
+        let started = Instant::now();
         assert!(tunnels.open().is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

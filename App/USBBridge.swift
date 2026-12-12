@@ -618,12 +618,13 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
 
 struct USBPCTransferBar: View {
     let snapshot: USBPCTransferSnapshot
+    @ObservedObject private var bridge = USBBridgeService.shared
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Label {
                 Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
             } icon: {
-                Image(systemName: "cable.connector")
+                Image(systemName: bridge.pcLinkIsWiFiOnly ? "wifi" : "cable.connector")
                     .foregroundStyle(Seaglass.accent)
                     .symbolEffect(.pulse, isActive: snapshot.active)
             }
@@ -844,7 +845,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.51"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.52"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -1178,6 +1179,34 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    /// A small JPEG of the photo. With `network` false, only what is saved on this iPhone is used.
+    static func photoThumbJPEG(asset: PHAsset, size: Int, network: Bool, timeout: TimeInterval) -> Data? {
+        let box = USBResultBox<Data>()
+        let sem = DispatchSemaphore(value: 0)
+        let resumed = USBOnceFlag()
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .highQualityFormat
+        opts.resizeMode = .fast
+        opts.isNetworkAccessAllowed = network
+        opts.isSynchronous = false
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: CGSize(width: size, height: size),
+            contentMode: .aspectFill,
+            options: opts
+        ) { image, info in
+            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            let hasError = info?[PHImageErrorKey] != nil
+            if degraded && !cancelled && !hasError && network { return }
+            guard resumed.claim() else { return }
+            box.value = image?.jpegData(compressionQuality: 0.78)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
+        return box.value
+    }
+
     private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) {
         guard let assetID = req.query["id"], !assetID.isEmpty else {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
@@ -1190,30 +1219,11 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
-        let box = USBResultBox<Data>()
-        let sem = DispatchSemaphore(value: 0)
-        let resumed = USBOnceFlag()
-        let opts = PHImageRequestOptions()
-        opts.deliveryMode = .highQualityFormat
-        opts.resizeMode = .fast
-        opts.isNetworkAccessAllowed = true
-        opts.isSynchronous = false
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: size, height: size),
-            contentMode: .aspectFill,
-            options: opts
-        ) { image, info in
-            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
-            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
-            let hasError = info?[PHImageErrorKey] != nil
-            if degraded && !cancelled && !hasError { return }
-            guard resumed.claim() else { return }
-            box.value = image?.jpegData(compressionQuality: 0.78)
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 30)
-        guard let jpegData = box.value else {
+        // Use the preview already saved on this iPhone first, so browsing doesn't download each
+        // full photo from iCloud just to make a small picture. Only if there is none, ask iCloud.
+        let jpeg = Self.photoThumbJPEG(asset: asset, size: size, network: false, timeout: 10)
+            ?? Self.photoThumbJPEG(asset: asset, size: size, network: true, timeout: 30)
+        guard let jpegData = jpeg else {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Thumbnail unavailable.")
             return
         }
@@ -2170,6 +2180,7 @@ final class USBBridgeService: ObservableObject {
     private var reverseTunnel: USBReverseTunnel?
     private var wakeToken: UUID?
     private var generation: UInt64 = 0
+    private var httpGeneration: UInt64 = 0
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
 
     var formattedPin: String {
@@ -2182,30 +2193,29 @@ final class USBBridgeService: ObservableObject {
         paneProvider = provider
     }
 
-    func start(iphonePort reqIPhone: UInt16 = USBBridgeService.defaultIPhonePort,
-               reversePort reqReverse: UInt16 = USBBridgeService.defaultReversePort) throws {
-        guard !isRunning else { return }
-        lastError = nil
-        generation &+= 1
-        let gen = generation
+    /// Starts the iPhone's local server (used by both the cable and Wi-Fi) if it isn't running yet.
+    private func ensureHTTPServer(port reqIPhone: UInt16) throws {
+        guard httpServer == nil else { return }
+        httpGeneration &+= 1
+        let gen = httpGeneration
         let pin = Self.generateSixDigitPin()
 
         let http = USBHTTPServer(pin: pin, paneProvider: { [weak self] in
             self?.paneProvider() ?? []
         }, onActivity: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.httpGeneration == gen else { return }
                 self.lastActivity = Date()
             }
         }, onPinRotated: { [weak self] newPin in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.httpGeneration == gen else { return }
                 self.pairingPin = newPin
                 self.pinRotatedAfterWrongTries = true
             }
         }, onTransferStatus: { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.httpGeneration == gen else { return }
                 // A late terminal report from the previous queue item must not replace a newer job.
                 if let current = self.pcTransfer, current.started > snapshot.started { return }
                 self.pcTransfer = snapshot
@@ -2217,6 +2227,46 @@ final class USBBridgeService: ObservableObject {
                 }
             }
         })
+        do {
+            try http.start(port: reqIPhone)
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+        httpServer = http
+        pairingPin = pin
+        pinRotatedAfterWrongTries = false
+        iphonePort = http.port
+        // The screen stays awake while the PC can reach this iPhone, over the cable or Wi-Fi.
+        wakeToken = ScreenWakeLock.shared.acquire()
+    }
+
+    /// Stops the local server once neither the cable nor Wi-Fi needs it.
+    private func stopHTTPServerIfUnused() {
+        guard !isRunning, wifiLink == nil, httpServer != nil else { return }
+        httpGeneration &+= 1
+        httpServer?.stop()
+        httpServer = nil
+        if let token = wakeToken {
+            ScreenWakeLock.shared.release(token)
+            wakeToken = nil
+        }
+        iphonePort = 0
+        pinRotatedAfterWrongTries = false
+        pcTransferExpiry?.cancel()
+        pcTransferExpiry = nil
+        pcTransfer = nil
+    }
+
+    /// Starts USB Cable Mode: the local server plus the USB listener and tunnel to the PC Companion.
+    func start(iphonePort reqIPhone: UInt16 = USBBridgeService.defaultIPhonePort,
+               reversePort reqReverse: UInt16 = USBBridgeService.defaultReversePort) throws {
+        guard !isRunning else { return }
+        lastError = nil
+        generation &+= 1
+        let gen = generation
+        let hadServer = httpServer != nil
+        try ensureHTTPServer(port: reqIPhone)
 
         let rev = USBReverseTunnel { [weak self] peer, count in
             Task { @MainActor [weak self] in
@@ -2229,29 +2279,18 @@ final class USBBridgeService: ObservableObject {
                 }
             }
         }
-
         do {
-            try http.start(port: reqIPhone)
-            do {
-                try rev.start(reversePort: reqReverse)
-            } catch {
-                http.stop()
-                throw error
-            }
+            try rev.start(reversePort: reqReverse)
         } catch {
+            if !hadServer { stopHTTPServerIfUnused() }
             lastError = error.localizedDescription
             throw error
         }
 
-        httpServer = http
         reverseTunnel = rev
-        pairingPin = pin
-        pinRotatedAfterWrongTries = false
-        iphonePort = http.port
         reversePort = rev.reversePort
         localProxyPort = rev.localProxyPort
         isRunning = true
-        wakeToken = ScreenWakeLock.shared.acquire()
         refreshWiFiLink()
     }
 
@@ -2260,25 +2299,36 @@ final class USBBridgeService: ObservableObject {
         SavedWebDAVServers.shared.all.filter(PhoneWiFiLinkTarget.eligible)
     }
 
-    /// Starts, restarts or stops the Wi-Fi link to match the switch, the chosen PC and USB Cable Mode.
+    /// Starts, restarts or stops the Wi-Fi link to match the switch and the chosen PC.
+    /// The Wi-Fi link needs only the local server, never the USB part of USB Cable Mode.
     func refreshWiFiLink(settings given: USBSettings? = nil) {
         let settings = given ?? .shared
         let candidates = wifiLinkCandidates
         let server = candidates.first { $0.id == settings.wifiLinkServerID } ?? candidates.first
         var target: PhoneWiFiLinkTarget?
-        if isRunning, settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
+        if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
         }
-        if let current = wifiLink, current.target == target { return }
+        if let current = wifiLink, current.target == target, httpServer != nil { return }
         wifiLink?.stop()
         wifiLink = nil
         wifiLinkState = .off
         wifiLinkPCName = nil
-        guard let target, iphonePort > 0 else { return }
-        let gen = generation
+        guard let target else {
+            stopHTTPServerIfUnused()
+            return
+        }
+        do {
+            try ensureHTTPServer(port: Self.defaultIPhonePort)
+        } catch {
+            wifiLinkState = .failed(error.localizedDescription)
+            return
+        }
+        guard iphonePort > 0 else { return }
+        let gen = httpGeneration
         let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort) { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen, self.wifiLink?.target == target else { return }
+                guard let self, self.httpGeneration == gen, self.wifiLink?.target == target else { return }
                 self.wifiLinkState = state
             }
         }
@@ -2288,34 +2338,45 @@ final class USBBridgeService: ObservableObject {
         link.start()
     }
 
+    /// The Wi-Fi link is running (the switch is on and a PC is chosen).
+    var wifiLinkActive: Bool { wifiLink != nil }
+
+    /// The Wi-Fi link is connected to the PC.
+    var wifiLinkReady: Bool {
+        if case .ready = wifiLinkState { return true }
+        return false
+    }
+
+    /// The PC reaches this iPhone over Wi-Fi only (no PC Companion on the cable), so icons show Wi-Fi.
+    var pcLinkIsWiFiOnly: Bool { connectedPeer == nil && wifiLinkActive }
+
+    /// The PC can reach this iPhone (over the cable, Wi-Fi or both), so the pairing PIN matters.
+    var isServing: Bool { httpServer != nil }
+
+    /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
         generation &+= 1
-        wifiLink?.stop()
-        wifiLink = nil
-        wifiLinkState = .off
-        wifiLinkPCName = nil
-        httpServer?.stop()
-        httpServer = nil
         reverseTunnel?.stop()
         reverseTunnel = nil
-        if let token = wakeToken {
-            ScreenWakeLock.shared.release(token)
-            wakeToken = nil
-        }
         isRunning = false
-        iphonePort = 0
         reversePort = 0
         localProxyPort = 0
         connectedPeer = nil
         standbyStreams = 0
         lastError = nil
-        pinRotatedAfterWrongTries = false
         peerCompanionVersion = nil
         peerCanSelfUpdate = false
         companionUpdateMessage = nil
-        pcTransferExpiry?.cancel()
-        pcTransferExpiry = nil
-        pcTransfer = nil
+        stopHTTPServerIfUnused()
+    }
+
+    /// Stops USB Cable Mode and the Wi-Fi link.
+    func stopAll() {
+        wifiLink?.stop()
+        wifiLink = nil
+        wifiLinkState = .off
+        wifiLinkPCName = nil
+        stop()
     }
 
     func regeneratePin() {
@@ -2401,6 +2462,17 @@ final class USBBridgeService: ObservableObject {
     }
 }
 
+/// The top line of the USB Cable Mode sheet: says whether the cable, Wi-Fi or neither is on.
+enum USBBridgeStatusText {
+    static func headline(usbPeer: String?, usbOn: Bool, wifiOn: Bool, wifiReady: Bool, wifiPC: String?) -> String {
+        if let usbPeer { return "Connected to \(usbPeer) over USB" }
+        if wifiReady { return "Connected to \(wifiPC ?? "your PC") over Wi-Fi" }
+        if usbOn { return "USB Cable Mode Active" }
+        if wifiOn { return "Connecting to \(wifiPC ?? "your PC") over Wi-Fi…" }
+        return "USB Cable Mode Off"
+    }
+}
+
 // MARK: - USB Cable Mode Sheet UI
 
 struct USBModeSheet: View {
@@ -2420,11 +2492,11 @@ struct USBModeSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Wired USB-C Status") {
+                Section("Status") {
                     HStack(spacing: 12) {
-                        Image(systemName: bridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
+                        Image(systemName: statusIcon)
                             .font(.title2)
-                            .foregroundStyle(bridge.connectedPeer != nil ? .green : (bridge.isRunning ? .teal : .secondary))
+                            .foregroundStyle(statusColor)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(statusHeadline)
                                 .font(.headline)
@@ -2454,7 +2526,7 @@ struct USBModeSheet: View {
                 if let snapshot = bridge.pcTransfer {
                     Section("PC transfer") { USBPCTransferBar(snapshot: snapshot) }
                 }
-                if bridge.isRunning {
+                if bridge.isServing {
                     Section("1. Browse iPhone from Windows PC") {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -2492,11 +2564,14 @@ struct USBModeSheet: View {
                                 .foregroundStyle(.orange)
                                 .accessibilityIdentifier("usb-pin-rotated-notice")
                         }
-                        Text("Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed.")
+                        Text(bridge.isRunning
+                             ? "Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed."
+                             : "Enter this PIN in NewExplorer Companion on the PC to browse Photos albums and iPhone files over Wi-Fi.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-
+                }
+                if bridge.isRunning {
                     Section("2. Browse Windows PC on iPhone") {
                         if let peer = bridge.connectedPeer {
                             HStack {
@@ -2596,9 +2671,8 @@ struct USBModeSheet: View {
                 }
             }
             .onAppear {
-                if !bridge.isRunning {
-                    startBridge()
-                }
+                // Only the Wi-Fi part starts by itself (when its switch is on); the cable part waits for Start.
+                bridge.refreshWiFiLink()
             }
             .sheet(isPresented: $scanningPC, onDismiss: pairScannedPC) {
                 CompanionQRScanSheet { code in scannedPC = code }
@@ -2620,7 +2694,7 @@ struct USBModeSheet: View {
                     settings.wifiLinkServerID = server.id
                 }
                 settings.wifiLink = true
-                if bridge.isRunning { bridge.refreshWiFiLink() } else { startBridge() }
+                bridge.refreshWiFiLink()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -2641,7 +2715,7 @@ struct USBModeSheet: View {
         }
         .accessibilityIdentifier("usb-wifi-link-toggle")
         .onChange(of: settings.wifiLink) { _, isOn in
-            if isOn, !bridge.isRunning { startBridge() } else { bridge.refreshWiFiLink() }
+            bridge.refreshWiFiLink()
         }
         .onChange(of: savedServers.all) { _, _ in bridge.refreshWiFiLink() }
         if candidates.isEmpty {
@@ -2684,9 +2758,6 @@ struct USBModeSheet: View {
         guard settings.wifiLink else {
             return "The PC can also reach this iPhone without the cable, through an encrypted connection this iPhone makes to it. Keep NewExplorer open."
         }
-        guard bridge.isRunning else {
-            return "Starting…"
-        }
         let pc = bridge.wifiLinkPCName ?? "your PC"
         switch bridge.wifiLinkState {
         case .off, .connecting:
@@ -2698,11 +2769,14 @@ struct USBModeSheet: View {
         }
     }
 
+    private var wifiReady: Bool { bridge.wifiLinkReady }
+
     private var statusHeadline: String {
-        if let peer = bridge.connectedPeer {
-            return "Connected to \(peer.pcName)"
-        }
-        return bridge.isRunning ? "USB Cable Mode Active" : "USB Cable Mode Off"
+        USBBridgeStatusText.headline(usbPeer: bridge.connectedPeer?.pcName,
+                                     usbOn: bridge.isRunning,
+                                     wifiOn: bridge.wifiLinkActive,
+                                     wifiReady: wifiReady,
+                                     wifiPC: bridge.wifiLinkPCName)
     }
 
     private var statusSubtitle: String {
@@ -2712,7 +2786,20 @@ struct USBModeSheet: View {
         if bridge.isRunning {
             return "Listening on USB (loopback only) · Screen stays awake while active"
         }
+        if bridge.wifiLinkActive {
+            return "Wi-Fi only · USB is off · Screen stays awake while the switch is on"
+        }
         return "Connect your iPhone and Windows PC with a USB-C cable."
+    }
+
+    private var statusIcon: String {
+        if bridge.connectedPeer != nil || bridge.isRunning { return "cable.connector.horizontal" }
+        return bridge.wifiLinkActive ? "wifi" : "cable.connector"
+    }
+
+    private var statusColor: Color {
+        if bridge.connectedPeer != nil || wifiReady { return .green }
+        return bridge.isRunning || bridge.wifiLinkActive ? .teal : .secondary
     }
 
     private func startBridge() {

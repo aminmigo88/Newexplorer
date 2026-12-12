@@ -53,9 +53,21 @@ public sealed class PhotoTile : UserControl
         await Throttle.WaitAsync();
         try
         {
-            if (!stillWanted()) return;
-            var bytes = await api.GetBytesAsync(CompanionApi.Phone("/_nx_usb/photos/thumb?id=" + J.Q(Item.Id) + "&size=320"));
-            _image.Source = await Ui.Bitmap(bytes, 312);
+            // Over Wi-Fi a thumbnail can fail while the iPhone is busy; try again a few times.
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (!stillWanted()) return;
+                try
+                {
+                    var bytes = await api.GetBytesAsync(CompanionApi.Phone("/_nx_usb/photos/thumb?id=" + J.Q(Item.Id) + "&size=320"));
+                    _image.Source = await Ui.Bitmap(bytes, 312);
+                    return;
+                }
+                catch
+                {
+                    await Task.Delay(700 * (attempt + 1));
+                }
+            }
         }
         catch { }
         finally

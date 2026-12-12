@@ -81,7 +81,8 @@ enum PhoneWiFiLinkState: Sendable, Equatable {
 
 /// Keeps `slots` connections waiting at the PC and serves each one when the PC asks.
 final class PhoneWiFiLink: @unchecked Sendable {
-    static let defaultSlots = 4
+    /// Enough waiting connections for a page of photo thumbnails (the PC loads 6 at a time).
+    static let defaultSlots = 8
 
     let target: PhoneWiFiLinkTarget
     private let identity: PhoneWiFiLinkIdentity
@@ -112,7 +113,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
         queue.async {
             self.publish(.connecting)
             for lane in 0..<self.slots {
-                self.open(lane: lane, after: Double(lane) * 0.15)
+                self.open(lane: lane, after: Double(lane) * 0.1)
             }
         }
     }

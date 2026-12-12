@@ -23,7 +23,29 @@ struct SendTarget: Identifiable {
 
 @MainActor
 final class Pane: ObservableObject {
-    @Published var location: Location
+    @Published var location: Location { didSet { updateCompanionPing() } }
+    private var companionPing: Task<Void, Never>?
+    private weak var pingedSession: WebDAVSession?
+    /// While this pane shows a PC running NewExplorer Companion over Wi-Fi, tells it about every
+    /// 15 seconds that the iPhone is still browsing it.
+    private func updateCompanionPing() {
+        guard case let .webdav(session, _) = location, session.capabilities.isCompanion else {
+            companionPing?.cancel()
+            companionPing = nil
+            pingedSession = nil
+            return
+        }
+        if let pingedSession, pingedSession === session, companionPing != nil { return }
+        companionPing?.cancel()
+        pingedSession = session
+        companionPing = Task { [weak session] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, let session else { return }
+                await session.companionPing()
+            }
+        }
+    }
     @Published var rows: [Entry] = [] { didSet { resort() } }
     @Published var query = "" {
         didSet {
@@ -728,8 +750,8 @@ struct ExplorerView: View {
                     Spacer()
                     if working { ProgressView() }
                     Button { showingUSB = true } label: {
-                        Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : "cable.connector")
-                            .foregroundStyle(usbBridge.connectedPeer != nil ? .green : (usbBridge.isRunning ? Seaglass.accent : .secondary))
+                        Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : (usbBridge.wifiLinkActive ? "wifi" : "cable.connector"))
+                            .foregroundStyle(usbBridge.connectedPeer != nil || (usbBridge.pcLinkIsWiFiOnly && usbBridge.wifiLinkReady) ? .green : (usbBridge.isRunning || usbBridge.wifiLinkActive ? Seaglass.accent : .secondary))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }

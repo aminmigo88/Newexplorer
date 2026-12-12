@@ -17,6 +17,22 @@
 
 ## Current work
 
+### Build 52 (1.0.52) — Wi-Fi switch without USB, faster Wi-Fi thumbnails, steady "browsing" pill (`dev/build52`, based on `dev/build51`)
+
+Approved by Amine on 12 Dec 2026 after testing build 51 ("Start build 52"). No PR and no merge until Amine decides.
+
+What changed:
+- `USBBridgeService`: the local HTTP server is shared (`ensureHTTPServer`, `stopHTTPServerIfUnused`); `start()`/`stop()` are only the USB part (reverse tunnel); `refreshWiFiLink()` starts the server and `PhoneWiFiLink` by itself when the switch is on; `stopAll()`. Screen wake lock follows the server. `USBModeSheet` no longer auto-starts on appear; PIN section shows when `isServing`; `USBBridgeStatusText` top line.
+- Wi-Fi speed: Companion `PhoneTunnels::open()` waits up to `OPEN_WAIT` (6 s) for a waiting connection while an iPhone is present (Condvar), `MAX_IDLE_PER_PHONE` 10; iPhone `PhoneWiFiLink.defaultSlots` 8; Windows `PhotoTile` retries 3 times.
+- `handlePhotoThumb`: local preview first (`isNetworkAccessAllowed = false`), iCloud only as fallback.
+- `Pane.updateCompanionPing`: GET `/_nx/v1/caps` every 15 s while a pane shows a Companion over Wi-Fi; Companion `VISITOR_GRACE` 40 s.
+- Windows `HomePage`: hero "Your iPhone is browsing this PC / One more step" when visitors exist but no phone link. Connect sheet: after a QR connect, alert offers to turn on the Wi-Fi switch.
+- Wi-Fi icon: `USBPCTransferBar` and the Browser top button use `pcLinkIsWiFiOnly` / `wifiLinkActive`.
+- Tests: `Tests/Build52Tests.swift`, Companion `open_waits_for_the_iphone_to_send_a_new_connection`, `open_does_not_wait_without_an_iphone`.
+
+Open:
+- On the iPhone and PC: Wi-Fi only (no Stop USB Cable Mode), thumbnails speed, screen awake, steady pill, QR question, Wi-Fi icon.
+
 ### Build 51 (1.0.51) — QR pairing, Wi-Fi switch always shown, token in any form, Send for ticked files (`dev/build51`, based on `dev/build50`)
 
 Approved by Amine on 12 Dec 2026 after testing build 50 ("QR code is even better we go for it", "Yes for send button"). No PR and no merge until Amine decides.
