@@ -173,7 +173,7 @@ public sealed class PcPane : Grid
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Place(bar, 0); Place(searchRow, 1); Place(header, 2); Place(listHost, 3); Place(_status, 4);
         _status.Margin = new Thickness(8, 0, 8, 0);
-        AddHandler(GotFocusEvent, new RoutedEventHandler((_, _) => Activated?.Invoke(this)), true);
+        GotFocus += (_, _) => Activated?.Invoke(this);
         AddHandler(PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => Activated?.Invoke(this)), true);
     }
 
