@@ -135,13 +135,13 @@ public sealed class HomePage : UserControl
                     break;
                 case "waiting_for_app":
                     title = "Open NewExplorer on your iPhone";
-                    detail = "Your iPhone is plugged in. In NewExplorer, open USB Cable Mode.";
+                    detail = "Your iPhone is plugged in. In NewExplorer, open PC Connection and tap Start USB Cable Mode.";
                     pill = "iPhone found";
                     glyph = Ui.Glyph.Usb;
                     break;
                 case "connected" when !_s.Unlocked:
                     title = "Enter the PIN from your iPhone";
-                    detail = "NewExplorer shows it on the USB Cable Mode screen.";
+                    detail = "NewExplorer shows it on the PC Connection screen.";
                     pill = _s.Link == "wifi" ? "Connected over Wi‑Fi" : "Connected by cable";
                     dot = "SystemFillColorSuccessBrush";
                     glyph = Ui.Glyph.Lock;
@@ -163,14 +163,14 @@ public sealed class HomePage : UserControl
                 case var _ when Visitors().Count > 0:
                     // The iPhone browses this PC over Wi-Fi, but hasn't let the PC browse it yet.
                     title = "Your iPhone is browsing this PC";
-                    detail = "To see its photos and files here too, open USB Cable Mode in NewExplorer on the iPhone and turn on Let my PC browse over Wi‑Fi.";
+                    detail = "To see its photos and files here too, open PC Connection in NewExplorer on the iPhone and turn on Let my PC browse over Wi‑Fi.";
                     pill = "One more step";
                     dot = "SystemFillColorSuccessBrush";
                     glyph = Ui.Glyph.Wifi;
                     break;
                 default:
                     title = "Connect your iPhone";
-                    detail = "Plug it in with a USB‑C cable and open USB Cable Mode in NewExplorer. Without a cable: scan the QR code below in NewExplorer, then turn on Let my PC browse over Wi‑Fi in USB Cable Mode.";
+                    detail = "Plug it in with a USB‑C cable, then in NewExplorer open PC Connection and tap Start USB Cable Mode. Without a cable: scan the QR code below in NewExplorer, then turn on Let my PC browse over Wi‑Fi in PC Connection.";
                     pill = "Waiting for iPhone";
                     dot = "SystemFillColorNeutralBrush";
                     break;

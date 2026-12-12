@@ -2242,7 +2242,7 @@ struct WebDAVConnectionSheet: View {
                     .accessibilityIdentifier("webdav-offer-wifi-yes")
                 Button("Not now", role: .cancel) { finishOfferWiFi(allow: false) }
             } message: {
-                Text("This turns on Let my PC browse over Wi-Fi in USB Cable Mode. You can turn it off there.")
+                Text("This turns on Let my PC browse over Wi-Fi in PC Connection. You can turn it off there.")
             }
         }
     }

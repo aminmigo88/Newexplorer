@@ -792,7 +792,7 @@ function updateHeaderStatus(st) {
     pill.textContent = 'iPhone Connected over USB' + (st.reverse_ready > 0 ? ' · PC Ready on iPhone' : '');
   } else if (st.usb_state === 'waiting_for_app') {
     dot.classList.add('warn');
-    pill.textContent = 'iPhone Plugged In — Open USB Cable Mode in NewExplorer';
+    pill.textContent = 'iPhone Plugged In — Open PC Connection in NewExplorer';
   } else if (st.usb_state === 'no_driver') {
     dot.classList.add('err');
     pill.textContent = 'Apple USB Driver Not Found';
@@ -842,7 +842,7 @@ function renderVisibility() {
       $('gateMessage').textContent = st.usb_detail || 'Install the free "Apple Devices" app from the Microsoft Store once so Windows provides Apple Mobile Device Service (usbmuxd).';
       $('pinForm').classList.add('hidden');
     } else if (st.usb_state === 'waiting_for_app') {
-      $('gateTitle').textContent = 'iPhone Detected — Open USB Cable Mode';
+      $('gateTitle').textContent = 'iPhone Detected — Open PC Connection';
       $('gateMessage').textContent = 'Your iPhone is connected via USB! Open NewExplorer on your iPhone and tap the USB Cable icon (or Location Menu → Connect via USB Cable).';
       $('pinForm').classList.add('hidden');
     } else {

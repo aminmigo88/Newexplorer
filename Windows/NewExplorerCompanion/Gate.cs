@@ -11,7 +11,7 @@ public static class Gate
         string title, detail;
         if (!s.EngineUp) { title = "Starting NewExplorer Companion…"; detail = "One moment."; }
         else if (s.Connected) { title = "Unlock your iPhone first"; detail = $"Enter the PIN from your iPhone on Home to see {what}."; }
-        else { title = "Connect your iPhone"; detail = $"Open USB Cable Mode in NewExplorer on your iPhone to see {what}."; }
+        else { title = "Connect your iPhone"; detail = $"Open PC Connection in NewExplorer on your iPhone to see {what}."; }
         var panel = Ui.Stack(12, Orientation.Vertical,
             Ui.Badge(s.Connected ? Ui.Glyph.Lock : Ui.Glyph.Phone, 72),
             Ui.Text(title, "SubtitleTextBlockStyle"),

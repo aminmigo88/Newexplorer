@@ -365,6 +365,7 @@ Notes:
 
 - The USB Cable Mode button shows a plug until the PC is connected, then a cable for USB or Wi-Fi for Wi-Fi. The icon at the top of USB Cable Mode does the same.
 - Opening USB Cable Mode starts nothing: USB starts with **Start USB Cable Mode**, Wi-Fi with **Let my PC browse over Wi-Fi**. That switch is off each time the app starts.
+- The USB Cable Mode screen is now called **PC Connection**, since it covers USB and Wi-Fi. The Companion's hints on the PC use the new name.
 
 ### 1.0.52 (build 52) — development candidate
 

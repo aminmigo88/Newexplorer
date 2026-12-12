@@ -24,6 +24,7 @@ Approved by Amine on 12 Dec 2026 after testing build 52 ("Start build 53"). No P
 What changed:
 - `USBBridgeStatusText.icon`: `powerplug` until connected, `cable.connector.horizontal` for USB, `wifi` when the Wi-Fi link is ready. Used by the Browser top button and the `USBModeSheet` status row; grey until connected, green after.
 - `USBModeSheet` no longer calls `refreshWiFiLink()` on appear. `USBSettings.wifiLink` is no longer kept between launches (always off at start; the old saved value is removed).
+- Screen renamed **PC Connection** (Amine's pick): `USBModeSheet` title, top button accessibility label, "iPhone Locations Shared with the PC", the QR alert text, Windows `HomePage`/`Gate` hints, `usb_bridge.rs` waiting detail and two `web_ui.html` lines. **Start USB Cable Mode** keeps its name.
 - Tests: `Tests/Build53Tests.swift`.
 
 Open:

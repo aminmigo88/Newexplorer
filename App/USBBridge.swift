@@ -2654,7 +2654,7 @@ struct USBModeSheet: View {
                     Text("Without the cable")
                 }
 
-                Section("iPhone Locations Shared over USB") {
+                Section("iPhone Locations Shared with the PC") {
                     Toggle("Photos & Albums", isOn: $settings.sharePhotos)
                     Toggle("App files", isOn: $settings.shareAppFiles)
                     Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
@@ -2672,7 +2672,7 @@ struct USBModeSheet: View {
                     }
                 }
             }
-            .navigationTitle("USB Cable Mode")
+            .navigationTitle("PC Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

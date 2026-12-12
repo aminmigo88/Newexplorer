@@ -755,7 +755,7 @@ struct ExplorerView: View {
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("USB Cable Mode")
+                    .accessibilityLabel("PC Connection")
                     .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
