@@ -15,32 +15,34 @@ public sealed class PcRow : Grid
 {
     static readonly SemaphoreSlim Thumbs = new(4);
     public PcEntry Entry { get; }
-    readonly Border _iconHost = new() { Width = 24, Height = 24 };
+    readonly Border _iconHost = new() { Width = 28, Height = 28 };
     bool _thumbAsked;
 
     public PcRow(PcEntry e)
     {
         Entry = e;
-        ColumnSpacing = 10;
+        HorizontalAlignment = HorizontalAlignment.Stretch;
+        ColumnSpacing = 12;
         Padding = new Thickness(2, 6, 2, 6);
         Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
-        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
         var glyph = e.IsPlace ? e.Glyph : e.IsDir ? Ui.Glyph.Folder : Ui.Glyph.Document;
         _iconHost.Child = new FontIcon
         {
             Glyph = glyph,
-            FontSize = 18,
+            FontSize = 20,
             Foreground = e.IsDir ? Ui.Brush("AccentTextFillColorPrimaryBrush") : Ui.Brush("TextFillColorSecondaryBrush"),
         };
-        var name = Ui.Text(e.Name, wrap: false);
-        UIElement nameCell = name;
-        if (e.Note.Length > 0) nameCell = Ui.Stack(0, Orientation.Vertical, name, Ui.Caption(e.Note));
-        var size = Ui.Text(e.IsPlace ? "" : e.IsDir ? "Folder" : Fmt.Bytes(e.Size), secondary: true, wrap: false);
-        var date = Ui.Text(Fmt.Date(e.Mtime), secondary: true, wrap: false);
-        Add(_iconHost, 0); Add(nameCell, 1); Add(size, 2); Add(date, 3);
+        // Like the iPhone: the name, and under it the date and the size, so a narrow pane still shows whole names.
+        var lines = Ui.Stack(1, Orientation.Vertical, Ui.Text(e.Name, wrap: false));
+        var details = e.IsPlace ? e.Note
+            : e.IsDir ? Fmt.Date(e.Mtime)
+            : Fmt.Date(e.Mtime) + "  ·  " + Fmt.Bytes(e.Size);
+        if (details.Length > 0) lines.Children.Add(Ui.Text(details, "CaptionTextBlockStyle", secondary: true, wrap: false));
+        if (!e.IsPlace && e.Note.Length > 0) lines.Children.Add(Ui.Text(e.Note, "CaptionTextBlockStyle", secondary: true, wrap: false));
+        ToolTipService.SetToolTip(lines, e.Name);
+        Add(_iconHost, 0); Add(lines, 1);
         if (!e.IsDir) Loaded += async (_, _) => await LoadThumbAsync();
     }
 
@@ -60,12 +62,12 @@ public sealed class PcRow : Grid
         try
         {
             var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(Entry.Path);
-            using var thumb = await file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.SingleItem, 48,
+            using var thumb = await file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.SingleItem, 56,
                 Windows.Storage.FileProperties.ThumbnailOptions.UseCurrentScale);
             if (thumb == null || thumb.Size == 0) return;
-            var bmp = new BitmapImage { DecodePixelWidth = 48 };
+            var bmp = new BitmapImage { DecodePixelWidth = 56 };
             await bmp.SetSourceAsync(thumb);
-            _iconHost.Child = new Image { Source = bmp, Stretch = Stretch.Uniform, Width = 24, Height = 24 };
+            _iconHost.Child = new Image { Source = bmp, Stretch = Stretch.Uniform, Width = 28, Height = 28 };
         }
         catch { }
         finally { Thumbs.Release(); }
@@ -126,16 +128,9 @@ public sealed class PcPane : Grid
         _sub.Unchecked += (_, _) => SearchChanged();
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await RunSearchAsync(_search.Text.Trim()); };
 
-        var header = Ui.Columns(10,
-            (new Border(), Ui.Px(26)),
-            (Ui.Caption("Name"), Ui.Star()),
-            (Ui.Caption("Size"), Ui.Px(80)),
-            (Ui.Caption("Modified"), Ui.Px(150)));
-        header.Padding = new Thickness(14, 2, 18, 0);
-
         var rowStyle = new Style(typeof(ListViewItem));
         rowStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
-        rowStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 38.0));
+        rowStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 48.0));
         _list.ItemContainerStyle = rowStyle;
         _list.SelectionChanged += (_, _) => UpdateStatus();
         _list.DoubleTapped += async (_, e) =>
@@ -168,10 +163,9 @@ public sealed class PcPane : Grid
 
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Place(bar, 0); Place(searchRow, 1); Place(header, 2); Place(listHost, 3); Place(_status, 4);
+        Place(bar, 0); Place(searchRow, 1); Place(listHost, 2); Place(_status, 3);
         _status.Margin = new Thickness(8, 0, 8, 0);
         GotFocus += (_, _) => Activated?.Invoke(this);
         AddHandler(PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => Activated?.Invoke(this)), true);
