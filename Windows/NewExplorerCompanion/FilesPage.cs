@@ -395,6 +395,11 @@ public sealed class FilesPage : UserControl
         Upload(files);
     }
 
+    /// This PC sends files here: to the iPhone folder open on this page, once the iPhone is unlocked.
+    public bool CanReceive => _s.Unlocked && _root2.Length > 0;
+    public string Destination => (_roots.FirstOrDefault(r => r.Id == _root2)?.Title ?? "your iPhone") + (_path == "/" ? "" : _path);
+    public void Receive(List<string> files) => Upload(files);
+
     void Upload(List<string> files)
     {
         if (files.Count == 0 || _root2.Length == 0) return;

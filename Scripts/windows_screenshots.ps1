@@ -67,6 +67,22 @@ for ($i = 0; $i -lt 50; $i++) {
   try { Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/health' | Out-Null; break } catch { Start-Sleep -Milliseconds 200 }
 }
 
+# A folder with a few files for the This PC page: the left pane opens it, the right pane shows This PC.
+$demo = Join-Path $env:RUNNER_TEMP 'Demo'
+New-Item -ItemType Directory -Force -Path (Join-Path $demo 'Projects'), (Join-Path $demo 'Photos') | Out-Null
+Set-Content -Path (Join-Path $demo 'notes.txt') -Value 'NewExplorer This PC demo'
+$pic = New-Object System.Drawing.Bitmap 96, 96
+$pg = [System.Drawing.Graphics]::FromImage($pic)
+$pg.Clear([System.Drawing.Color]::SteelBlue)
+$pg.FillEllipse([System.Drawing.Brushes]::Gold, 20, 20, 56, 56)
+$pic.Save((Join-Path $demo 'picture.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+$pg.Dispose(); $pic.Dispose()
+Compress-Archive -Path (Join-Path $demo 'notes.txt') -DestinationPath (Join-Path $demo 'backup.zip') -Force
+$cfg = Join-Path $env:APPDATA 'NewExplorer'
+New-Item -ItemType Directory -Force -Path $cfg | Out-Null
+$panes = @(@{ path = $demo; sort = 'name'; reversed = $false }, @{ path = ''; sort = 'name'; reversed = $false })
+@{ tabs = $false; tab = 0; hidden = $false; panes = $panes } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $cfg 'pc-explorer.json')
+
 # 3. The window, first waiting for the PIN, then unlocked on each page.
 Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'home'
 Start-Sleep -Seconds 6
@@ -77,7 +93,7 @@ Invoke-WebRequest 'http://127.0.0.1:8089/' -WebSession $session -UseBasicParsing
 Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pin' -Method Post -WebSession $session -ContentType 'application/json' -Body "{`"pin`":`"$pin`"}" | Out-Null
 Shot '2-home-connected'
 
-foreach ($page in 'photos', 'files', 'settings') {
+foreach ($page in 'pc', 'photos', 'files', 'settings') {
   Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--page', $page
   Shot "3-$page"
 }

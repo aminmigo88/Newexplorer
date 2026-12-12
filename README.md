@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.53 (build 53)** · iPhone with iOS 18 or later · SwiftUI
+**Version 1.0.54 (build 54)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -192,6 +192,7 @@ What you can do in each:
 - **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
 - **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
 - **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC. From 1.0.51 the switch is always shown, and if no PC is saved yet, **Scan QR code on PC** adds it from the QR code on the Companion's Home page. The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. From 1.0.52 the switch works on its own: it doesn't start the USB part of USB Cable Mode, and the screen stays awake while it is on. From 1.0.53 the switch is off each time the app starts, and opening USB Cable Mode starts nothing until you pick USB or Wi-Fi. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
+- **This PC (1.0.54 and later):** the Companion's **This PC** page browses the whole PC: every drive, plus Desktop, Documents, Downloads, Pictures, Music, Videos and your user folder. It shows two panes side by side or one pane at a time with a tab for each (**Two panes** | **Tabs**). Each pane has Back, Up, a clickable address, **Type a folder's address**, search (tick **Subfolders** for the first 500 matches below), and a ⋯ menu with **Paste here**, **New folder**, **Select all**, **Refresh**, **Show hidden files** and **Sort by** Name, Date modified, Size or Kind (pick the current order again to reverse it). Right-click items for **Open**, **Extract here** (ZIP), **Copy**, **Cut**, **Rename**, **Create ZIP**, **Send to iPhone** (to the folder open on the iPhone Files page), **Info** (with SHA-256 and MD5, automatic up to 64 MB) and **Delete** (to the Recycle Bin, asks first). Ctrl+C, Ctrl+X, Ctrl+V, F2, Delete, Enter, Backspace and F5 work in the list. Copies show size, percent, speed and time left with **Cancel**; a taken name asks **Replace**, **Keep both** or **Skip**. Double-click opens a file in its usual Windows app. Each pane reopens its folder after a restart. The iPhone still sees only the shared folder.
 - **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
 
 ### Archives
@@ -360,6 +361,10 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.54 (build 54) — development candidate
+
+- Windows Companion: new **This PC** page that browses every drive of the PC in two panes or tabs, with copy, cut, paste, rename, delete to the Recycle Bin, new folder, ZIP and extract, search with Subfolders, Info with checksums, Send to iPhone, and each pane reopening where you left it. This is the first of the steps that bring NewExplorer's features to the PC.
 
 ### 1.0.53 (build 53) — development candidate
 

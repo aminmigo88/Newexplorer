@@ -2,7 +2,7 @@
 ; no .NET or WebView2 to install) and the engine, newexplorer-companion.exe. Installs for the current
 ; user, so it needs no administrator rights. Built by CI with Inno Setup 6.
 
-#define AppVersion "1.0.53"
+#define AppVersion "1.0.54"
 #define Root "..\.."
 
 [Setup]

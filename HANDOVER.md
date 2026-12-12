@@ -17,6 +17,17 @@
 
 ## Current work
 
+### Build 54 (1.0.54) — This PC explorer in the Windows Companion (`dev/build54`, based on `dev/build53`)
+
+Approved by Amine on 12 Dec 2026 ("Start build 54"), milestone 1 of 6 for bringing iPhone features to the Companion (2 viewer/archives/tools, 3 3D view, 4 3D tools/SCAD/export, 5 DXF and G-code, 6 content search). No PR and no merge until Amine decides.
+
+- `Windows/NewExplorerCompanion/PcFiles.cs`: `PcFs` (drives and places, listing, sorted like Explorer via `StrCmpLogicalW`, subfolder search capped at 500, unique names, ZIP/unzip with temp names, Recycle Bin via `SHFileOperation`, SHA-256/MD5) and `PcSettings` (`%APPDATA%\NewExplorer\pc-explorer.json`: tabs, tab, hidden, each pane's path and sort).
+- `PcPage.cs`: `PcRow` (Windows thumbnails via `StorageFile.GetThumbnailAsync`, 4 at a time, only for rows in view), `PcPane` (Back, Up, breadcrumb, Go to, ⋯ menu, search, keys) and `PcPage` (two panes or tabs, page clipboard, copy/move engine with `.NX-` temp names, Replace keeps the old item as `.NX-old-` until the new one is named, 4 MB chunks, progress with speed and time left, Cancel).
+- `MainWindow.cs`: **This PC** in the menu (`--page pc`). `FilesPage.cs`: `CanReceive`, `Destination`, `Receive` for Send to iPhone (files only, like drag and drop).
+- The iPhone's access is unchanged: it still sees only the shared folder.
+- CI: `Scripts/windows_screenshots.ps1` makes a demo folder and `pc-explorer.json`, then takes `3-pc`.
+- No rustyfiles code is used; only ideas.
+
 ### Build 53 (1.0.53) — plug icon until connected, nothing starts by itself (`dev/build53`, based on `dev/build52`)
 
 Approved by Amine on 12 Dec 2026 after testing build 52 ("Start build 53"). No PR and no merge until Amine decides.

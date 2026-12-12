@@ -22,6 +22,7 @@ public sealed class MainWindow : Window
     readonly HomePage _home;
     readonly PhotosPage _photos;
     readonly FilesPage _files;
+    readonly PcPage _pc;
     readonly SettingsPage _settings;
     readonly InfoBar _toast = new() { IsClosable = true, MaxWidth = 560, Visibility = Visibility.Collapsed };
     readonly Grid _viewer = new() { Visibility = Visibility.Collapsed };
@@ -60,6 +61,7 @@ public sealed class MainWindow : Window
         _home = new HomePage(this, State);
         _photos = new PhotosPage(this, State);
         _files = new FilesPage(this, State);
+        _pc = new PcPage(this);
         _settings = new SettingsPage(this, State);
 
         // Title bar.
@@ -81,6 +83,7 @@ public sealed class MainWindow : Window
         _nav.OpenPaneLength = 232;
         _nav.IsPaneToggleButtonVisible = true;
         _nav.MenuItems.Add(NavItem("Home", Ui.Glyph.Home, "home"));
+        _nav.MenuItems.Add(NavItem("This PC", Ui.Glyph.Pc, "pc"));
         _nav.MenuItems.Add(NavItem("Photos", Ui.Glyph.Photos, "photos"));
         _nav.MenuItems.Add(NavItem("iPhone Files", Ui.Glyph.Folder, "files"));
         _nav.SelectionChanged += (_, e) =>
@@ -90,6 +93,7 @@ public sealed class MainWindow : Window
             {
                 "photos" => _photos,
                 "files" => _files,
+                "pc" => _pc,
                 _ => _home,
             });
         };
@@ -139,6 +143,9 @@ public sealed class MainWindow : Window
         Navigate(options.Page ?? "home");
         State.StartPolling();
     }
+
+    /// The iPhone Files page, where This PC sends files to the iPhone folder that is open there.
+    public FilesPage IphoneFiles => _files;
 
     static NavigationViewItem NavItem(string text, string glyph, string tag) =>
         new() { Content = text, Icon = Ui.Icon(glyph), Tag = tag };
