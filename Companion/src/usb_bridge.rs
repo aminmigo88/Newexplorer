@@ -714,7 +714,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{}}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -736,7 +736,13 @@ fn handle_ui_connection(
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
                 if ui.pin.read().unwrap().is_some() { "true" } else { "false" },
                 json_escape(st.link),
-                cfg.phone_tunnels.present_count()
+                cfg.phone_tunnels.present_count(),
+                cfg.phone_tunnels
+                    .recent_visitors()
+                    .iter()
+                    .map(|ip| json_escape(&ip.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
             );
             write_resp(
                 &mut writer,

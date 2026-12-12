@@ -326,10 +326,8 @@ fn handle_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
     // Requests through the reverse USB tunnel arrive from loopback; Wi-Fi requests don't.
-    let from_loopback = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
+    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
+    let from_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
 
     let conn = match &config.tls {
         Some(tls) => {
@@ -412,6 +410,10 @@ fn handle_connection(
             break;
         }
 
+        if let Some(ip) = peer_ip.filter(|_| !from_loopback) {
+            config.phone_tunnels.visited(ip);
+        }
+
         if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
             // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
             // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
@@ -465,7 +467,7 @@ fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {
         AuthMode::Token(expected) => {
             if let Some(auth) = head.header("authorization") {
                 if let Some(bearer) = strip_prefix_ignore_ascii_case(auth.trim(), "bearer ") {
-                    if constant_time_eq(bearer.trim().as_bytes(), expected.as_bytes()) {
+                    if token_matches(bearer, expected) {
                         return true;
                     }
                 }
@@ -473,7 +475,7 @@ fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {
                     if let Some(decoded) = base64_decode(b64.trim()) {
                         if let Ok(pair) = String::from_utf8(decoded) {
                             if let Some((_user, pass)) = pair.split_once(':') {
-                                if constant_time_eq(pass.as_bytes(), expected.as_bytes()) {
+                                if token_matches(pass, expected) {
                                     return true;
                                 }
                             }
@@ -482,7 +484,7 @@ fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {
                 }
             }
             if let Some(hdr) = head.header("x-newexplorer-token") {
-                if constant_time_eq(hdr.trim().as_bytes(), expected.as_bytes()) {
+                if token_matches(hdr, expected) {
                     return true;
                 }
             }
@@ -508,6 +510,19 @@ fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {
                 && constant_time_eq(p.as_bytes(), password.as_bytes())
         }
     }
+}
+
+/// The pairing token is shown as `K7JK-8BAZ-577T`. Typed in lowercase, without the dashes or with
+/// spaces, it still matches, because a phone keyboard makes the exact form tedious.
+pub(crate) fn token_matches(given: &str, expected: &str) -> bool {
+    fn plain(s: &str) -> Vec<u8> {
+        s.bytes()
+            .filter(|b| !matches!(b, b'-' | b' ' | b'\t'))
+            .map(|b| b.to_ascii_uppercase())
+            .collect()
+    }
+    let expected_plain = plain(expected);
+    !expected_plain.is_empty() && constant_time_eq(&plain(given), &expected_plain)
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1643,6 +1658,17 @@ fn write_simple_response(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_token_can_be_typed_in_lowercase_without_dashes() {
+        assert!(token_matches("K7JK-8BAZ-577T", "K7JK-8BAZ-577T"));
+        assert!(token_matches("k7jk8baz577t", "K7JK-8BAZ-577T"));
+        assert!(token_matches(" k7jk 8baz 577t ", "K7JK-8BAZ-577T"));
+        assert!(!token_matches("k7jk8baz577", "K7JK-8BAZ-577T"));
+        assert!(!token_matches("", "K7JK-8BAZ-577T"));
+        assert!(!token_matches("", "---"));
+    }
+
     use super::*;
     use crate::crypto::base64_encode;
 

@@ -22,7 +22,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <Version>1.0.50</Version>
+    <Version>1.0.51</Version>
     <Product>NewExplorer Companion</Product>
     <Company>NewExplorer</Company>
     <Description>NewExplorer Companion</Description>
@@ -37,5 +37,7 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.260224002" />
+    <!-- Draws the pairing QR code on the Home page (MIT licence). -->
+    <PackageReference Include="QRCoder" Version="1.6.0" />
   </ItemGroup>
 </Project>

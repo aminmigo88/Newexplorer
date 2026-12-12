@@ -1685,6 +1685,10 @@ struct PaneView: View {
         default: return base(row).fileURL(for: row)?.deletingLastPathComponent()
         }
     }
+    // A ticked row sends every ticked row, like dragging does; otherwise just that row.
+    private func sendRows(for row: Entry) -> [Entry] {
+        (marked(row) ? selectedRows : [row]).filter { selectable($0) && $0.placeRole != .unavailable }
+    }
     private func sendTargets(for row: Entry) -> [SendTarget] {
         guard selectable(row), row.placeRole != .unavailable else { return [] }
         let folder = sourceFolder(row)
@@ -2152,11 +2156,35 @@ struct PaneView: View {
                     .disabled(selectedRows.isEmpty).accessibilityIdentifier("copy-" + label)
                 Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }
                     .disabled(selectedRows.isEmpty || !Transfer.canMove(from: pane.location)).accessibilityIdentifier("cut-" + label)
+                sendBarButton
                 Spacer()
                 Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
                     .disabled(!canPaste || pane.busy || pane.message != nil || pane.location.isFileSelection || archiveLocation)
                     .accessibilityIdentifier("paste-" + label)
             }.font(.subheadline.weight(.semibold)).padding(10)
+        }
+    }
+    // Send in the bottom bar: the ticked rows go to the other pane, or to the pane picked from the menu.
+    @ViewBuilder private var sendBarButton: some View {
+        let first = selectedRows.first { selectable($0) && $0.placeRole != .unavailable }
+        let sending = first.map { sendRows(for: $0) } ?? []
+        let destinations = first.map { sendTargets(for: $0) } ?? []
+        if destinations.count > 1 {
+            Menu {
+                ForEach(destinations) { target in
+                    Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
+                        send(sending, target.pane)
+                    }
+                }
+            } label: { Label("Send", systemImage: "paperplane") }
+            .disabled(sending.isEmpty)
+            .accessibilityIdentifier("send-" + label)
+        } else {
+            Button {
+                if let only = destinations.first { send(sending, only.pane) }
+            } label: { Label("Send", systemImage: "paperplane") }
+            .disabled(sending.isEmpty || destinations.isEmpty)
+            .accessibilityIdentifier("send-" + label)
         }
     }
     private var framedPane: some View {
@@ -2437,13 +2465,15 @@ struct PaneView: View {
     // The long-press menu of a row or grid cell.
     @ViewBuilder private func menu(for row: Entry) -> some View {
                 let destinations = sendTargets(for: row)
+                let sending = sendRows(for: row)
+                let sendTitle = sending.count > 1 ? "Send \(sending.count) to" : "Send to"
                 if destinations.count == 1, let only = destinations.first {
-                    Button("Send to " + only.pane.location.addressText, systemImage: "paperplane") { send([row], only.pane) }
+                    Button(sendTitle + " " + only.pane.location.addressText, systemImage: "paperplane") { send(sending, only.pane) }
                 } else if destinations.count > 1 {
-                    Menu("Send to", systemImage: "paperplane") {
+                    Menu(sendTitle, systemImage: "paperplane") {
                         ForEach(destinations) { target in
                             Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
-                                send([row], target.pane)
+                                send(sending, target.pane)
                             }
                         }
                     }

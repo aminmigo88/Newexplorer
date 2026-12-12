@@ -1,5 +1,7 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.System;
 
 namespace NewExplorerCompanion;
@@ -70,7 +72,7 @@ public sealed class HomePage : UserControl
         if (hero != _heroKey) { _heroKey = hero; _hero.Child = null; _hero.Child = BuildHero(); }
         var folder = $"{_s.EngineUp}|{_s.SharedRoot}";
         if (folder != _folderKey) { _folderKey = folder; _folderCard.Child = BuildFolder(); }
-        var wifi = $"{_s.EngineUp}|{J.B(_s.Status, "lan_enabled")}|{J.S(_s.Status, "lan_url")}|{J.S(_s.Status, "lan_token")}|{J.L(_s.Status, "wifi_phones")}";
+        var wifi = $"{_s.EngineUp}|{J.B(_s.Status, "lan_enabled")}|{J.S(_s.Status, "lan_url")}|{J.S(_s.Status, "lan_token")}|{J.L(_s.Status, "wifi_phones")}|{Visitors().Count}";
         if (wifi != _wifiKey) { _wifiKey = wifi; _wifiCard.Child = BuildWifi(); }
     }
 
@@ -160,7 +162,7 @@ public sealed class HomePage : UserControl
                     break;
                 default:
                     title = "Connect your iPhone";
-                    detail = "Plug it in with a USB‑C cable and open USB Cable Mode in NewExplorer. You can also turn on Let my PC browse over Wi‑Fi there.";
+                    detail = "Plug it in with a USB‑C cable and open USB Cable Mode in NewExplorer. Without a cable: scan the QR code below in NewExplorer, then turn on Let my PC browse over Wi‑Fi in USB Cable Mode.";
                     pill = "Waiting for iPhone";
                     dot = "SystemFillColorNeutralBrush";
                     break;
@@ -200,6 +202,15 @@ public sealed class HomePage : UserControl
         return Ui.Card(body);
     }
 
+    // Devices that browsed this PC over Wi-Fi in the last moments (NewExplorer's Browse PC).
+    List<string> Visitors()
+    {
+        var list = new List<string>();
+        if (_s.Status?["wifi_visitors"] is System.Text.Json.Nodes.JsonArray arr)
+            foreach (var v in arr) { try { if (v != null) list.Add(v.GetValue<string>()); } catch { } }
+        return list;
+    }
+
     UIElement BuildWifi()
     {
         bool on = _s.EngineUp && J.B(_s.Status, "lan_enabled");
@@ -207,9 +218,31 @@ public sealed class HomePage : UserControl
             Ui.Row(12, Ui.Badge(Ui.Glyph.Wifi, 36), Ui.Text("Wi‑Fi", "SubtitleTextBlockStyle")));
         if (on)
         {
-            body.Children.Add(Ui.Caption("On your iPhone: Location menu, then Connect to WebDAV / Companion."));
-            body.Children.Add(Ui.CopyField("Address", J.S(_s.Status, "lan_url"), l => _win.ShowMessage(l + " copied.", false)));
-            body.Children.Add(Ui.CopyField("Pairing token", J.S(_s.Status, "lan_token"), l => _win.ShowMessage(l + " copied.", false)));
+            var visitors = Visitors();
+            if (visitors.Count > 0)
+                body.Children.Add(Pill(visitors.Count == 1 ? "Your iPhone is browsing this PC" : $"{visitors.Count} devices are browsing this PC", "SystemFillColorSuccessBrush"));
+            var url = J.S(_s.Status, "lan_url");
+            var token = J.S(_s.Status, "lan_token");
+            var qr = Qr.Image(Qr.PairingLink(url, token, J.S(_s.Status, "lan_fingerprint"), J.S(_s.Status, "hostname")));
+            if (qr != null)
+            {
+                body.Children.Add(Ui.Caption("In NewExplorer on your iPhone: Location menu, Connect to WebDAV / Companion, then Scan QR code."));
+                body.Children.Add(new Border
+                {
+                    Background = new SolidColorBrush(Colors.White),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(6),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Child = new Image { Source = qr, Width = 168, Height = 168, Stretch = Stretch.Uniform },
+                });
+                body.Children.Add(Ui.Caption("Or type these:"));
+            }
+            else
+            {
+                body.Children.Add(Ui.Caption("On your iPhone: Location menu, then Connect to WebDAV / Companion."));
+            }
+            body.Children.Add(Ui.CopyField("Address", url, l => _win.ShowMessage(l + " copied.", false)));
+            body.Children.Add(Ui.CopyField("Pairing token", token, l => _win.ShowMessage(l + " copied.", false)));
         }
         else
         {

@@ -2,7 +2,7 @@
 
 A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
 
-**Version 1.0.50 (build 50)** · iPhone with iOS 18 or later · SwiftUI
+**Version 1.0.51 (build 51)** · iPhone with iOS 18 or later · SwiftUI
 
 > [!IMPORTANT]
 > The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
@@ -191,7 +191,7 @@ What you can do in each:
 - **Security:** NewExplorer's USB server binds strictly to `127.0.0.1` (unreachable from Wi-Fi), requires explicit **USB Cable Mode** + the 6-digit pairing PIN, and keeps the screen awake automatically while active.
 - **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
 - **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
-- **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC (it has to be saved in NewExplorer over `https://` first). The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
+- **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC. From 1.0.51 the switch is always shown, and if no PC is saved yet, **Scan QR code on PC** adds it from the QR code on the Companion's Home page. The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
 - **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
 
 ### Archives
@@ -360,6 +360,14 @@ Notes:
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
 ## Version history
+
+### 1.0.51 (build 51) — development candidate
+
+- Pair by QR code: the Companion's Home page shows a QR code with the PC's address, pairing token and certificate fingerprint. In NewExplorer, **Connect to WebDAV / Companion → Scan QR code from PC** (or **Scan QR code on PC** in USB Cable Mode) adds the PC with nothing to type and no certificate question.
+- The pairing token is accepted in any case, with or without dashes, and the token field shows what you type.
+- USB Cable Mode: **Let my PC browse over Wi-Fi** is always shown (under **Without the cable**), and turning it on starts what it needs.
+- Windows: Home shows **Your iPhone is browsing this PC** while NewExplorer browses the PC over Wi-Fi.
+- Send: with several files ticked, **Send** in the long-press menu sends them all, and the bottom bar has a **Send** button.
 
 ### 1.0.50 (build 50) — development candidate
 

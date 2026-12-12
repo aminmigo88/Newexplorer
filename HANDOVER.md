@@ -17,6 +17,20 @@
 
 ## Current work
 
+### Build 51 (1.0.51) — QR pairing, Wi-Fi switch always shown, token in any form, Send for ticked files (`dev/build51`, based on `dev/build50`)
+
+Approved by Amine on 12 Dec 2026 after testing build 50 ("QR code is even better we go for it", "Yes for send button"). No PR and no merge until Amine decides.
+
+What changed:
+- Companion `server.rs` `token_matches`: ignores dashes, spaces and case (Bearer, Basic password, `x-newexplorer-token`). `phone_tunnel.rs` keeps recent Wi-Fi visitors (45 s); status adds `wifi_visitors`.
+- Windows `Qr.cs` (QRCoder 1.6.0, MIT): `nxcompanion://pair?v=1&url=…&token=…&fp=<64 hex>&name=…`; `HomePage` Wi-Fi card shows the QR and a "browsing this PC" pill.
+- App `CompanionPairing.swift`: `CompanionPairingCode`, `CompanionPairing.pair`, `CompanionQRScanSheet` (AVFoundation, camera usage text in `generate_project.py`). Connect sheet: **Scan QR code from PC**, token as a visible field, normalised. `USBModeSheet`: Wi-Fi switch in its own section, starts the bridge, scan button when no PC is saved.
+- `Browser.swift`: long-press **Send** uses the ticked rows; **Send** button in the selection bar.
+- Tests: `Tests/Build51Tests.swift`, Companion `the_token_can_be_typed_in_lowercase_without_dashes`, `wifi_visitors_show_for_a_while_newest_first`.
+
+Open:
+- On the iPhone and PC: scan the QR code, Wi-Fi switch without the cable, Home pill, Send with several files.
+
 ### Build 50 (1.0.50) — native Windows Companion window, one setup file, Wi-Fi browsing of the iPhone (`dev/build50`, based on `dev/build49`)
 
 Approved by Amine on 11 Dec 2026 ("Start build 50"). Build 49 is still being tested on his iPhone; no PR and no merge until Amine decides.

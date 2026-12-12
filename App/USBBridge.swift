@@ -844,7 +844,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.50"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.51"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -2407,11 +2407,15 @@ struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var bridge = USBBridgeService.shared
     @ObservedObject private var settings = USBSettings.shared
+    @ObservedObject private var savedServers = SavedWebDAVServers.shared
     let openInPane: (String, WebDAVSession) -> Void
 
     @State private var connectingPane: String?
     @State private var errorMessage: String?
     @State private var copiedPin = false
+    @State private var scanningPC = false
+    @State private var scannedPC: CompanionPairingCode?
+    @State private var pairingPC = false
 
     var body: some View {
         NavigationStack {
@@ -2491,7 +2495,6 @@ struct USBModeSheet: View {
                         Text("Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                        wifiLinkRows
                     }
 
                     Section("2. Browse Windows PC on iPhone") {
@@ -2561,6 +2564,12 @@ struct USBModeSheet: View {
                     }
                 }
 
+                Section {
+                    wifiLinkRows
+                } header: {
+                    Text("Without the cable")
+                }
+
                 Section("iPhone Locations Shared over USB") {
                     Toggle("Photos & Albums", isOn: $settings.sharePhotos)
                     Toggle("App files", isOn: $settings.shareAppFiles)
@@ -2591,6 +2600,30 @@ struct USBModeSheet: View {
                     startBridge()
                 }
             }
+            .sheet(isPresented: $scanningPC, onDismiss: pairScannedPC) {
+                CompanionQRScanSheet { code in scannedPC = code }
+            }
+        }
+    }
+
+    /// Saves the PC from its QR code, then starts the Wi-Fi link to it.
+    private func pairScannedPC() {
+        guard let code = scannedPC else { return }
+        scannedPC = nil
+        errorMessage = nil
+        pairingPC = true
+        Task {
+            defer { pairingPC = false }
+            do {
+                _ = try await CompanionPairing.pair(code)
+                if let server = bridge.wifiLinkCandidates.first(where: { URL(string: $0.urlString)?.host?.lowercased() == URL(string: code.url)?.host?.lowercased() }) {
+                    settings.wifiLinkServerID = server.id
+                }
+                settings.wifiLink = true
+                if bridge.isRunning { bridge.refreshWiFiLink() } else { startBridge() }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -2607,7 +2640,22 @@ struct USBModeSheet: View {
             }
         }
         .accessibilityIdentifier("usb-wifi-link-toggle")
-        .onChange(of: settings.wifiLink) { _, _ in bridge.refreshWiFiLink() }
+        .onChange(of: settings.wifiLink) { _, isOn in
+            if isOn, !bridge.isRunning { startBridge() } else { bridge.refreshWiFiLink() }
+        }
+        .onChange(of: savedServers.all) { _, _ in bridge.refreshWiFiLink() }
+        if candidates.isEmpty {
+            Button {
+                scanningPC = true
+            } label: {
+                HStack {
+                    Label("Scan QR code on PC", systemImage: "qrcode.viewfinder")
+                    if pairingPC { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(pairingPC)
+            .accessibilityIdentifier("usb-wifi-link-scan")
+        }
         if settings.wifiLink, candidates.count > 1 {
             Picker("PC", selection: $settings.wifiLinkServerID) {
                 ForEach(candidates) { server in
@@ -2630,18 +2678,21 @@ struct USBModeSheet: View {
     }
 
     private func wifiLinkCaption(hasCandidates: Bool) -> String {
+        guard hasCandidates else {
+            return "First add your PC: open NewExplorer Companion on the PC and scan the QR code on its Home page."
+        }
         guard settings.wifiLink else {
             return "The PC can also reach this iPhone without the cable, through an encrypted connection this iPhone makes to it. Keep NewExplorer open."
         }
-        guard hasCandidates else {
-            return "Connect to NewExplorer Companion on your PC over Wi-Fi (https) once in NewExplorer, then it can be used here."
+        guard bridge.isRunning else {
+            return "Starting…"
         }
         let pc = bridge.wifiLinkPCName ?? "your PC"
         switch bridge.wifiLinkState {
         case .off, .connecting:
             return "Connecting to \(pc) over Wi-Fi…"
         case .ready:
-            return "\(pc) can browse this iPhone over Wi-Fi with the PIN. Keep NewExplorer open."
+            return "\(pc) can browse this iPhone over Wi-Fi. Enter the pairing PIN shown above on the PC. Keep NewExplorer open."
         case let .failed(message):
             return message
         }

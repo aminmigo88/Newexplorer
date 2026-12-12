@@ -2040,6 +2040,8 @@ struct WebDAVConnectionSheet: View {
     @State private var error: String?
     @State private var pendingCert: WebDAVCertificateChallenge?
     @State private var connectTask: Task<Void, Never>?
+    @State private var scanning = false
+    @State private var scannedCode: CompanionPairingCode?
 
     let connected: (WebDAVSession) -> Void
 
@@ -2056,6 +2058,18 @@ struct WebDAVConnectionSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        scanning = true
+                    } label: {
+                        Label("Scan QR code from PC", systemImage: "qrcode.viewfinder")
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("webdav-scan-qr")
+                } footer: {
+                    Text("NewExplorer Companion shows the code on its Home page. Scanning it fills in the address, token and certificate, so nothing has to be typed.")
+                }
+
                 if !saved.all.isEmpty {
                     Section("Saved WebDAV & Companion servers") {
                         ForEach(saved.all) { item in
@@ -2096,9 +2110,12 @@ struct WebDAVConnectionSheet: View {
                     }
                     switch authKind {
                     case .token:
-                        SecureField("Companion pairing token", text: $token)
-                            .textInputAutocapitalization(.never)
+                        // Shown as typed: the token is on the PC's screen anyway, and it's easier to check.
+                        // Lowercase and missing dashes are fine.
+                        TextField("Companion pairing token (e.g. K7JK-8BAZ-577T)", text: $token)
+                            .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
+                            .font(.body.monospaced())
                             .accessibilityIdentifier("webdav-token-field")
                     case .basic:
                         TextField("Username", text: $username)
@@ -2143,7 +2160,7 @@ struct WebDAVConnectionSheet: View {
                             }
                         }
                     }
-                    Text("Run newexplorer-companion.exe --root D:\\Shared on Windows, then enter the URL and token it displays.")
+                    Text("Open NewExplorer Companion on your PC, then scan its QR code above or type the address and pairing token from its Home page.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
@@ -2184,6 +2201,9 @@ struct WebDAVConnectionSheet: View {
                 discovery.stop()
                 connectTask?.cancel()
             }
+            .sheet(isPresented: $scanning, onDismiss: connectScannedCode) {
+                CompanionQRScanSheet { code in scannedCode = code }
+            }
             .alert(
                 pendingCert?.isMismatch == true ? "HTTPS certificate changed!" : "Trust self-signed HTTPS certificate?",
                 isPresented: Binding(get: { pendingCert != nil }, set: { if !$0 { pendingCert = nil } }),
@@ -2199,6 +2219,18 @@ struct WebDAVConnectionSheet: View {
                 Text("\(cert.host):\(cert.port)\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
             }
         }
+    }
+
+    // A scanned code carries everything: the address, the token and the certificate to trust.
+    private func connectScannedCode() {
+        guard let code = scannedCode else { return }
+        scannedCode = nil
+        urlString = code.url
+        authKind = .token
+        token = code.token
+        if displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { displayName = code.pcName }
+        remember = true
+        startConnect(trustFingerprint: code.fingerprint)
     }
 
     private func applySaved(_ item: SavedWebDAVServer) {
@@ -2218,7 +2250,7 @@ struct WebDAVConnectionSheet: View {
     private func buildAuth() -> WebDAVAuth {
         switch authKind {
         case .none: return .none
-        case .token: return .token(token.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .token: return .token(CompanionPairingCode.normalizedToken(token))
         case .basic: return .basic(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
         }
     }

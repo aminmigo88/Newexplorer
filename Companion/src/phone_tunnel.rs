@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -66,7 +66,13 @@ struct Inner {
 #[derive(Default)]
 pub struct PhoneTunnels {
     inner: Mutex<Inner>,
+    /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
+    /// of their last request, so the dashboard can show that the iPhone is connected.
+    visitors: Mutex<HashMap<IpAddr, Instant>>,
 }
+
+/// How long after its last request a device still shows as browsing this PC over Wi-Fi.
+const VISITOR_GRACE: Duration = Duration::from_secs(45);
 
 /// An iPhone that can be reached over Wi-Fi now.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +84,25 @@ pub struct PresentPhone {
 impl PhoneTunnels {
     pub fn new() -> SharedPhoneTunnels {
         Arc::new(Self::default())
+    }
+
+    /// Notes an accepted request from another device on the network.
+    pub fn visited(&self, ip: IpAddr) {
+        let mut visitors = self.visitors.lock().unwrap();
+        visitors.retain(|_, seen| seen.elapsed() < VISITOR_GRACE);
+        visitors.insert(ip, Instant::now());
+    }
+
+    /// The devices that browsed this PC over Wi-Fi in the last moments, most recent first.
+    pub fn recent_visitors(&self) -> Vec<IpAddr> {
+        let visitors = self.visitors.lock().unwrap();
+        let mut recent: Vec<(IpAddr, Instant)> = visitors
+            .iter()
+            .filter(|(_, seen)| seen.elapsed() < VISITOR_GRACE)
+            .map(|(ip, seen)| (*ip, *seen))
+            .collect();
+        recent.sort_by(|a, b| b.1.cmp(&a.1));
+        recent.into_iter().map(|(ip, _)| ip).collect()
     }
 
     /// The iPhone to use over Wi-Fi: the one seen most recently that still has a connection here.
@@ -493,6 +518,19 @@ mod tests {
         parker.join().unwrap();
         assert!(tunnels.inner.lock().unwrap().waiting.is_empty());
         assert!(tunnels.open().is_none());
+    }
+
+    #[test]
+    fn wifi_visitors_show_for_a_while_newest_first() {
+        let tunnels = PhoneTunnels::new();
+        let a: IpAddr = "192.168.1.20".parse().unwrap();
+        let b: IpAddr = "192.168.1.21".parse().unwrap();
+        tunnels.visited(a);
+        thread::sleep(Duration::from_millis(5));
+        tunnels.visited(b);
+        assert_eq!(tunnels.recent_visitors(), vec![b, a]);
+        tunnels.visitors.lock().unwrap().insert(a, Instant::now() - VISITOR_GRACE - Duration::from_secs(1));
+        assert_eq!(tunnels.recent_visitors(), vec![b]);
     }
 
     #[test]
