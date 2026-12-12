@@ -17,6 +17,18 @@
 
 ## Current work
 
+### Build 53 (1.0.53) — plug icon until connected, nothing starts by itself (`dev/build53`, based on `dev/build52`)
+
+Approved by Amine on 12 Dec 2026 after testing build 52 ("Start build 53"). No PR and no merge until Amine decides.
+
+What changed:
+- `USBBridgeStatusText.icon`: `powerplug` until connected, `cable.connector.horizontal` for USB, `wifi` when the Wi-Fi link is ready. Used by the Browser top button and the `USBModeSheet` status row; grey until connected, green after.
+- `USBModeSheet` no longer calls `refreshWiFiLink()` on appear. `USBSettings.wifiLink` is no longer kept between launches (always off at start; the old saved value is removed).
+- Tests: `Tests/Build53Tests.swift`.
+
+Open:
+- On the iPhone: plug icon, opening USB Cable Mode starts nothing, Wi-Fi switch off after relaunch.
+
 ### Build 52 (1.0.52) — Wi-Fi switch without USB, faster Wi-Fi thumbnails, steady "browsing" pill (`dev/build52`, based on `dev/build51`)
 
 Approved by Amine on 12 Dec 2026 after testing build 51 ("Start build 52"). No PR and no merge until Amine decides.

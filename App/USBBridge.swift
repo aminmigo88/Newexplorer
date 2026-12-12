@@ -31,8 +31,9 @@ final class USBSettings: ObservableObject {
     @Published var shareAppFiles: Bool { didSet { defaults.set(shareAppFiles, forKey: Self.appFilesKey) } }
     @Published var shareOnMyIPhone: Bool { didSet { defaults.set(shareOnMyIPhone, forKey: Self.onMyIPhoneKey) } }
     @Published var shareICloudDrive: Bool { didSet { defaults.set(shareICloudDrive, forKey: Self.iCloudKey) } }
-    /// "Let my PC browse over Wi-Fi": while USB Cable Mode runs, keep a link open to a saved Companion.
-    @Published var wifiLink: Bool { didSet { defaults.set(wifiLink, forKey: Self.wifiLinkKey) } }
+    /// "Let my PC browse over Wi-Fi": keep a link open to a saved Companion. Off each time the app
+    /// starts, so nothing connects until it is turned on.
+    @Published var wifiLink: Bool
     /// The saved Companion (its `SavedWebDAVServer.id`) the Wi-Fi link goes to.
     @Published var wifiLinkServerID: String { didSet { defaults.set(wifiLinkServerID, forKey: Self.wifiLinkServerKey) } }
 
@@ -42,7 +43,8 @@ final class USBSettings: ObservableObject {
         shareAppFiles = defaults.object(forKey: Self.appFilesKey) as? Bool ?? true
         shareOnMyIPhone = defaults.object(forKey: Self.onMyIPhoneKey) as? Bool ?? true
         shareICloudDrive = defaults.object(forKey: Self.iCloudKey) as? Bool ?? true
-        wifiLink = defaults.object(forKey: Self.wifiLinkKey) as? Bool ?? false
+        wifiLink = false
+        defaults.removeObject(forKey: Self.wifiLinkKey)
         wifiLinkServerID = defaults.string(forKey: Self.wifiLinkServerKey) ?? ""
     }
 
@@ -845,7 +847,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.52"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.53"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -2471,6 +2473,13 @@ enum USBBridgeStatusText {
         if wifiOn { return "Connecting to \(wifiPC ?? "your PC") over Wi-Fi…" }
         return "USB Cable Mode Off"
     }
+
+    /// A plug until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
+    static func icon(usbConnected: Bool, wifiReady: Bool) -> String {
+        if usbConnected { return "cable.connector.horizontal" }
+        if wifiReady { return "wifi" }
+        return "powerplug"
+    }
 }
 
 // MARK: - USB Cable Mode Sheet UI
@@ -2670,10 +2679,6 @@ struct USBModeSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .onAppear {
-                // Only the Wi-Fi part starts by itself (when its switch is on); the cable part waits for Start.
-                bridge.refreshWiFiLink()
-            }
             .sheet(isPresented: $scanningPC, onDismiss: pairScannedPC) {
                 CompanionQRScanSheet { code in scannedPC = code }
             }
@@ -2792,15 +2797,9 @@ struct USBModeSheet: View {
         return "Connect your iPhone and Windows PC with a USB-C cable."
     }
 
-    private var statusIcon: String {
-        if bridge.connectedPeer != nil || bridge.isRunning { return "cable.connector.horizontal" }
-        return bridge.wifiLinkActive ? "wifi" : "cable.connector"
-    }
+    private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.connectedPeer != nil, wifiReady: wifiReady) }
 
-    private var statusColor: Color {
-        if bridge.connectedPeer != nil || wifiReady { return .green }
-        return bridge.isRunning || bridge.wifiLinkActive ? .teal : .secondary
-    }
+    private var statusColor: Color { bridge.connectedPeer != nil || wifiReady ? .green : .secondary }
 
     private func startBridge() {
         errorMessage = nil

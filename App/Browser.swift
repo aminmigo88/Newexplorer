@@ -750,8 +750,8 @@ struct ExplorerView: View {
                     Spacer()
                     if working { ProgressView() }
                     Button { showingUSB = true } label: {
-                        Image(systemName: usbBridge.isRunning ? "cable.connector.horizontal" : (usbBridge.wifiLinkActive ? "wifi" : "cable.connector"))
-                            .foregroundStyle(usbBridge.connectedPeer != nil || (usbBridge.pcLinkIsWiFiOnly && usbBridge.wifiLinkReady) ? .green : (usbBridge.isRunning || usbBridge.wifiLinkActive ? Seaglass.accent : .secondary))
+                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil, wifiReady: usbBridge.wifiLinkReady))
+                            .foregroundStyle(usbBridge.connectedPeer != nil || usbBridge.wifiLinkReady ? .green : .secondary)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
